@@ -36,12 +36,15 @@ child never produced output. Use an absolute path (`node "$PWD/tests/fake-acp-ag
 or a command on `PATH` (e.g. `npx -y @agentclientprotocol/claude-agent-acp`). It cost this project a confusing
 round: the probe looked like a broken client, and was a broken command.
 
-## Server-only mode (`serve --port <n>`, or `serve`)
+## Server-only mode (`serve`)
 
-`serve --port <n>` serves the HTTP/SSE surface on that port and starts no TUI (it
-implies `serve`); `serve` alone serves on a random port. This is also how
-another client attaches; the TUI is the only client verified
-end to end here.
+`serve --port <n> <dir> -- <agent>` serves the HTTP/SSE surface on that port and starts no TUI;
+`serve` without `--port` takes a free one and names it in the ready line. It is the same word
+opencode uses for the same thing, which is why there is no separate switch for "do not start the
+TUI" — not starting one is what `serve` means.
+
+That is also how another client attaches (`--server <url>`), though the TUI remains the only client
+verified end to end here.
 
 That surface is the published v2 OpenAPI surface: the TUI is the only client
 verified end to end here. The test harness needs it without a TTY, and looking at
@@ -76,7 +79,7 @@ nothing" into "the client sent nothing", and it is the fastest way to see the ne
 missing piece. Pair it with the client's own logs:
 
 ```bash
-OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js --no-tui serve --port 4096 -C /tmp -- <agent command>
+OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js serve --port 4096 -C /tmp -- <agent command>
 opencode --server http://127.0.0.1:4096 --print-logs      # watch the TUI
 ```
 
@@ -277,8 +280,8 @@ scripts and the version gate exist.
 
 `~/.opencode-acp-client/sessions.json` (relocate with `OPENCODE_ACP_CLIENT_SESSION_MAP`),
 plus a per-process `daemons/<pid>.json` record (written at startup and removed on a clean
-shutdown; `oc-acp-client service status` reads it to list live/stale bridges, `--prune` forgets the stale
-ones, `--kill` explicitly stops live ones; relocate with `OPENCODE_ACP_CLIENT_DAEMONS`).
+shutdown; `oc-acp-client service status` reads it to list the live bridges; relocate with
+`OPENCODE_ACP_CLIENT_DAEMONS`).
 
 The map holds: the session id, the agent id behind it, the directory the session runs in, and an
 optional agent title — no message content, no credentials, at most 500 entries, and a read/write

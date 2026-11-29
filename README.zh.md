@@ -132,7 +132,7 @@ oc-acp-client service stop          # 停掉它（有多个时加 <pid> 或 --al
 **一个桥一个 agent**，和 TUI 一样 —— 两个 agent 就是两个端口上的两个桥，这也正是 desktop 里
 它们显示成两个 server 的原因。
 
-★ `--bridge-host 0.0.0.0` 会接受其它机器的连接，**而且没有鉴权**；除非你确定网络可信，否则保持
+★ `serve --hostname 0.0.0.0` 会接受其它机器的连接，**而且没有鉴权**；除非你确定网络可信，否则保持
 默认的 `127.0.0.1`。
 
 ### 桥在后台运行
@@ -166,7 +166,7 @@ oc-acp-client service stop --all             # 停掉这台机器上跑的一切
 | `serve --port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
 | `--server <url>` | 让 TUI 连一个已经在跑的桥 |
 | `--standalone` | 在本进程里跑私有桥，而不是 supervisor 的那个 |
-| `--bridge-log <path>` | 桥日志位置 |
+| `OPENCODE_ACP_CLIENT_LOG=<path>` | 桥日志位置 |
 | `$OPENCODE_BIN` | opencode v2 二进制路径 |
 
 **能到 TUI 的参数就这么几个**（语义是 opencode v2 的，不是我们的）：

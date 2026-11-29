@@ -22,14 +22,14 @@ carrying the URL it is serving, and that is the address to point the desktop at.
 | Flag | Why a desktop run needs it |
 |---|---|
 | `serve --port <n>` | picks the port; without it the bridge takes a free one and the address changes each run |
-| `--bridge-host <addr>` | only when the desktop runs on **another machine** — see the warning below |
-| `--bridge-log <file>` | writes the request log somewhere you can read; there is no terminal to watch |
+| `serve --hostname <addr>` | only when the desktop runs on **another machine** — see the warning below |
+| `OPENCODE_ACP_CLIENT_LOG=<file>` | writes the request log somewhere you can read; there is no terminal to watch |
 
 ★ **One bridge drives one agent.** Sessions multiplex over a single ACP connection, and the bridge
 lays out its state per agent. Two agents need two bridges on two ports, which is also how the
 desktop shows two servers.
 
-★ **`--bridge-host 0.0.0.0` has no authentication.** Anything that can reach the port can drive the
+★ **`serve --hostname 0.0.0.0` has no authentication.** Anything that can reach the port can drive the
 agent: read its transcript, run its tools. Keep the default (`127.0.0.1`) unless the network in
 between is trusted, and prefer an SSH tunnel when the desktop is on another machine.
 
@@ -75,7 +75,7 @@ survives as an orphan holding the workspace lock — which is what makes a later
 with "Internal error" while the new bridge's own log looks healthy.
 
 ★ `ps` shows `stale` for a record whose process is gone (a crash, a `kill -9`, a reboot). Those are
-harmless but they accumulate — one per crashed run — and `ps --prune` clears them.
+harmless but they accumulate — one per crashed run — and `service status` skips the dead ones.
 
 ---
 

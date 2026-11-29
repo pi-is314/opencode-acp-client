@@ -1190,8 +1190,8 @@ export function printHelp(): void {
       H('ENVIRONMENT'),
       ...helpRows(paint, environmentRows()),
       '',
-      'The ready line (one JSON object on stdout) is printed when stdout is not a',
-      'terminal — scripts read the port from it — and always with --no-tui.',
+      'The ready line (one JSON object on stdout) is what `serve` names its port with,',
+      'and is printed whenever stdout is not a terminal.',
       '',
     ].join('\n'),
   );

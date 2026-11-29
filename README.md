@@ -143,7 +143,7 @@ oc-acp-client service stop          # stop it (add <pid> or --all when there are
 **One bridge, one agent**, same as the TUI — two agents means two bridges on two ports, which is
 also how the desktop shows them as two servers.
 
-★ `--bridge-host 0.0.0.0` accepts connections from other machines and **has no authentication**;
+★ `serve --hostname 0.0.0.0` accepts connections from other machines and **has no authentication**;
 keep the default `127.0.0.1` unless you know the network is trusted.
 
 ### The bridge runs in the background
@@ -178,7 +178,7 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `serve --port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
 | `--server <url>` | attach the TUI to a bridge that is already running |
 | `--standalone` | run a private bridge in this process, instead of the supervisor's |
-| `--bridge-log <path>` | where the bridge log goes |
+| `OPENCODE_ACP_CLIENT_LOG=<path>` | where the bridge log goes |
 | `$OPENCODE_BIN` | the opencode v2 binary |
 
 **These are the only options that reach the TUI** (with opencode v2's own semantics, not ours):

@@ -82,17 +82,13 @@ oc-acp-client -c                          # 继续最近会话
 oc-acp-client -s <ses_id>                 # 继续指定会话
 
 # ── 起/管 server ─────────────────────────────────────────
-# ★ `serve` 用的是 opencode 的拼法：--port / --hostname / --cors。
+# ★ `serve` 用的是 opencode 的拼法：--port / --hostname / --cors / --directory。
 #   opencode 顶层**没有** --port（`opencode --help` 实测），所以 `--port` 是 serve 子命令的参数，
-#   不存在"抢 TUI 参数"的问题 —— 早期的判断只对顶层成立。`serve` / `serve --hostname` 保留为
-#   旧名字。
-oc-acp-client serve [--port N] [--hostname H] [--cors ORIGIN]… -- <agent>
-oc-acp-client serve [serve --port N] [--bridge-host H] -- <agent>   # 旧名字，仍然可用
-oc-acp-client service start|stop|status
+#   不存在"抢 TUI 参数"的问题 —— 早期的判断只对顶层成立。
+oc-acp-client serve [--port N] [--hostname H] [--cors O]… [--directory D] -- <agent>
+oc-acp-client service start|stop|status     # status 同时列出每个 agent 的 pid/端口/目录
 oc-acp-client pair [-- <agent>]
-oc-acp-client ps [-- <agent>]
-oc-acp-client stop [<pid> | --all]
-oc-acp-client session list
+oc-acp-client session list [-- <agent>]
 
 # ── 内部 ─────────────────────────────────────────────────
 oc-acp-client daemon -- <agent>           # supervisor 用
@@ -115,11 +111,17 @@ oc-acp-client supervisor                  # 前台跑 supervisor
 | `session delete/export/import` | ❌ **拒绝** | 它们管的是 opencode 自己的 store，不是这个桥的 |
 | `serve --service/--stdio` | ❌ 不暴露 | 内部租约机制，用户不需要 |
 
-★ 两个例外，都有理由：
+★ 一个例外，有理由：
 
-- **`ps`**：opencode 没有这个概念，而多 agent 必须有地方看"现在在跑哪些桥"。
 - **`--web-proxy` / `--web-password`**：opencode 的 server **自己提供**页面；我们借用
   `opencode serve` 的页面，所以必须告诉桥去哪儿拿。
+
+★ **`ps` / `stop` / `--bridge-port` / `--bridge-host` / `--no-tui` / `--bridge-log` / `sessions`
+全部删除。** 用户明确说不考虑兼容性，而 `serve` 和 `service` 已经覆盖了它们要表达的一切：
+后台服务在服务谁由 `service status` 回答（多 daemon 架构下，"服务"就是 agent 列表），停整棵树
+由 `service stop` 回答。**"某个东西既能用 `A` 又能用 `B`" 是命令面翻倍的唯一原因，而没有第二个
+问题需要它回答。**
+
 
 ---
 
@@ -180,17 +182,19 @@ pid），要么是按 agent 过滤的管理命令。**"加了没反应"是最糟
 
 ### 决定
 
-**`session list`、`ps`、`pair` 三个命令的 agent 过滤，写法统一为 `-- <agent>`，比较方式是精确相等。**
+**凡是按 agent 过滤的命令，写法统一为 `-- <agent>`，比较方式是精确相等。**
 
 ```bash
 oc-acp-client session list -- kimi acp     # 只列 kimi 的会话
-oc-acp-client ps -- kimi acp           # 只列 kimi 的 daemon
-oc-acp-client pair -- kimi acp         # 打印 kimi 那个 daemon 的链接
+oc-acp-client pair -- kimi acp             # 打印 kimi 那个 daemon 的链接
 ```
+
+`service status` **不接受** `-- <agent>`：它回答的是"supervisor 在不在、在服务谁"，那是全局事实，
+过滤它只会藏掉刚好想看的那个。
 
 ### 旧写法被删除
 
-`sessions --agent <q>` / `-A <q>` **原地删除**，并且**报错而不是忽略**：
+`session list --agent <q>` / `-A <q>` **原地删除**，并且**报错而不是忽略**：
 
 ```
 --agent is gone: name the agent after `--`, exactly as you launch it
@@ -211,42 +215,14 @@ return label.includes(query);     // ← 这一行被删掉
 ```
 
 它当初是为 `dsh --profile acp` 这类长命令设计的 —— 用户只记得 profile 名。但实际代价是：
-
-| 输入 | 会匹配到 |
-|---|---|
-| `acp` | `kimi acp`、`qwen --acp`、`dsh --profile acp` —— **一次全中** |
-| `kimi` | `kimi acp`（好）但也会中 `kimi-old acp` 之类 |
-
-**用户分不清自己要的是哪几行**，而 `grep` 做这件事更好：它**显示匹配了什么**，还能继续收窄，
-且不用学第二套匹配规则。
+`acp` 会一次命中 `kimi acp`、`qwen --acp`、`dsh --profile acp`，**用户分不清自己要的是哪几行**。
+`grep` 做这件事更好：它**显示匹配了什么**，还能继续收窄。
 
 ### 保留的细节
 
 - 过滤值**规范化空白**：`kimi   acp` 与 `kimi acp` 相等（手打可能带多余空格）
 - **大小写敏感** —— 命令名本来就有大小写（`opencode` vs `OpenCode`），不猜
 - 空过滤（不写 `-- <agent>`）等于不过滤
-
-### `ps --kill` 与过滤的关系
-
-```bash
-oc-acp-client ps -- kimi acp --kill
-```
-
-**杀的是"被过滤出来的那些"**，并且打印一行确认：
-
-```
---kill limited to: kimi acp (1 process(es))
-```
-
-这是唯一讲的通读法 —— 否则过滤就成了陷阱（"我筛了再杀，怎么全杀了"）。
-
-### 各命令的 `-- <agent>` 语义汇总
-
-| 命令 | 语义 |
-|---|---|
-| `session list` | 只列这个 agent 创建的会话（和 session map 里记录的完全相等） |
-| `ps` | 只列这个 agent 的 daemon；配合 `--kill` 时只杀它们 |
-| `pair` | 只打印这个 agent 的 daemon 链接（不带则打印 supervisor 级别的信息） |
 
 ## 4. 从当前 release（0.3.0）升级到 daemon 版
 
@@ -581,7 +557,6 @@ opencode 的做法（实测源码）：
 | 1 | `session list` 的 `--agent` **删除**，改用 `-- <agent>` 精确匹配；旧用法**报错**并提示用 `grep` |
 | 2 | `session list` / `ps` / `pair` 的过滤写法**统一**为 `-- <agent>`，**精确匹配** |
 | 3 | `--server` / `-s` / `-c` 带 agent 时**报错** |
-| 4 | `ps -- <agent> --kill` 只杀被过滤出来的，并打印确认行 |
 | 5 | **supervisor 启动时**停掉异版本的 **受管 daemon**（不是 `upgrade` 干的；`serve`/`--standalone` 不碰，和 opencode 一致），**不保留** `OC_ACP_CLIENT_KEEP_OLD` |
 | 6 | `serve` 保留为 `serve` 的别名，**并打印一行提示** |
 | 7 | `--standalone` **绑定 TUI 生命周期**，和 opencode 一致 |

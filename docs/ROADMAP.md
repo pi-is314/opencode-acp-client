@@ -151,7 +151,7 @@ accepted on the real TUI, against the screen**.
 ## 3. Implement a resident bridge process
 
 **Where it stands:** **the bridge is born with the TUI and dies with it.** In the default mode one
-process runs both the bridge and the TUI; `--no-tui` runs the bridge on its own, but **in the
+process runs both the bridge and the TUI; `serve` runs the bridge on its own, but **in the
 foreground**, so making it resident is left to the user's own `&`.
 
 **How opencode does it** (already read; source is `packages/client/src/service-contender.ts`):

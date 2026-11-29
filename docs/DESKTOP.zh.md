@@ -21,13 +21,13 @@ oc-acp-client serve --port 8765 ~/project -- <agent command>
 | 参数 | 为什么拉 desktop 时需要 |
 |---|---|
 | `serve --port <n>` | 定端口；不给的话桥自己挑一个空闲的，地址每次都不一样 |
-| `--bridge-host <addr>` | 只在 desktop 跑在**另一台机器**上时需要 —— 见下面的警告 |
-| `--bridge-log <file>` | 把请求日志写到能看的地方；这时没有终端可以盯 |
+| `serve --hostname <addr>` | 只在 desktop 跑在**另一台机器**上时需要 —— 见下面的警告 |
+| `OPENCODE_ACP_CLIENT_LOG=<file>` | 把请求日志写到能看的地方；这时没有终端可以盯 |
 
 ★ **一个桥只驱动一个 agent。** 会话在一条 ACP 连接上复用，而桥的布局是按 agent 分的。两个 agent
 就是两个端口上的两个桥，这也正是 desktop 里两个 server 的由来。
 
-★ **`--bridge-host 0.0.0.0` 没有鉴权。** 任何能连到这个端口的东西都能驱动那个 agent：读它的对话，
+★ **`serve --hostname 0.0.0.0` 没有鉴权。** 任何能连到这个端口的东西都能驱动那个 agent：读它的对话，
 跑它的工具。除非中间的网络是可信的，否则保持默认的 `127.0.0.1`；desktop 在另一台机器上时，优先用
 SSH 隧道。
 
@@ -71,7 +71,7 @@ agent**。SIGKILL 三件事全跳过，agent 会作为孤儿活下来，占着 w
 `session/load` 报 “Internal error”、而新桥自己的日志看起来一切正常的原因。
 
 ★ 进程已经不在的记录（崩溃、`kill -9`、重启）在 `ps` 里显示为 `stale`。它们无害，但会累积 —— 每次
-崩溃留一条 —— `ps --prune` 清掉它们。
+崩溃留一条 —— `service status` 会跳过已经死掉的那些。
 
 ---
 
