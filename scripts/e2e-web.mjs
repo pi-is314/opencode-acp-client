@@ -19,15 +19,61 @@
  *      absent value — the helper below reports `ERR:` instead of swallowing it.
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const ENTRY = join(ROOT, 'dist', 'index.js');
 const FAKE_AGENT = join(ROOT, 'tests', 'fake-acp-agent.mjs');
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+/**
+ * Any Chromium that speaks CDP, found in the order a user would expect.
+ *
+ * ★ Hard-coding one path made this script macOS-only, which is the wrong shape for something whose
+ * job is to prove the page works on the platforms people actually run. Windows ships Edge (same
+ * engine, same protocol), and Linux usually has neither — Playwright's own Chromium is the way in
+ * there, and `npx playwright install chromium` puts it here without needing sudo.
+ */
+function findBrowser() {
+  const candidates = [];
+  if (process.env.OC_ACP_CLIENT_BROWSER) candidates.push(process.env.OC_ACP_CLIENT_BROWSER);
+  if (process.platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    candidates.push('/Applications/Chromium.app/Contents/MacOS/Chromium');
+    candidates.push('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
+  } else if (process.platform === 'win32') {
+    const pf = process.env['ProgramFiles'] ?? 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    const local = process.env['LOCALAPPDATA'] ?? '';
+    candidates.push(join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    candidates.push(join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    candidates.push(join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+    candidates.push(join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+    if (local) candidates.push(join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  } else {
+    candidates.push('/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser');
+    candidates.push('/snap/bin/chromium', '/usr/local/bin/chromium');
+  }
+  // The one `npx playwright install chromium` leaves behind: versioned directories, so glob them.
+  for (const root of [process.env['PLAYWRIGHT_BROWSERS_PATH'], join(homedir(), '.cache', 'ms-playwright')]) {
+    if (!root || !existsSync(root)) continue;
+    for (const entry of readdirSync(root)) {
+      if (!entry.startsWith('chromium-')) continue;
+      for (const relative of [
+        'chrome-linux/chrome',
+        'chrome-linux/headless_shell',
+        'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+        'chrome-win/chrome.exe',
+      ]) {
+        candidates.push(join(root, entry, relative));
+      }
+    }
+  }
+  return candidates.find((path) => path && existsSync(path));
+}
+
+const CHROME = findBrowser();
 const REPLY = 'webui-e2e-reply';
 
 let passed = 0;
@@ -149,8 +195,9 @@ async function main() {
     console.log('  SKIP  no `opencode` on PATH and no OPENCODE_BIN — the web UI bundle comes from it');
     return 0;
   }
-  if (!existsSync(CHROME)) {
-    console.log(`  SKIP  no Chrome at ${CHROME}`);
+  if (!CHROME) {
+    console.log('  SKIP  no Chromium found (Chrome, Edge, or `npx playwright install chromium`)');
+    console.log('        point at one with OC_ACP_CLIENT_BROWSER=/path/to/chrome');
     return 0;
   }
   if (!existsSync(ENTRY)) {
@@ -383,20 +430,25 @@ async function main() {
         const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
         bad(`no reply on screen (body was ${JSON.stringify(text.slice(0, 240))})`);
       }
+
+      // ★ Reload, then check the conversation is still there. This is the web UI's version of the
+      // desktop lesson: a transcript that lives only in the live event stream looks perfect until
+      // the page is refreshed, and a page is refreshed constantly (a tab restored, a laptop woken).
+      // It reads the history from `/api/session/:id/message`, so a bridge that stores nothing is
+      // caught here and nowhere else.
+      await cdp.send('Page.reload');
+      await sleep(6000);
+      await cdp.evaluate(openProject);
+      const survived = await waitFor(async () => {
+        const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
+        return text.includes(REPLY) ? true : undefined;
+      }, 30_000);
+      survived
+        ? ok('the reply survives a page reload (history is served, not only streamed)')
+        : bad('the reply was gone after the reload — the page is showing live events only');
     }
   } finally {
     cdp?.close();
-    if (chrome) {
-      try {
-        process.kill(-chrome.pid, 'SIGKILL');
-      } catch {
-        try {
-          chrome.kill('SIGKILL');
-        } catch {
-          /* gone */
-        }
-      }
-    }
     try {
       bridge?.kill('SIGKILL');
     } catch {
