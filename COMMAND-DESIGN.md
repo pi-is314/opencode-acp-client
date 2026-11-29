@@ -1,8 +1,11 @@
 # 命令设计与 opencode v2 对标（含升级路径）
 
-> 状态：**设计稿，待确认后实现**。
-> 本文覆盖四件事：命令面与 opencode 的对标、哪些命令要 `-- <agent>`、从当前 release 升到
-> daemon 版路径、以及未来改成全局统一 daemon 时的兼容性。
+> 状态：**已实现**（`feat/bridge-as-service-and-multi-client`，528 单测通过）。
+> 本文覆盖四件事：命令面与 opencode 的对标、哪些命令要 `-- <agent>`、从 0.3.0 升到
+> daemon 版的路径、以及未来改成全局统一 daemon 时的兼容性。
+>
+> ★ 下面每一条都是**对着代码写下来的结果**，不是计划。实现期间改过的判断，在正文里标了
+> **（实测后修正）**，因为那些正是后来会被误当成"设计意图"的东西。
 
 ---
 
@@ -79,8 +82,10 @@ oc-acp-client -c                          # 继续最近会话
 oc-acp-client -s <ses_id>                 # 继续指定会话
 
 # ── 起/管 server ─────────────────────────────────────────
-oc-acp-client serve [--port N] [--host H] [--web] -- <agent>
-oc-acp-client service start|stop|status [-- <agent>]
+# ★ `serve` 没有自己的 --port：端口仍走 --bridge-port（`--port` 是 opencode TUI 自己的参数，
+#   抢过来会改掉我们要启动的那个客户端的语义 —— 测试当场拦住了这件事）。
+oc-acp-client serve [--bridge-port N] [--bridge-host H] -- <agent>
+oc-acp-client service start|stop|status
 oc-acp-client pair [-- <agent>]
 oc-acp-client ps [-- <agent>]
 oc-acp-client stop [<pid> | --all]
@@ -114,9 +119,10 @@ oc-acp-client supervisor                  # 前台跑 supervisor
 | `-s <id>` / `-c` | agent 由 session map 决定（**今天已经拒绝**，保持） |
 | `--server <url>` | 桥已绑定 agent |
 | `stop` | 按 pid / supervisor 操作 |
-| `sessions` | 纯历史 |
 | `upgrade` | 升级包本身 |
 | `supervisor` | 管理进程 |
+
+★ `sessions` **不在这里** —— 它能过滤，见 §3.5。原先把它列进来是错的。
 
 **现有错误信息（保持）：**
 
@@ -131,7 +137,9 @@ fixes the agent; use -- <agent> only to start a new session
 |---|---|---|
 | **`ps`** | 列出全部 daemon | **只列那个 agent 的** |
 | **`pair`** | 打印 supervisor 的链接 + 密码 | **打印那个 agent 的 daemon 链接** |
-| **`service status`** | supervisor + 所有 agent | 只那个 agent |
+
+★ `service status` **不接受** `-- <agent>`：它回答的是"supervisor 在不在、在服务谁"，那是全局
+事实，过滤它只会藏掉刚好想看的那个。"哪个 agent 在跑"由 `ps -- <agent>` 回答。
 
 **过滤一律用 `-- <agent>`，不用裸名字参数** —— 和主命令一致，避免两套解析规则，也不会和
 "目录"这个位置参数打架。
@@ -242,13 +250,10 @@ oc-acp-client -s ses_dddf29759ffezUErTHchpk9fsw
 ```
 $ oc-acp-client ~/PycharmProjects/charon -- kimi acp
 
-  检测到 1 个用旧版本运行的桥：
-    47330  kimi acp  charon  （0.3.0，19 小时前）
-
-  旧桥占着会话，新版无法接续。已停止。
-
-  已启动 daemon（pid 51234，http://127.0.0.1:8765）
-  提示：oc-acp-client ps 查看，oc-acp-client stop 停止
+  [upgrade] 1 bridge(s) from another version are still running; stopping them so this one can serve the same agents
+  [upgrade]   47330  kimi acp  （0.3.0）
+  bridge for kimi acp is running in the background at http://127.0.0.1:8765
+  (it outlives this terminal; `oc-acp-client ps` lists it, `oc-acp-client stop` stops it)
 ```
 
 **为什么必须停旧桥**：同一个 agent 后端**只能有一个写入者**。旧桥在跑时，新桥去 `session/load`
@@ -257,9 +262,9 @@ $ oc-acp-client ~/PycharmProjects/charon -- kimi acp
 **没有逃生口**（原先设想的 `OC_ACP_CLIENT_KEEP_OLD` 已删除）：版本不同就必然接不上，留一个开关只会让
 人以为"保留旧桥还能用"，实际是接了也白接。
 
-### 4.4 ★ `-s` / `-c` 在新版里必须显式传下去（今天不成立，是设计的一部分）
+### 4.4 ★ `-s` / `-c` 怎么把会话带到 daemon（已实现）
 
-**这是升级路径上最容易漏掉的一环，也是实测发现的缺陷。**
+**这是升级路径上最容易漏掉的一环，也是实测发现的缺陷 —— 现在是修好的状态，记下来免得回退。**
 
 `-s` / `-c` 的接续意图走的是 `BridgeServer({ resumeSession, resumeVisibleSessionId })` ——
 **只有本进程创建桥时才生效**。新版里 `-s` / `-c` 不创建桥，它让 supervisor 起一个 daemon，而
@@ -272,15 +277,30 @@ request: { command, args, directory, name }    // ← 没有 resumeSession
 **实测结果**：`oc-acp-client -c` 在新版里**静默起了一个空 daemon**，历史会话根本没加载，
 ready 行报的还是目录名而不是那个会话。
 
-**所以实现必须做**：把接续意图带进 `requestAgent`，supervisor 转发给 daemon：
+**实现**：把接续意图带进 `requestAgent`，supervisor 转发给 daemon：
 
 ```
 oc-acp-client -s <ses_id>
-  → 从 map 取出 agent 和它自己的 session id
-  → requestAgent({ ..., resume: <agent's own id>, resumeVisible: <ses_id> })
-  → supervisor 起 daemon 时带 --session <agent's own id>
+  → 从 map 取出 agent 和它自己的 session id（`args.agentCommand` 已被回填）
+  → requestAgent({ ..., resume: { agentSessionId, visibleSessionId } })
+  → supervisor 起 daemon 时带 --resume-agent-session <agent's own id>
   → daemon 的 BridgeServer 收到 resumeSession
 ```
+
+**（实测后修正）不能走 `--session`。** 第一版就是这么传的，结果 daemon **一启动就自己退出**：
+
+```
+--session` 的语义是"用户可见的 `ses_…`"，而 CLI 明确禁止它和 `-- <agent>` 同时出现，
+   daemon 的 argv 永远带着 `-- <agent>`
+→ daemon 抛 "do not pass an agent command with -s/-c"
+→ supervisor 超时："the daemon for node never started answering on port …"
+```
+
+于是给 daemon 一个**内部专用**参数 `--resume-agent-session`：用户永远不用敲它，语义精确对应
+`BridgeServer.resumeSession`。
+
+**验证**：`oc-acp-client -s <ses_…>` 起的 daemon，argv 里是
+`--resume-agent-session fake-session-1`，而 `GET /api/session` 列出的正是那个会话。
 
 ★ **和今天一样，不需要新的设计。** 现在的 `-s` 就是"起一个桥去 `session/load` 那个会话"，
 而新版里它依然是"起一个 daemon 去 load" —— **只是那个 daemon 是独立进程，不在这条命令里而已**。
@@ -309,8 +329,13 @@ oc-acp-client -s <ses_id>
 **三个新文件的共同点**：都是**运行状态的镜像**，不是数据。删掉任何一个，下次运行会重建
 （`supervisor.json` 和 `agents/*` 删了就是"没有 supervisor"，重新起一个）。
 
-★ **风险点**：`supervisor.json` 里有 `webPassword`（明文）。这是**桥自己生成的**，不是用户的
-`--web-password`；文件权限应当是 `0600`，并且它落在用户主目录下 —— **需要实现时确认权限**。
+★ **`agents/<slug>.json` 在 planned shutdown 时会被保留**（实测后修正）。它同时是"我在哪"和
+"上次用哪个端口"，而端口必须复用（见 §5.3）；pid 已经死了这一条足以让客户端不当它活着。
+**daemon 崩溃或 `stop <pid>` 时才删** —— 那时没有"下一次运行"需要它。
+
+★ **`supervisor.json` 现在是 `0600`**（实测：`-rw-------`）。它带 `webPassword`，虽然是 supervisor
+自己生成的、不是用户的 `--web-password`，但读到它就能打开页面。**Windows 忽略 mode**，所以这道
+保护只在 Unix 上成立。
 
 ---
 
@@ -337,8 +362,9 @@ web UI **继续用旧代码跑，会话不受影响** —— 它们连的是一�
 
 | 命令 | 会触发检查吗 |
 |---|---|
-| `oc-acp-client -- <agent>`（新起 TUI） | **会** —— `ensureSupervisor` 比对版本 |
-| `oc-acp-client pair` | **会** |
+| `oc-acp-client -- <agent>`（新起 TUI） | **会** —— `Supervisor.listen()` 比对版本 |
+| `oc-acp-client service start` | **会** —— 走同一个 `ensureSupervisor` |
+| `oc-acp-client pair` | **不会**（实测后修正）—— 它只读 `supervisor.json`，不碰 supervisor |
 | `oc-acp-client serve -- <agent>` | 不会（不起 supervisor） |
 | `oc-acp-client ps` / `sessions` / `stop` | 不会（只读） |
 | 已经打开的 TUI / desktop / web UI | **不会** —— 它们不重新找 supervisor |
@@ -373,8 +399,16 @@ opencode 的做法（实测源码）：
 
 **所以我们的要求很明确：重启后必须复用同一个端口。**
 
-★ 这条要写进实现：supervisor 重启时，从 `supervisor.json` / `agents/<slug>.json` 里**读回端口**
-再用，而不是重新挑一个空闲端口。**只要端口不变，TUI 的 SSE 会在一秒内自己接回来。**
+**已实现**（`reusablePort`）：supervisor 起 daemon 时先读 `agents/<slug>.json` 里的端口，**空着才用**。
+实测：重启前 63698，重启后 63698。
+
+★ **两处都在扔这条记忆，而且各自看着都合理**（实测后修正）：
+- `shutdown()` 删了 endpoint 文件 —— 但它同时是"上次用哪个端口"，而里面的 pid 已经足以让客户端
+  知道 daemon 没了；
+- child 的 `exit` 处理器也删 —— 现在**计划内关闭时保留**，崩溃或 `stop <pid>` 时照删。
+
+★ 只在端口**空闲**时复用。被人占了就退回收一个空闲端口：在一个坏端口上 `listen` 失败，报错读起来
+是"supervisor 起不来"而不是"端口没了"，而端口变了客户端本来就找不到我们。
 
 ★ **desktop 和 web UI 更需要这条** —— 它们连的是 URL，浏览器不会自己换端口。
 
@@ -389,7 +423,11 @@ opencode 的做法（实测源码）：
 
 ### 5.4 必须用 `oc-acp-client` 命令才能触发吗
 
-**是的。** 版本检查写在 `ensureSupervisor` 里，而它只被 `oc-acp-client` 自己的命令调用。
+**是的。** 版本检查在 `Supervisor.listen()` 里，而它只被 `oc-acp-client` 自己的命令调用。
+
+★ **（实测后修正）** 它原先写在 `ensureSupervisor`（客户端那条路径）里，于是手敲
+`oc-acp-client supervisor` 会跳过它 —— 而升级清理也一并跳过。挪到 `listen()` 之后两条启动路径都过。
+教训：**同一件事有两个入口时，逻辑要放在它们都必经的地方，而不是其中一个旁边。**
 
 **没有任何后台线程在轮询版本** —— 这是有意为之：一个常驻进程不该每隔几秒去看磁盘上的文件变没变。
 
@@ -450,23 +488,41 @@ opencode 的做法（实测源码）：
 
 ---
 
-## 7. 实现顺序（建议）
+## 7. 实现记录
 
-| # | 内容 | 风险 | 价值 |
+全部完成，按实际做的顺序（和当初建议的顺序几乎一致，只有 5 和 7 合并进了 6 的提交）：
+
+| # | 内容 | 提交 | 验的是什么 |
 |---|---|---|---|
-| 1 | **升级时自动停旧桥** | 低 | 高（否则升级直接卡住） |
-| 2 | **`--server <url>`** | 低 | 高（对齐 opencode） |
-| 3 | **`serve` 改名（`--bridge-port` 保留别名）** | 低 | 中 |
-| 4 | **`--standalone`** | 低 | 中（可复用的管道租约） |
-| 5 | **`pair`** | 低 | 中（web UI 登录方便） |
-| 6 | **`service start/stop/status`** | 中 | 中（对齐 opencode） |
-| 7 | `ps` / `pair` 的 `-- <agent>` 过滤 | 低 | 低 |
+| 0 | 统一 agent 过滤（`-- <agent>` 精确） | `ea5a341` | `acp` 不再一次命中所有 agent |
+| 1 | 升级时停掉别的版本的桥 | `625f6ea` | 伪造 `0.3.0-old` 记录后，下次启动它消失 |
+| 2 | `--server <url>` | `b7f2305` | 连上在跑的桥，版本不同只警告 |
+| 3 | `serve`（`--bridge-port` 别名 + warning） | `11cce55` | 两种写法都起得来 |
+| 4 | `--standalone` | `e5aa5c4` | supervisor 目录前后都是 0 个文件 |
+| 5+6+7 | `service` / `pair` / `ps` 过滤 | `e5aa5c4` | `status` 列出 agent；`pair` 的 token 解出 `opencode:<password>` |
+| — | **daemon 重启复用端口**（§5.3） | `c162076` | 63698 → 63698 |
+| — | **`-s`/`-c` 传给 daemon**（§4.4） | `6227c6d` | daemon argv 里有 `--resume-agent-session` |
+
+**最终 528 单测通过**（`npx vitest run`）。
+
+### 实现期间被测试/实测推翻的判断
+
+记下来，因为它们看起来都像是"本来就该这样"：
+
+| 判断 | 真相 |
+|---|---|
+| `--port` 可以拿来当 serve 的端口 | ✗ 那是 opencode TUI 自己的参数，抢过来会改掉我们启动的客户端的语义 |
+| `-s`/`-c` 不会走 supervisor（守卫要求 `args.agentCommand`） | ✗ 启动器早已从 session map **回填**了 `agentCommand`，所以守卫本来就成立；真正缺的是把会话 id 传下去 |
+| 给 daemon 传 `--session` 最直接 | ✗ 它和 `-- <agent>` 互斥，daemon 启动即自杀 |
+| 升级清理放 `ensureSupervisor` | ✗ 手敲 `oc-acp-client supervisor` 不走那里 |
+| `service`/`pair` 只是加个命令名 | ✗ 它们还在"拒绝 opencode 子命令"的 `Set` 里，所有 `service <action>` 都答"needs an action" |
+| 删除 endpoint 文件是天经地义的清理 | ✗ 它同时是端口记忆，删了绑定的客户端就断 |
 
 ---
 
-## 8. 已确认与待确认
+## 8. 决定表
 
-### 已确认
+### 已确认并落地
 
 | # | 决定 |
 |---|---|
@@ -475,28 +531,22 @@ opencode 的做法（实测源码）：
 | 3 | `--server` / `-s` / `-c` 带 agent 时**报错** |
 | 4 | `ps -- <agent> --kill` 只杀被过滤出来的，并打印确认行 |
 | 5 | 升级时**自动停旧桥**，**不保留** `OC_ACP_CLIENT_KEEP_OLD` |
+| 6 | `--bridge-port` 保留为 `serve` 的别名，**并打印一行提示** |
+| 7 | `--standalone` **绑定 TUI 生命周期**，和 opencode 一致 |
+| 8 | **daemon 重启后复用同一个端口**，从 `agents/<slug>.json` 读回 |
 
-### 待确认
+### 按"原版怎么做"结案的
 
-| # | 问题 | 建议 |
+| # | 问题 | 结论 | 依据 |
+|---|---|---|---|
+| 9 | `-s`/`-c` 要接的会话在别的 TUI 手里 | **不需要新设计**；单写入者后端本来就只允许一个加载者 | `src/server.ts` 的注释与实测 |
+| 10 | `upgrade` 要不要重启 supervisor | **不重启** | opencode 的 upgrade handler 只跑安装器 |
+| 11 | 重启时要不要推 `server.shutting_down` | **不推** | opencode 的 `server.*` 只有 `server.get` / `server.server` |
+
+### 仍然开放
+
+| # | 问题 | 状态 |
 |---|---|---|
-**已确认：**
-
-| # | 决定 |
-|---|---|
-| 1 | `--bridge-port` 保留为 `serve` 的别名，**但打印一行 warning**（`--bridge-port is now \`serve\`; it kept working`），文档只写 `serve` |
-| 2 | `--standalone` **绑定 TUI 生命周期**（TUI 死则桥死），和 opencode 一致 |
-| 3 | 实现顺序按 §7 |
-
-**新增的硬性要求（来自 §5.3 的实测）：**
-
-| # | 要求 |
-|---|---|
-| 7 | **daemon 重启后必须复用同一个端口** —— 从 `supervisor.json` / `agents/<slug>.json` 读回。端口变了，TUI 的 SSE 重试会永远打向旧 URL，desktop 和浏览器更没法自己换 |
-**4、5、6 已结案：**
-
-| # | 结论 |
-|---|---|
-| 4 | **不需要新设计** —— `-s` 起一个新桥去 load，和今天一样；被别的 TUI 占用的会话本来就接不上（单写入者后端），新版不改变 |
-| 5 | **`upgrade` 不重启 supervisor** —— 原版 opencode 的 upgrade handler 只跑安装器，我们照做 |
-| 6 | **不推 `server.shutting_down`** —— opencode 的 `server.*` 只有 `server.get` / `server.server`，没有关闭通知；我们不发明原生没有的行为 |
+| 12 | **Windows 桌面会话（session 1）未验证** | 管道租约让失败方式在两种世界里都安全，但"daemon 能在 Windows 桌面会话里存活"是**未验证**。测试只跑过 SSH 的 session 0（`docs/DAEMON.md`） |
+| 13 | **`--standalone` 的 `serve` 语义混用** | `serve` 是前台桥，`--standalone` 是本进程私有桥 —— 两者都是"这个进程拥有它"，但一个会起 TUI、一个不起。如果有人要"私有桥 + 控制台"，那是 `serve` |
+| 14 | **全局统一 daemon**（§6） | 未做。做完后 `ps` 的展示会变，其余命令不变 |

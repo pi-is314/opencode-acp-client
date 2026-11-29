@@ -95,7 +95,13 @@ export function registerSupervisor(
 ): void {
   const directory = supervisorDir(env);
   mkdirSync(directory, { recursive: true });
-  writeFileSync(supervisorPath(env), `${JSON.stringify({ ...record, pid: process.pid }, undefined, 2)}\n`);
+  // ★ 0600: this file carries the web password in the clear. It is a token the supervisor itself
+  // minted (not the user's `--web-password`), but anyone who can read it can open the page — and
+  // `~/.opencode-acp-client` may well be group- or world-readable. Windows ignores the mode, which
+  // is why the docs say the protection is a Unix one.
+  writeFileSync(supervisorPath(env), `${JSON.stringify({ ...record, pid: process.pid }, undefined, 2)}\n`, {
+    mode: 0o600,
+  });
 }
 
 /** Remove the record — only if it is ours, so a second supervisor cannot delete the first. */
