@@ -184,41 +184,32 @@ name fallback chain (`update['name']` -> title -> kind -> 'tool') ends up on a v
 that stringifies to `{`, or the TUI's shell row takes `input.command` from an object.
 Measure with OPENCODE_ACP_CLIENT_TRACE=1 before changing anything.
 
-## 待修：agent 自发的 turn 永远收不了尾 —— kimi 的后台任务看起来像"没下文"
+## kimi：它自己发起的 turn 在 ACP 上不可见 —— 上游 bug，修复在审
 
-**现象。** 用 `kimi acp`，`Bash(run_in_background: true)` 立刻返回、`session/prompt` 回答
-`end_turn`。任务随后继续跑（暴露这个问题的会话里跑了 65 秒）并完成，但屏幕上永远不显示结果 ——
-再发一句话才看得到。
+**现象（owner 报告的两种，本地用 kimi-code 2.8.1 复现）。**
 
-**kimi 实际做了什么 —— 读的是它自己的源码，不是推测。**
+1. 后台任务完成，kimi 自己起一个 turn 去汇报，屏幕上什么都没有。
+2. 在那个 turn 期间排队的一条 prompt 被立刻回以空的 `end_turn`，之后又作为自己的一轮在
+   不可见的地方跑掉，用户只看到自己那条消息、没有回复。
 
-- `docs/en/reference/kimi-acp.md`：*"当 Kimi 自己发起一个 turn 时 —— **为了汇报完成的后台任务**、
-  `Stop` hook 阻塞后继续、或跑定时任务 —— `kimi acp` 通过 `session/update` 把回复和工具调用发给
-  IDE，**即使在之前那个 `session/prompt` 已经结束之后**。"*
-- `packages/acp-server/src/session.ts`：`AGENT_STARTED_ORIGIN_KINDS = {task, cron_job, cron_missed,
-  system_trigger}`，而 `dispatchTurnEvent` 让这些 turn **不需要 prompt driver** 也能通过。
-- `docs/en/reference/tools.md`：*"后台模式立刻返回 task ID，任务完成时自动通知 Agent。"*
+**这是 kimi 的 bug，而且已经提了。** `MoonshotAI/kimi-code`：
 
-所以 ACP 收到了这些 update，**不是桥把它们丢了**。
+| # | 内容 | 状态 |
+|---|---|---|
+| **#4109** | *kimi 自己发起的 turn（后台任务结果、CronCreate）**不发 `session/update`*** —— "这样一个 turn 运行期间发出的 `session/prompt` 会立刻被回以 `stopReason: "end_turn"` 且没有内容" | open |
+| #5095 | 同一类问题，后台任务通知触发 | open |
+| **#4944** | *autonomous turn **丢掉输出**、提前结算排队的 prompt* —— "后续 prompt 立刻返回空的 `end_turn`" | open |
+| #5693 | `turn.ended` 带 `continuation: "turn"` 时 `session/prompt` 提前解决 | open |
+| **#5271**、**#5697** | #5095 与 #5693 的修复 | **open PR，未合** |
 
-**桥已经做了什么（以及为什么它不是单纯坏了）。** `applyToolCall` 拿到的
-`messageId()` = `activeMessage.get(...) ?? ensureMessage(record)`，而 `ensureMessage` 调用
-`beginTurn`。因此**轮次外的 update 会新开一条 assistant 消息**，而不是被丢弃 ——
-`src/translate/events.ts` 里的设计注释写得很明白（"apply() creates an assistant row when none is
-active"）。
+★ **我们的实测与这些报告逐条吻合。** `kimi acp` + 一个 `run_in_background` 的 Bash 打这个桥：
+任务的 `output.log` 里有输出，kimi 的 `wire.jsonl` 里有一个 `origin.kind = "task"` 的 turn，
+产生了 `content.part` 文本和 `turn.ended reason=completed` —— 而 ACP 线上**只有 `usage_update`**，
+从来没有 `agent_message_chunk`。
 
-**真正的缺口。** `beginTurn` 会 emit `session.status: busy` 和 `turnWait`；但**永远没有人** emit
-对应的 `succeeded`，因为 **ACP 没有 turn 结束后的事件**：`session/prompt` 只回答一次，而
-agent 自发的 turn 根本没有请求可以被回答。结果就压在那套 `beginTurn` 记账一直没关着。
+**桥没有丢这些。** kimi 的 `dispatchTurnEvent` 按 `driverFor` 把它们滤掉了（#4944 原话如此），
+而 kimi 自己的 ACP 文档写的是相反的 —— *"kimi acp sends the reply and tool calls to the IDE
+through `session/update`, even after the previous `session/prompt` has ended"*。
+**写了意图，没实现路径。**
 
-★ **动手之前先知道自动建消息那条规则为什么存在**：它不是顺手为之。
-*一个结束的 tool 必须结束这一轮的进度指示* —— 一个**失败的** tool（`[tool error:
-FS_STALE_VERSION]`）曾经让 spinner 永远转下去，修法是"completed/error 的 tool 把它的消息标记为
-completed"，这也是轮次外的 update 会拿到一条消息落脚的原因。那个机制还在（`events.ts`，`status === 'completed' || status === 'error'`），所以 kimi
-任务的**工具行**应该会自己停下来。未知的是：当一条消息是由 update 而不是 prompt 开启的时候，
-它的 `completed` 会不会被报出去 —— **先量这件事再设计修法**，否则"修法"会把 65a97a4 去掉的那个
-转圈重新造出来。
-
-**可能的修法形状（未定）。** 给 agent 自发的 turn 一条收尾的路：要么"一段时间没有
-`session/update` 就关闭"，要么让工具完成那条路径顺便关掉它创建的消息。两者都需要 fake agent
-能**在没有 prompt 的情况下开启一个 turn** —— 它今天做不到。
+**不要在这里绕。** 一个客户端无法让"从没被告知过"的 turn 变得可见。盯 #5271 和 #5697。

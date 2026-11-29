@@ -207,46 +207,34 @@ chain (`update['name']` → title → kind → `'tool'`) ends up on a value that
 the TUI's shell row takes `input.command` from an object. Measure with
 `OPENCODE_ACP_CLIENT_TRACE=1` before changing anything.
 
-## TODO (pending fix): an agent-started turn never gets an ending — kimi's background tasks look like "no follow-up"
+## kimi: turns it starts itself are invisible over ACP — upstream bug, fix in review
 
-**Symptom.** With `kimi acp`, a `Bash(run_in_background: true)` call returns immediately and
-`session/prompt` answers `end_turn`. The task then runs on (65s in the session that exposed this) and
-finishes, but the screen never shows the result — typing another message makes it appear.
+**Symptom (both reported by the owner, reproduced locally against kimi-code 2.8.1).**
 
-**What kimi actually does — read from its own source, not inferred.**
+1. A background task finishes, kimi runs a turn of its own to report it, and the screen shows
+   nothing.
+2. A prompt queued during that turn is answered immediately with an empty `end_turn`, runs later as
+   its own invisible turn, and the user sees their message with no reply.
 
-- `docs/en/reference/kimi-acp.md`: *"When Kimi starts a turn on its own — **to report a completed
-  background task**, to continue after a `Stop` hook blocks, or to run a scheduled task — `kimi acp`
-  sends the reply and tool calls to the IDE through `session/update`, **even after the previous
-  `session/prompt` has ended**."*
-- `packages/acp-server/src/session.ts`: `AGENT_STARTED_ORIGIN_KINDS = {task, cron_job, cron_missed,
-  system_trigger}`, and `dispatchTurnEvent` lets those turns through **without a prompt driver**.
-- `docs/en/reference/tools.md`: *"Background mode returns a task ID immediately and automatically
-  notifies the Agent when the task finishes."*
+**This is kimi's bug, and it is filed.** `MoonshotAI/kimi-code`:
 
-So ACP gets the update; the bridge is not dropping it.
+| # | What | State |
+|---|---|---|
+| **#4109** | *turns Kimi starts itself (background task results, CronCreate) **send no `session/update` events*** — "a `session/prompt` sent while such a turn is running is answered at once with `stopReason: "end_turn"` and no content" | open |
+| #5095 | the same class, background-task notifications | open |
+| **#4944** | *autonomous turns **drop output**, settle queued prompts early* — "a follow-up returns an empty `end_turn` immediately" | open |
+| #5693 | `session/prompt` resolves early when `turn.ended` carries `continuation: "turn"` | open |
+| **#5271**, **#5697** | the fixes for #5095 and #5693 | **open PRs, not merged** |
 
-**What the bridge already does (and why it is not simply broken).** `applyToolCall` is called with
-`messageId()` = `activeMessage.get(...) ?? ensureMessage(record)`, and `ensureMessage` calls
-`beginTurn`. An update outside a turn therefore **opens a new assistant message** rather than being
-discarded — the design comment in `src/translate/events.ts` says so explicitly ("apply() creates an
-assistant row when none is active").
+★ **Our measurements agree with the reports, in detail.** `kimi acp` + a `run_in_background` Bash
+against this bridge: the task's own `output.log` contains its output, kimi's `wire.jsonl` shows a
+turn with `origin.kind = "task"` that produces `content.part` text and `turn.ended reason=completed`
+— and the ACP wire carries **only `usage_update`** for it, never an `agent_message_chunk`.
 
-**The real gap.** `beginTurn` emits `session.status: busy` and `turnWait`; nothing ever emits the
-matching `succeeded`, because **ACP has no post-turn event**: `session/prompt` answers exactly once,
-and an agent-started turn has no request to answer. The result rides on `beginTurn`'s bookkeeping
-staying open.
+**The bridge is not dropping these.** `dispatchTurnEvent` in kimi filters them by `driverFor`
+(#4944 says so in as many words), and kimi's own ACP reference documents the opposite behaviour —
+*"kimi acp sends the reply and tool calls to the IDE through `session/update`, even after the
+previous `session/prompt` has ended"*. Documented intent, unimplemented path.
 
-★ **Before changing anything, know why the auto-create rule is there**: it is not a convenience.
-*A finished tool must end the turn's progress indicators* — a FAILED tool
-(`[tool error: FS_STALE_VERSION]`) once left the spinner running forever, and the fix was "a
-completed/error tool marks its message completed", which is why an update arriving outside a turn
-gets a message to land in. That mechanism is still in place
-(`events.ts`, `status === 'completed' || status === 'error'`), which is why a kimi task's *tool* row
-should settle on its own. What is unknown is whether the message it lands in ever reports
-`completed` when the turn was opened by an update rather than a prompt — **measure that before
-designing a fix**, or the "fix" will re-create the stuck spinner the 65a97a4 commit removed.
-
-**Shape of a likely fix (not decided).** Give an agent-started turn a way to end: either a quiet
-period with no `session/update` closes it, or the tool-completion path also closes the message it
-created. Both need the fake agent to be able to *start a turn without a prompt* — it cannot today.
+**Do not work around it here.** Nothing a client can do makes a turn it is never told about
+visible. Watch #5271 and #5697.
