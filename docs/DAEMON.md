@@ -106,6 +106,20 @@ See [WEB-UI.md](WEB-UI.md) for the page itself.
   listens on several ports would change nothing for a desktop user (it already points at a URL per
   agent) and would turn every agent's crash into everyone's. It would also require a multi-tenant
   `BridgeServer`; today's shape reuses the single-tenant one unchanged.
-- **Windows is unverified.** The spawn is `detached` + `unref`, which is `CREATE_NEW_PROCESS_GROUP`
-  there, and stopping a tree uses `taskkill /T` — both are the standard approach with no `fork`, and
-  neither has been run on a real Windows box yet.
+- **Windows: solved, by not needing a Windows service.**
+
+  The first attempt failed there for a reason worth keeping: a supervisor started from an SSH
+  session goes down with the session's job object, and so does everything it started —
+  `Start-Process`, `start /min cmd /c` and a scheduled task registered from that session all died
+  with it.
+
+  ★ The fix was already in opencode, and reading its source beat guessing: its background server is
+  spawned with `stdin: "pipe"` and treats **EOF on that pipe as the end of its ownership lease**.
+  The OS closes the write end on every kind of parent death — clean exit, SIGKILL, a closed terminal,
+  a torn-down job object — so the child reads EOF and shuts down. No service, no administrator
+  rights, no poll, no platform branch.
+
+  Measured on both: on macOS `kill -9` the supervisor and the daemon is gone within a second; on
+  Windows, a lease holder that `os._exit(9)`s takes its daemon with it (`/api/health` stops
+  answering, the pid is gone). The ppid poll stays as a fallback for a launch where stdin was
+  redirected to a file, which anyone debugging this by hand may well do.

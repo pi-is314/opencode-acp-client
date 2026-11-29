@@ -98,16 +98,17 @@ helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参�
 - **一台机器一个 supervisor、一个 agent 一个 daemon。** 把 daemon 合并成一个进程监听多个端口，对
   desktop 用户毫无区别（它本来就是按 agent 一个 URL 指过去），却会把"某个 agent 崩了"变成"所有人
   都崩了"。而且那需要一个多租户的 `BridgeServer`；今天的形状原封不动地复用了单租户那个。
-- **Windows 有一个已知问题，已实测，尚未解决。**
+- **Windows：已解决，靠的是不需要 Windows 服务。**
 
-  `--bridge-port`（前台 server）在那边是好的。坏的是**从 SSH 会话启动 supervisor**：会话一关，
-  Windows 把整个 job object 一起拆掉，supervisor —— 无论用 `Start-Process`、`start /min cmd /c`
-  还是从该会话注册的计划任务启动 —— 都随之消失。在 `win-test` 虚拟机上三种方式都试过；用
-  `Interactive` principal 注册的计划任务则根本没有响应。
+  第一次失败的原因值得记下：从 SSH 会话启动的 supervisor 会随会话的 job object 一起被拆掉，
+  它启动的一切也是如此 —— `Start-Process`、`start /min cmd /c`、以及从该会话注册的计划任务，
+  全都随之消失。
 
-  所以在 Windows 上，daemon 目前只能在真实桌面会话里连接的场景下存活。可以考虑的修法（都还没做）：
-  **Windows 服务**（`opencode service` 本质上就是它）、用已存凭据注册从而跑在自己会话里的计划任务、
-  或者 `detached: true` 加上一个本身不是 SSH shell 子进程的启动器。
+  ★ 修法其实早就在 opencode 里，读它的源码胜过靠猜：它的后台 server 用 `stdin: "pipe"` 启动，
+  并把**那条管道上的 EOF 当作所有权租约的结束**。**父进程无论怎么死** —— 正常退出、SIGKILL、
+  终端关闭、job object 被拆 —— OS 都会关掉写端，于是子进程读到 EOF 并自行关闭。不需要服务、
+  不需要管理员权限、不需要轮询、不需要平台分支。
 
-  在这些落地之前，把这个 daemon 当作 **仅 Unix**，Windows 上用 `--bridge-port` —— 那正是这个特性
-  之前就有的行为。
+  两个平台都实测过：macOS 上 `kill -9` supervisor，daemon 一秒内消失；Windows 上，一个
+  `os._exit(9)` 的租约持有者会带走它的 daemon（`/api/health` 不再应答，pid 不存在了）。
+  ppid 轮询保留作为兜底，应对 stdin 被重定向到文件的情况 —— 手工调试时很可能这么做。
