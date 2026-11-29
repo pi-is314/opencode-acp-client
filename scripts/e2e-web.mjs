@@ -19,7 +19,7 @@
  *      absent value — the helper below reports `ERR:` instead of swallowing it.
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -240,7 +240,15 @@ async function main() {
     return 0;
   }
 
-  const workDir = mkdtempSync(join(tmpdir(), 'oac-web-'));
+  // ★ A name the page is likely to SHOW. `/api/project` lists every directory the session map knows
+  // — a shared, machine-wide map — so a random six-character suffix competes with dozens of entries
+  // for space in a sidebar that renders what fits. The suite's own prefix puts it near its siblings
+  // and makes the failure message readable besides ("oac-web-e2e" vs "oac-web-BMVcmu").
+  // ★ A real, absolute path for THIS platform. On Windows, `tmpdir()` under Git Bash can hand back
+  // an MSYS path (`/tmp/...`) that Windows Node does not resolve — the bridge then silently kept its
+  // own cwd, and the page sat on "no content yet" while every HTTP check passed. `realpathSync`
+  // normalises it before anything is spawned.
+  const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'oac-web-e2e-')));
   const profile = mkdtempSync(join(tmpdir(), 'oac-web-chrome-'));
   let helper;
   let bridge;
