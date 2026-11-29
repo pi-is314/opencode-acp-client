@@ -301,6 +301,63 @@ function update(sessionId, u) {
 // clears them, which is what the bridge's recovery path relies on.
 const staleCleared = new Set()
 
+function emitRichToolSet(sessionId, spec) {
+  const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
+  const tools = [
+    {
+      id: `${spec.prefix}-write`,
+      name: 'write_file',
+      title: `File ${spec.writeFile}`,
+      kind: 'edit',
+      rawInput: { Path: `${cwd}/${spec.writeFile}`, Content: spec.writeBody, Overwrite: true },
+      rawOutput: {},
+    },
+    {
+      id: `${spec.prefix}-edit`,
+      name: 'edit_file',
+      title: `File ${spec.editFile}`,
+      kind: 'edit',
+      rawInput: { Path: `${cwd}/${spec.editFile}`, Target: spec.oldText, Replacement: spec.newText },
+      rawOutput: {},
+    },
+    {
+      id: `${spec.prefix}-read`,
+      name: 'read_file',
+      title: `File ${spec.editFile}`,
+      kind: 'read',
+      rawInput: { Path: `${cwd}/${spec.editFile}`, StartLine: spec.startLine, EndLine: spec.endLine },
+      content: [{ type: 'content', content: { type: 'text', text: `line ${spec.startLine}` } }],
+    },
+    {
+      id: `${spec.prefix}-shell`,
+      name: 'run_command',
+      title: spec.command,
+      kind: 'execute',
+      rawInput: { CommandLine: spec.command },
+      content: [{ type: 'content', content: { type: 'text', text: spec.shellOut } }],
+    },
+  ]
+  for (const t of tools) {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: t.id,
+      ...(spec.includeName ? { name: t.name } : {}),
+      title: t.title,
+      kind: t.kind,
+      status: 'in_progress',
+      rawInput: t.rawInput,
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: t.id,
+      title: t.title,
+      status: 'completed',
+      ...(t.content ? { content: t.content } : {}),
+      ...(t.rawOutput ? { rawOutput: t.rawOutput } : {}),
+    })
+  }
+}
+
 function chunksOf(text) {
   const configured = process.env.FAKE_ACP_CHUNKS
   if (configured) return configured.split(',')
@@ -797,6 +854,21 @@ async function runPrompt(sessionId, prompt) {
       // session — the bridge state alone would prove nothing about the agent.
       (process.env.FAKE_ACP_CWD_IN_REPLY === '1' ? ` (cwd: ${sessions.get(sessionId)?.cwd ?? 'unknown'})` : '') +
       (process.env.FAKE_ACP_MODE_IN_REPLY === '1' ? ` [mode=${sessions.get(sessionId)?.mode ?? defaultModeValue()}]` : '')
+  if (process.env.FAKE_ACP_RICH_TOOLS === '1') {
+    emitRichToolSet(sessionId, {
+      prefix: 'call-rich',
+      writeFile: 'hello.py',
+      writeBody: "def greet():\n    return 'WRITE_BODY_OK'\n",
+      editFile: 'app.ts',
+      oldText: 'const oldMarker = 1;',
+      newText: 'const newMarker = 2;',
+      startLine: 5,
+      endLine: 24,
+      command: 'echo SHELL_CMD_OK',
+      shellOut: 'SHELL_CMD_OK\n',
+      includeName: true,
+    })
+  }
   for (const chunk of chunksOf(reply)) {
     update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
   }
@@ -1239,6 +1311,29 @@ async function onMessage(msg) {
         update(sessionId, {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'all checked' },
+        })
+      }
+      if (process.env.FAKE_ACP_REPLAY_RICH_TOOLS === '1') {
+        update(sessionId, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'replay check' },
+        })
+        emitRichToolSet(sessionId, {
+          prefix: 'rep-rich',
+          writeFile: 'replay.py',
+          writeBody: "def replay():\n    return 'REPLAY_WRITE_OK'\n",
+          editFile: 'replay.ts',
+          oldText: 'const replayOldMarker = 1;',
+          newText: 'const replayNewMarker = 2;',
+          startLine: 12,
+          endLine: 31,
+          command: 'echo REPLAY_SHELL_OK',
+          shellOut: 'REPLAY_SHELL_OK\n',
+          includeName: false,
+        })
+        update(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'REPLAY_TOOLS_DONE' },
         })
       }
       const loadModes =
