@@ -247,8 +247,8 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
 
 ### 5.1 ACP 与 opencode v2 两侧的硬事实
 
-- **`session/update` 有 14 个变体**（ACP v1.25.0 schema）：我们**翻译 9 种**、`plan`/`available_commands_update`/
-  `current_mode_update` **只记日志**、`notice`/`compaction_update`/`compaction_summary_chunk` **永远不会到达**
+- **`session/update` 有 14 个变体**（ACP v1.25.0 schema）：我们**翻译 10 种**、`available_commands_update`
+  **只记日志**、`notice`/`compaction_update`/`compaction_summary_chunk` **永远不会到达**
   （我们没有宣告 `session.notices` / `session.compaction`，而 opencode v2 也没有对应显示面）。
 - **取消语义**：`POST /api/session/:id/interrupt`（旧的 `/abort` 同样提供）回
   `200 {interrupted: boolean}`；取消时 ① 把未完成工具收成终止态 ② 把挂起权限回 `cancelled`

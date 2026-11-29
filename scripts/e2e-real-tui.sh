@@ -139,6 +139,9 @@ elif [ "$MODE" = "tool-stages" ]; then
 elif [ "$MODE" = "todo" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_SCENARIO=rich-turn FAKE_ACP_TODO=1 FAKE_ACP_REPLY=TODO_OK}"
   REPLY_TEXT="${REPLY_TEXT:-TODO_OK}"
+elif [ "$MODE" = "plan" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_PLAN=1 FAKE_ACP_CHECKLIST=1 FAKE_ACP_REPLY=PLAN_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-PLAN_OK}"
 elif [ "$MODE" = "shell" ] || [ "$MODE" = "shell-history" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "mode" ]; then
@@ -633,7 +636,7 @@ if [ "$MODE" = "todo" ]; then
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
   send_prompt "go"
   wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
-  sleep 2
+  wait_for_pane 'Todo' 'the Todo sidebar' 15 || fail "the live Todo sidebar never rendered"
   PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
   save_pane todo "$PANE"
   printf '%s' "$PANE" | grep -q 'Todo' && ok "the sidebar shows the todo heading" \
@@ -644,6 +647,56 @@ if [ "$MODE" = "todo" ]; then
     || fail "the in-progress todo is missing"
   printf '%s' "$PANE" | grep -q 'ship it' && ok "the pending todo is rendered" \
     || fail "the pending todo is missing"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=plan` — ACP `plan` updates + checklist-shaped tools render `# Todos`
+# and populate `<SidebarTodo>` across both live SSE and `session/load` replay.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "plan" ]; then
+  case "$TUI_VERSION" in
+    v2.0*) echo "  ! MODE=plan: this TUI ($TUI_VERSION) has no todo surface, skipping" >&2; exit 0 ;;
+  esac
+  tmux new-session -d -s "$CLIENT" -x 160 -y 42 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
+  send_prompt "go"
+  wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
+  wait_for_pane 'Todo' 'the Todo sidebar' 15 || fail "the live Todo sidebar never rendered"
+  PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane plan-live "$PANE"
+  printf '%s' "$PANE" | grep -q 'Todo' && ok "live sidebar shows the todo heading" \
+    || fail "live sidebar has no Todo section"
+  printf '%s' "$PANE" | grep -q 'Todos' && ok "live transcript renders # Todos card" \
+    || fail "live transcript missing # Todos card"
+  printf '%s' "$PANE" | grep -q 'first' && ok "live plan entry rendered" \
+    || fail "live plan entry missing"
+  printf '%s' "$PANE" | grep -q 'Checklist done' && ok "live checklist entry rendered" \
+    || fail "live checklist entry missing"
+
+  SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
+
+  tmux kill-session -t "$CLIENT" 2>/dev/null || true
+  tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
+
+  tmux new-session -d -s "$BRIDGE" -x 160 -y 42 \
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
+  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+
+  tmux new-session -d -s "$CLIENT" -x 160 -y 42 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
+  wait_for_pane 'REPLAY_PLAN_DONE' 'the replayed transcript' 90 || fail "replayed plan transcript never rendered"
+  wait_for_pane 'Todo' 'the replayed Todo sidebar' 15 || fail "the replayed Todo sidebar never rendered"
+  PANE_REPLAY="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane plan-replay "$PANE_REPLAY"
+  printf '%s' "$PANE_REPLAY" | grep -q 'Todo' && ok "replayed sidebar shows the todo heading" \
+    || fail "replayed sidebar has no Todo section"
+  printf '%s' "$PANE_REPLAY" | grep -q 'Replay plan step' && ok "replayed plan entry rendered" \
+    || fail "replayed plan entry missing"
+  printf '%s' "$PANE_REPLAY" | grep -q 'Replay checklist done' && ok "replayed checklist entry rendered" \
+    || fail "replayed checklist entry missing"
   exit "$FAILED"
 fi
 

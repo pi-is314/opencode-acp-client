@@ -9,6 +9,8 @@
 import { describe, expect, it } from 'vitest';
 import { chunkText, historyFromReplay } from '../src/acp-replay.js';
 import type { SessionUpdate } from '../src/acp/types.js';
+import { toSessionMessage } from '../src/server.js';
+import { BridgeState } from '../src/state.js';
 
 const u = (sessionUpdate: string, extra: Record<string, unknown> = {}): SessionUpdate =>
   ({ sessionUpdate, ...extra }) as SessionUpdate;
@@ -394,5 +396,89 @@ describe('historyFromReplay tool normalization and diff parity', () => {
     const files = (tool.metadata as { files?: Array<{ patch: string }> })?.files;
     expect(files?.[0]?.patch).toContain('fullNew');
     expect(files?.[0]?.patch).not.toContain('snippetNew');
+  });
+
+  it('projects replayed ACP plan updates and checklist tool calls as completed todowrite parts', () => {
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'plan it' } }),
+      u('plan', {
+        entries: [
+          { content: 'first', status: 'completed', priority: 'high' },
+          { content: 'second', status: 'in_progress', priority: 'medium' },
+        ],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-steps',
+        title: 'checklist',
+        kind: 'other',
+        rawInput: {
+          steps: [
+            { title: 'Step A', status: 'done' },
+            { title: 'Step B', status: 'todo' },
+          ],
+        },
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-steps',
+        status: 'completed',
+      }),
+      u('plan', { entries: [] }),
+    ]);
+
+    expect(entries).toHaveLength(2);
+    const assistant = entries[1]!;
+    expect(assistant.tools).toHaveLength(3);
+    expect(assistant.tools![0]).toMatchObject({
+      name: 'todowrite',
+      completed: true,
+      input: {
+        todos: [
+          { content: 'first', status: 'completed' },
+          { content: 'second', status: 'in_progress' },
+        ],
+      },
+    });
+    expect(assistant.tools![1]).toMatchObject({
+      callId: 'c-steps',
+      name: 'todowrite',
+      completed: true,
+      input: {
+        steps: [
+          { title: 'Step A', status: 'done' },
+          { title: 'Step B', status: 'todo' },
+        ],
+        todos: [
+          { content: 'Step A', status: 'completed' },
+          { content: 'Step B', status: 'pending' },
+        ],
+      },
+    });
+    expect(assistant.tools![2]).toMatchObject({
+      name: 'todowrite',
+      completed: true,
+      input: { todos: [] },
+    });
+
+    const state = new BridgeState();
+    const record = state.createSession({
+      directory: '/repo',
+      project: { id: 'p', directory: '/repo', canonical: '/repo' },
+    });
+    const projected = toSessionMessage(assistant, record);
+    const content = (projected.content ?? []) as Array<Record<string, unknown>>;
+    expect(content).toHaveLength(3);
+    expect(content[0]).toMatchObject({
+      type: 'tool',
+      name: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          todos: [
+            { content: 'first', status: 'completed' },
+            { content: 'second', status: 'in_progress' },
+          ],
+        },
+      },
+    });
   });
 });

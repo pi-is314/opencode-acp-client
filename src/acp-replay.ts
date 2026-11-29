@@ -18,6 +18,7 @@ import {
   isPartialToolInput,
   isSubagentToolName,
   mergeToolInput,
+  normalizePlanEntries,
   toolError,
   toolOutput as extractToolOutput,
   withClientInputKey,
@@ -337,6 +338,23 @@ export function historyFromReplay(
             part.metadata = tool.metadata;
           }
         }
+        break;
+      }
+      case 'plan': {
+        const todos = normalizePlanEntries(update['entries']);
+        if (!todos) break;
+        const entry = assistantFor(now);
+        const tool: HistoryTool = {
+          callId: `plan_${seq++}`,
+          name: 'todowrite',
+          input: { todos },
+          completed: true,
+          created: now,
+        };
+        entry.tools ??= [];
+        entry.tools.push(tool);
+        entry.parts ??= [];
+        entry.parts.push({ kind: 'tool', ...tool });
         break;
       }
       default:

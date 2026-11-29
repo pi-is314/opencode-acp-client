@@ -174,6 +174,11 @@ else
     bash scripts/e2e-real-tui.sh \
     || fail "e2e-real-tui (todo): the sidebar did not render the todowrite list"
 
+  step "e2e: real TUI, ACP plan updates & checklist tools render # Todos + Sidebar Todo (live + replay)"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=plan \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (plan): the TUI did not render plan/checklist todos"
+
   step "e2e: real TUI, reasoning variant persists across Home, live Session, and restarted Session"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=variant \
     bash scripts/e2e-real-tui.sh \

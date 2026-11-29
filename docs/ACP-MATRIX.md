@@ -14,7 +14,7 @@ method name below is from there, spelled exactly. The opencode v2 side is
 
 | Version | Status | What that means here |
 |---|---|---|
-| **v1 stable (1.25.0)** | the target | `initialize` sends `protocolVersion: 1`; 13 client→agent methods, 11 agent→client callbacks + `$/cancel_request`, 14 `session/update` variants (9 translated). Every ✅ in this file is judged against this schema |
+| **v1 stable (1.25.0)** | the target | `initialize` sends `protocolVersion: 1`; 13 client→agent methods, 11 agent→client callbacks + `$/cancel_request`, 14 `session/update` variants (10 translated). Every ✅ in this file is judged against this schema |
 | **unstable** (`schema.unstable.json`) | selectively consumed | `PromptResponse.usage` is read (opencode v2's only usage report — see §4). The unstable **methods** `session/fork`, `providers/*`, `nes/*`, `session/set_model` are **not called**: `set_model` was removed, and `fork` is not used even when an agent advertises it |
 | **v2 (draft)** | not implemented | v2 removes `session/load`, changes the update vocabulary (`state_update`, upserts) and drops `fs/*` / `terminal/*`. This client speaks v1 only; an agent that offers only v2 is unsupported. Zed's `v2.rs` is the reference we would follow if we add it |
 
@@ -148,7 +148,7 @@ on a callback with no answer hangs forever, because ACP has no timeout for this.
 | `user_message_chunk` | ✅ (no-op) | Nothing: the user's row comes from the prompt itself |
 | `tool_call` | ✅ | A tool card (this is what creates the row) |
 | `tool_call_update` | ✅ | Input, output, and the terminal state of that card |
-| `plan` | 🟡 logged | opencode v2 has **no todo surface**, so the agent's plan has nowhere to display. |
+| `plan` | ✅ | Emits a completed `todowrite` tool call (`# Todos` card + `<SidebarTodo>` in v2.1+); logged only if outside an active turn. |
 | `usage_update` | ✅ | Cost/token fields on the assistant row (the sidebar's context meter) |
 | `session_info_update` | ✅ | The session's title |
 | `config_option_update` | ✅ | The model/capability picker |

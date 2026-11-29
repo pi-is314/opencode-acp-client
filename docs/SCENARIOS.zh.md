@@ -82,7 +82,7 @@ TUI 发 `POST /api/session/:id/shell`；桥会等命令结束后发
 | 场景 | agent 干什么 | 由谁断言 | TUI 渲染成什么 | 渲染不了的原因 |
 |---|---|---|---|---|
 | `rich-turn` | 思考、调工具、再回复 | smoke 11 | 思考块、工具卡片、回复 | |
-| `plan` | 发一个 `plan` 更新 | smoke 12 | **什么都不渲染** | opencode v2 没有 todo 面。v2.0.28 上实测：屏幕上只有回复。我们只记日志（`ACP plan update … has no opencode v2 surface`）|
+| `plan` | 发 `plan` 更新（及清单类工具调用）| smoke 12、**真 TUI `MODE=plan`** | `# Todos` 卡片 + 侧栏 `Todo` 列表（实时 + 回放）| v2.0 没有 todo 面；v2.1+ 由客户端从已完成的 `todowrite` part 派生 |
 | `todo`（`FAKE_ACP_TODO=1`） | 用一份已完成的 todo 列表调 `todowrite` | **真 TUI `MODE=todo`** | 侧栏 `Todo` + 已完成/进行中/待办行 | |
 | `permission` | 请求权限并**等待**回答 | smoke 13（批准 + 拒绝）、**真 TUI `MODE=permission`** | 页脚 `△ Permission required` + `Allow once / Reject` | |
 | `elicit-form` | 提一个结构化问题 | smoke 14（取消路径）、**真 TUI `MODE=form`（渲染 → 作答 → 提交 → 关闭）** | 每个字段一屏 + 一个汇总屏；提示 `enter confirm`、`enter toggle`、`enter submit` | |

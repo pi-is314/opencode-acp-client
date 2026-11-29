@@ -166,21 +166,59 @@ describe('AcpTranslator', () => {
     expect(events.length).toBe(before);
   });
 
-  it('logs a plan update and emits nothing, because v2 has no todo surface', () => {
-    // opencode v2 removed todo entirely (PR #35989: tool, sidebar panel, events
-    // and the persisted table, no replacement named). An event nothing renders
-    // would look like a working feature, so the entries are logged instead.
-    const { translator, record, state, logs, types } = harness();
+  it('turns a plan update during a turn into a completed todowrite tool part and events', () => {
+    const { translator, record, state, events, types } = harness();
     const messageId = translator.beginTurn(record);
     translator.apply(record, {
       sessionUpdate: 'plan',
-      entries: [{ content: 'a', status: 'pending' }],
+      entries: [
+        { content: 'a', status: 'completed', priority: 'high' },
+        { content: 'b', status: 'in_progress', priority: 'medium' },
+        { content: 'c', status: 'pending', priority: 'low' },
+      ],
     });
     expect(types()).not.toContain('todo.updated');
-    // No part is created at all: v2 has no renderer for one.
-    expect(state.partsOf(record, messageId)).toHaveLength(0);
-    expect(logs.join('\n')).toContain('has no opencode v2 surface');
-    expect(logs.join('\n')).toContain('pending:a');
+    expect(types()).toContain('session.tool.input.started');
+    expect(types()).toContain('session.tool.input.ended');
+    expect(types()).toContain('session.tool.called');
+    expect(types()).toContain('session.tool.success');
+
+    const started = events.find((e) => e.type === 'session.tool.input.started');
+    expect(started?.data).toMatchObject({ name: 'todowrite' });
+    const success = events.find((e) => e.type === 'session.tool.success');
+    expect((success?.data as { content?: unknown[] }).content).toEqual([{ type: 'text', text: '' }]);
+
+    const parts = state.partsOf(record, messageId);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toMatchObject({
+      type: 'tool',
+      tool: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          todos: [
+            { content: 'a', status: 'completed' },
+            { content: 'b', status: 'in_progress' },
+            { content: 'c', status: 'pending' },
+          ],
+        },
+      },
+    });
+    const projected = projectMessage(state.getMessage(record, messageId)!, parts, { agent: 'acp' });
+    expect(projected.content?.[0]).toMatchObject({
+      type: 'tool',
+      name: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          todos: [
+            { content: 'a', status: 'completed' },
+            { content: 'b', status: 'in_progress' },
+            { content: 'c', status: 'pending' },
+          ],
+        },
+      },
+    });
   });
 
   it('keeps one tool part per toolCallId across updates', () => {
@@ -599,6 +637,60 @@ describe('the input key the client renders from', () => {
     expect(
       withClientInputKey({ text: 'summary', Content: 'real body', Path: '/a.py' }, 'edit', 'write_file'),
     ).toMatchObject({ content: 'real body', path: '/a.py' });
+  });
+
+  it('additively normalizes checklist shapes into input.todos and maps status synonyms', () => {
+    const stepsInput = {
+      steps: [
+        { title: 'Read code', status: 'done' },
+        { title: 'Write tests', status: 'running' },
+        { title: 'Skip old step', status: 'skipped' },
+        { title: 'Ship', status: 'todo' },
+      ],
+    };
+    expect(withClientInputKey(stepsInput, 'other', 'checklist')).toEqual({
+      ...stepsInput,
+      todos: [
+        { content: 'Read code', status: 'completed' },
+        { content: 'Write tests', status: 'in_progress' },
+        { content: 'Skip old step', status: 'cancelled' },
+        { content: 'Ship', status: 'pending' },
+      ],
+    });
+
+    const planInput = {
+      explanation: 'update',
+      plan: [
+        { step: 'A', status: 'complete' },
+        { step: 'B', status: 'active' },
+        { step: 'C', status: 'failed' },
+        { step: 'D', status: 'canceled' },
+      ],
+    };
+    expect(withClientInputKey(planInput, 'other', 'planner')).toEqual({
+      ...planInput,
+      todos: [
+        { content: 'A', status: 'completed' },
+        { content: 'B', status: 'in_progress' },
+        { content: 'C', status: 'cancelled' },
+        { content: 'D', status: 'cancelled' },
+      ],
+    });
+
+    // Preserves valid canonical todos untouched, and skips non-checklist inputs.
+    const validTodos = { todos: [{ content: 'Already valid', status: 'completed' }] };
+    expect(withClientInputKey(validTodos, 'other', 'todowrite')).toEqual(validTodos);
+    // An empty `todos: []` alongside a valid `steps` array still extracts `todos`.
+    expect(
+      withClientInputKey({ todos: [], steps: [{ title: 'Recovered', status: 'done' }] }, 'other', 'checklist'),
+    ).toEqual({
+      todos: [{ content: 'Recovered', status: 'completed' }],
+      steps: [{ title: 'Recovered', status: 'done' }],
+    });
+    expect(withClientInputKey({ plan: 'plain text', steps: 5 }, 'other', 'other')).toEqual({
+      plan: 'plain text',
+      steps: 5,
+    });
   });
 });
 
@@ -1078,5 +1170,52 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
       expect(part.tool).toBe('write');
       expect(part.state.input).toMatchObject({ path: '/repo/deferred.py', content: 'print(1)\n' });
     }
+  });
+
+  it('infers todowrite and normalizes todos for a live checklist tool_call', () => {
+    const { translator, record, state, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-checklist',
+      title: 'custom_checklist',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        steps: [
+          { title: 'Inspect', status: 'done' },
+          { title: 'Patch', status: 'running' },
+        ],
+      },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-checklist',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Updated' } }],
+    });
+
+    const started = events.find((e) => e.type === 'session.tool.input.started');
+    expect(started?.data).toMatchObject({ name: 'todowrite' });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part).toMatchObject({
+      type: 'tool',
+      tool: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          steps: [
+            { title: 'Inspect', status: 'done' },
+            { title: 'Patch', status: 'running' },
+          ],
+          todos: [
+            { content: 'Inspect', status: 'completed' },
+            { content: 'Patch', status: 'in_progress' },
+          ],
+        },
+      },
+    });
   });
 });

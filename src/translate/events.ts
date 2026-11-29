@@ -16,8 +16,8 @@
  *                          never stops.
  *   tool_call / _update  → one `tool` part per `toolCallId`, status mapped from
  *                          ACP's free-form status strings.
- *   plan                 → logged only; opencode v2 has no todo surface
- *                          rather than a wall of text.
+ *   plan                 → completed `todowrite` tool part during an active turn
+ *                          (feeds `# Todos` and `<SidebarTodo>` in v2.1+).
  *   user_message_chunk   → dropped. The bridge already appended the user's
  *                          message when `/prompt` was called; echoing it again
  *                          duplicates the bubble.
@@ -1080,38 +1080,7 @@ export class AcpTranslator {
     // The TUI builds tool rows exclusively from these. `input.started` is the
     // only one that creates the row, so it must be first and exactly once.
     if (!existing) {
-      this.sink.emit({
-        type: EVENT.toolInputStarted,
-        data: { sessionID: record.session.id, assistantMessageID: messageId, id, name },
-        location: this.location,
-      });
-      this.sink.emit({
-        type: EVENT.toolInputEnded,
-        data: {
-          sessionID: record.session.id,
-          assistantMessageID: messageId,
-          id,
-          text: toolInputSummary(normalized),
-        },
-        location: this.location,
-      });
-      this.sink.emit({
-        type: EVENT.toolCalled,
-        data: {
-          sessionID: record.session.id,
-          assistantMessageID: messageId,
-          id,
-          // The client stores `running`/`completed` inputs as a record and runs
-          // `Object.entries` over it; `null`/`undefined` crashes the whole TUI
-          // ("Object.entries requires that input parameter not be null or undefined").
-          // A tool whose first frame carries no input still gets an empty record, and
-          // the real input arrives (and replaces it) with the next update.
-          input: normalized === undefined ? {} : normalized,
-          executed: true,
-          state: undefined,
-        },
-        location: this.location,
-      });
+      this.emitToolCreatedEvents(record, messageId, id, name, normalized);
     } else if (JSON.stringify(normalized ?? null) !== JSON.stringify(lastInput)) {
       // ★ The row was created with the input of its FIRST frame — and agents stream that
       // input. `dsh --profile <profile>` announces a bash call with
@@ -1141,34 +1110,12 @@ export class AcpTranslator {
     // This does not excuse the turn — `executionStarted` already marked the session
     // busy, and `endTurn` sets the real end time and the outcome.
     if (status === 'completed' || status === 'error') {
-      const message = this.state.getMessage(record, messageId);
-      if (message && message.time.completed === undefined) {
-        message.time = { ...message.time, completed: Date.now() };
-        this.sink.emit({
-          type: EVENT.messageUpdated,
-          data: { sessionID: record.session.id, messageID: messageId, completed: true },
-          location: this.location,
-        });
-      }
+      this.markMessageCompleted(record, messageId);
     }
 
     const toolResult = part.type === 'tool' ? part.state.output : undefined;
     if (status === 'completed') {
-      this.sink.emit({
-        type: EVENT.toolSuccess,
-        data: {
-          sessionID: record.session.id,
-          assistantMessageID: messageId,
-          id,
-          executed: true,
-          metadata: mergedMetadata,
-          // `content` is REQUIRED here and must be non-empty (`Schema.NonEmptyArray`), so a tool
-          // that produced nothing still gets one empty text entry instead of `[]`.
-          content: [{ type: 'text', text: displayText(toolResult) ?? '' }],
-          resultState: undefined,
-        },
-        location: this.location,
-      });
+      this.emitToolSuccessEvent(record, messageId, id, mergedMetadata, displayText(toolResult) ?? '');
     } else if (status === 'error') {
       this.sink.emit({
         type: EVENT.toolFailed,
@@ -1196,22 +1143,125 @@ export class AcpTranslator {
     }
   }
 
+  private emitToolCreatedEvents(
+    record: SessionRecord,
+    messageId: string,
+    id: string,
+    name: string,
+    normalized: unknown,
+  ): void {
+    this.sink.emit({
+      type: EVENT.toolInputStarted,
+      data: { sessionID: record.session.id, assistantMessageID: messageId, id, name },
+      location: this.location,
+    });
+    this.sink.emit({
+      type: EVENT.toolInputEnded,
+      data: {
+        sessionID: record.session.id,
+        assistantMessageID: messageId,
+        id,
+        text: toolInputSummary(normalized),
+      },
+      location: this.location,
+    });
+    this.sink.emit({
+      type: EVENT.toolCalled,
+      data: {
+        sessionID: record.session.id,
+        assistantMessageID: messageId,
+        id,
+        // The client stores `running`/`completed` inputs as a record and runs
+        // `Object.entries` over it; `null`/`undefined` crashes the whole TUI
+        // ("Object.entries requires that input parameter not be null or undefined").
+        // A tool whose first frame carries no input still gets an empty record, and
+        // the real input arrives (and replaces it) with the next update.
+        input: normalized === undefined ? {} : normalized,
+        executed: true,
+        state: undefined,
+      },
+      location: this.location,
+    });
+  }
+
+  private emitToolSuccessEvent(
+    record: SessionRecord,
+    messageId: string,
+    id: string,
+    metadata: Record<string, unknown>,
+    text: string,
+  ): void {
+    this.sink.emit({
+      type: EVENT.toolSuccess,
+      data: {
+        sessionID: record.session.id,
+        assistantMessageID: messageId,
+        id,
+        executed: true,
+        metadata,
+        // `content` is REQUIRED here and must be non-empty (`Schema.NonEmptyArray`), so a tool
+        // that produced nothing still gets one empty text entry instead of `[]`.
+        content: [{ type: 'text', text }],
+        resultState: undefined,
+      },
+      location: this.location,
+    });
+  }
+
+  private markMessageCompleted(record: SessionRecord, messageId: string): void {
+    const message = this.state.getMessage(record, messageId);
+    if (message && message.time.completed === undefined) {
+      message.time = { ...message.time, completed: Date.now() };
+      this.sink.emit({
+        type: EVENT.messageUpdated,
+        data: { sessionID: record.session.id, messageID: messageId, completed: true },
+        location: this.location,
+      });
+    }
+  }
+
   /**
-   * ACP `plan` updates have nowhere to go. opencode v2 removed todo entirely
-   * (PR #35989: tool, sidebar panel, events and the persisted table, with no
-   * stated replacement), so there is no event to emit and no route to serve. The
-   * entries are logged rather than dropped silently.
+   * ACP `plan` updates → completed `todowrite` tool part.
+   *
+   * OpenCode v2.1+ renders `# Todos` cards and the right-hand `<SidebarTodo>` panel
+   * client-side from the latest completed `todowrite` tool part's `state.input.todos`
+   * (`packages/tui/src/util/todo.ts`). When a `plan` arrives outside an active turn,
+   * log it without starting a phantom busy turn.
    */
   private applyPlan(record: SessionRecord, update: SessionUpdate): void {
-    const entries = update['entries'];
-    if (!Array.isArray(entries)) return;
-    const todos = entries.map((entry) => {
-      const e = entry as { content?: string; status?: string };
-      return `${String(e.status ?? 'pending')}:${String(e.content ?? '')}`;
-    });
-    this.log(
-      `[bridge] ACP plan update (${todos.length} entries) has no opencode v2 surface: ${todos.join(' | ')}`,
-    );
+    const todos = normalizePlanEntries(update['entries']);
+    if (!todos) return;
+    const messageId = this.activeMessage.get(record.session.id);
+    if (!record.busy || !messageId) {
+      this.log(`[bridge] ACP plan update (${todos.length} entries) outside an active turn`);
+      return;
+    }
+
+    this.ensureStep(record, messageId);
+    this.closeOpenTextParts(record, messageId);
+
+    const id = this.state.newId('prt');
+    const now = Date.now();
+    const input = { todos };
+    const part: Part = {
+      id,
+      sessionID: record.session.id,
+      messageID: messageId,
+      type: 'tool',
+      callID: `plan_${id}`,
+      tool: 'todowrite',
+      state: {
+        status: 'completed',
+        input,
+        metadata: {},
+        time: { start: now, end: now },
+      },
+    };
+    this.state.upsertPart(record, messageId, part);
+    this.emitPartUpdated(record, messageId, part);
+    this.emitToolCreatedEvents(record, messageId, id, 'todowrite', input);
+    this.markMessageCompleted(record, messageId);
+    this.emitToolSuccessEvent(record, messageId, id, {}, '');
   }
 
   private emitPartUpdated(record: SessionRecord, messageId: string, part: Part): void {
@@ -1406,6 +1456,10 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
   if (typeof record['limit'] !== 'number' && start !== undefined && end !== undefined && start > 0 && end >= start) {
     added['limit'] = end - start + 1;
   }
+  if (!isCanonicalTodoArray(record['todos'])) {
+    const todos = extractChecklistTodos(record);
+    if (todos) added['todos'] = todos;
+  }
   return Object.keys(added).length === 0 ? input : { ...record, ...added };
 }
 
@@ -1495,8 +1549,92 @@ const MANAGEMENT_TOOL = /agent|message|job|task_|_task|manager|delegate/i;
 
 const NATIVE_TOOL_NAMES = new Set([
   'bash', 'shell', 'edit', 'write', 'read', 'list', 'glob', 'grep', 'webfetch', 'websearch',
-  'task', 'patch', 'batch', 'lsp', 'question', 'skill', 'invalid',
+  'task', 'patch', 'batch', 'lsp', 'todowrite', 'question', 'skill', 'invalid',
 ]);
+
+export type NormalizedTodoStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled';
+
+export interface NormalizedTodo {
+  content: string;
+  status: NormalizedTodoStatus;
+}
+
+const CHECKLIST_ARRAY_KEYS = ['todos', 'steps', 'plan', 'entries'] as const;
+const CHECKLIST_TEXT_KEYS = ['content', 'title', 'step', 'text'] as const;
+const CANONICAL_TODO_STATUSES = new Set<string>(['pending', 'in_progress', 'completed', 'cancelled']);
+const CHECKLIST_STATUS_MAP: Record<string, NormalizedTodoStatus> = {
+  pending: 'pending',
+  todo: 'pending',
+  not_started: 'pending',
+  'not-started': 'pending',
+  in_progress: 'in_progress',
+  'in-progress': 'in_progress',
+  running: 'in_progress',
+  active: 'in_progress',
+  done: 'completed',
+  complete: 'completed',
+  completed: 'completed',
+  cancelled: 'cancelled',
+  canceled: 'cancelled',
+  skipped: 'cancelled',
+  failed: 'cancelled',
+};
+
+function parseChecklistItem(item: unknown, requireKnownStatus: boolean): NormalizedTodo | undefined {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
+  const obj = item as Record<string, unknown>;
+  const rawText = valueByKeyName(obj, CHECKLIST_TEXT_KEYS);
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) return undefined;
+  const rawStatus = valueByKeyName(obj, ['status']);
+  const mapped = typeof rawStatus === 'string' ? CHECKLIST_STATUS_MAP[rawStatus.trim().toLowerCase()] : undefined;
+  if (requireKnownStatus && !mapped) return undefined;
+  return { content: rawText, status: mapped ?? 'pending' };
+}
+
+export function normalizePlanEntries(entries: unknown): NormalizedTodo[] | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  const result: NormalizedTodo[] = [];
+  for (const item of entries) {
+    const todo = parseChecklistItem(item, false);
+    if (todo) result.push(todo);
+  }
+  return result;
+}
+
+export function extractChecklistTodos(input: unknown): NormalizedTodo[] | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const record = input as Record<string, unknown>;
+  for (const key of CHECKLIST_ARRAY_KEYS) {
+    const rawList = valueByKeyName(record, [key]);
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const parsed: NormalizedTodo[] = [];
+    let valid = true;
+    for (const item of rawList) {
+      const todo = parseChecklistItem(item, true);
+      if (!todo) {
+        valid = false;
+        break;
+      }
+      parsed.push(todo);
+    }
+    if (valid) return parsed;
+  }
+  return undefined;
+}
+
+function isCanonicalTodoArray(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const obj = item as Record<string, unknown>;
+    return (
+      typeof obj['content'] === 'string' &&
+      obj['content'].length > 0 &&
+      typeof obj['status'] === 'string' &&
+      CANONICAL_TODO_STATUSES.has(obj['status'])
+    );
+  });
+}
 
 /**
  * Which row component opencode's TUI should draw for a tool call.
@@ -1601,6 +1739,7 @@ function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
 
   // Shell first: a command field is unambiguous, whatever else travels with it.
   if (has(...COMMAND_KEYS, 'arguments')) return 'shell';
+  if (extractChecklistTodos(input)) return 'todowrite';
   if (has('pattern', 'regex', 'query', 'search')) return 'grep';
   if (has('glob') && !has(...CONTENT_KEYS, ...OLD_SIDE_KEYS, 'new_string')) return 'list';
   if (has(...PATH_KEYS)) {

@@ -269,8 +269,8 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
 
 ### 5.1 Hard facts on the ACP and opencode v2 sides
 
-- **`session/update` has 14 variants** (ACP v1.25.0 schema): we **translate 9**, `plan`/`available_commands_update`/
-  `current_mode_update` are **logged only**, and `notice`/`compaction_update`/`compaction_summary_chunk` **never arrive at all**
+- **`session/update` has 14 variants** (ACP v1.25.0 schema): we **translate 10**, `available_commands_update` is
+  **logged only**, and `notice`/`compaction_update`/`compaction_summary_chunk` **never arrive at all**
   (we do not advertise `session.notices` / `session.compaction`, and opencode v2 has no surface to show them either).
 - **Cancellation semantics**: `POST /api/session/:id/interrupt` (the older `/abort` is served too) answers
   `200 {interrupted: boolean}`; on cancel ① unfinished tools are closed into a terminal state ② pending permissions are answered `cancelled`

@@ -141,14 +141,13 @@ opencode 的 TUI 有 `/cd`，服务端把它实现成 `session.move`：会话 id
 
 | ACP 侧 | opencode v2 | 依据 |
 |---|---|---|
-| `plan` 更新（agent 的待办）| **没有 todo 面** | opencode v2 TUI 没有 todo 能力 |
 | 子 agent | 只以**工具卡片**呈现，从不作为子会话 | ACP 每次 prompt 只携带一条会话，没有子会话可映射；子 agent 活动改以工具行呈现 |
 | `lsp` 配置 | 接受但**不运行** | `/docs/migrate-v1` 原文：`V2 accepts and preserves lsp configuration, but it does not run language servers, expose LSP tools, or produce LSP diagnostics.` 这是迁移文档里**唯一**一处明确指出替代方案的地方（改用项目的 lint / typecheck / 编译器命令）。|
 | v2 的内建 agent（`build` / `plan` / `general` / `explore`）| **未暴露** | ACP 没有 agent/mode 列表 —— agent 的 `session/new` 只通过 config options 广告模型与推理强度，别的没有。因此 `/api/agent` 只返回一个合成的 primary agent。切换 agent 是空操作，桥**如实回 204**，不假装。|
 
 ### 侧栏实际能显示什么
 
-`context`（tokens 与百分比）、以及**当前目录与分支**。v1 侧栏里的其它东西 —— context detail、compact、opencode v2 版本、LSP 状态、todo、MCP server —— 在 v2 里**没有可挂靠的对象**。MCP 尤其没有列表可渲染：ACP 不携带列表（`session/new` 的 servers 是**客户端**输入），客户端不是 MCP 宿主，我们也不提供 MCP server 列表，所以侧栏的 MCP 区域就是空的。
+`context`（tokens 与百分比）、**当前目录与分支**，以及 `Todo`（v2.1+ 由客户端从最近一条已完成的 `todowrite` 工具调用派生，包含 ACP `plan` 更新与归一化后的清单类工具）。v1 侧栏里的其它东西 —— context detail、compact、opencode v2 版本、LSP 状态、MCP server —— 在 v2 里**没有可挂靠的对象**。MCP 尤其没有列表可渲染：ACP 不携带列表（`session/new` 的 servers 是**客户端**输入），客户端不是 MCP 宿主，我们也不提供 MCP server 列表，所以侧栏的 MCP 区域就是空的。
 
 "用 agent 自己的配置参数跑一次来发现 MCP"这条老路是**故意移除**的：它假定了对面是哪个 agent，
 而对不认 argv 的 agent 它会一直等到超时 —— 把 ready 行也拖住，看起来像是客户端坏了。

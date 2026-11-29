@@ -95,7 +95,7 @@ Screens are captured to `.artifacts/`.
 | scenario | the agent… | asserted by | the TUI renders | if nothing, why |
 |---|---|---|---|---|
 | `rich-turn` | thinks, calls a tool, then replies | smoke 11 | thinking block, tool card, reply | |
-| `plan` | sends a `plan` update | smoke 12 | **nothing** | opencode v2 has no todo surface. Measured on v2.0.28: on screen there is only the reply. We log it (`ACP plan update … has no opencode v2 surface`). |
+| `plan` | sends a `plan` update (and checklist tool calls) | smoke 12, **real TUI `MODE=plan`** | `# Todos` card + sidebar `Todo` list (live + replay) | v2.0 has no todo surface; v2.1+ derives todos client-side from completed `todowrite` parts |
 | `todo` (`FAKE_ACP_TODO=1`) | calls `todowrite` with a completed todo list | **real TUI `MODE=todo`** | sidebar `Todo` + completed/in-progress/pending rows | |
 | `permission` | asks, then waits for the answer | smoke 13 (approve + reject), **real TUI `MODE=permission`** | `△ Permission required` footer, `Allow once / Reject` | |
 | `elicit-form` | asks a structured question | smoke 14 (cancel path), **real TUI `MODE=form` (renders, answers, submits, closes)** | one screen per field plus a summary; hints `enter confirm`, `enter toggle`, `enter submit` | |
