@@ -3,6 +3,12 @@
 > English: [AGENTS.md](AGENTS.md)
 
 > **本文件 = 入口**：这个项目是什么、边界在哪、哪些事实已经核实过、怎么验证。
+> ★ **本仓库从单一提交开始。** 更早的历史在 **`../opencode-acp-client-frozen/`**（405 条提交），
+> 已冻结（`pre-commit` / `pre-push` 拒绝写入），只供查阅。**在断定某个设计"随意"之前先读它** ——
+> 今天代码背后的理由就活在那里。实例：`src/translate/events.ts` 里"轮次外收到 update 就自动建消息"
+> 这条规则看着像顺手为之，而该仓库里 `git show 65a97a4` 说明它存在是因为一个**失败的** tool
+>（`[tool error: FS_STALE_VERSION]`）否则会让 spinner 永远转下去。一行费解的代码，通常是一个修过的 bug。
+
 > **事实以本文件为准**；协议细节见 [docs/PROTOCOL.md](docs/PROTOCOL.md)、
 > [docs/ACP-MATRIX.md](docs/ACP-MATRIX.md)、[docs/COMPAT-OPENCODE.md](docs/COMPAT-OPENCODE.md)。
 

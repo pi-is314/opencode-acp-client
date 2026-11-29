@@ -183,3 +183,42 @@ Hypothesis (to verify, not yet measured): dsh's `tool_call` frame carries no usa
 name fallback chain (`update['name']` -> title -> kind -> 'tool') ends up on a value
 that stringifies to `{`, or the TUI's shell row takes `input.command` from an object.
 Measure with OPENCODE_ACP_CLIENT_TRACE=1 before changing anything.
+
+## 待修：agent 自发的 turn 永远收不了尾 —— kimi 的后台任务看起来像"没下文"
+
+**现象。** 用 `kimi acp`，`Bash(run_in_background: true)` 立刻返回、`session/prompt` 回答
+`end_turn`。任务随后继续跑（暴露这个问题的会话里跑了 65 秒）并完成，但屏幕上永远不显示结果 ——
+再发一句话才看得到。
+
+**kimi 实际做了什么 —— 读的是它自己的源码，不是推测。**
+
+- `docs/en/reference/kimi-acp.md`：*"当 Kimi 自己发起一个 turn 时 —— **为了汇报完成的后台任务**、
+  `Stop` hook 阻塞后继续、或跑定时任务 —— `kimi acp` 通过 `session/update` 把回复和工具调用发给
+  IDE，**即使在之前那个 `session/prompt` 已经结束之后**。"*
+- `packages/acp-server/src/session.ts`：`AGENT_STARTED_ORIGIN_KINDS = {task, cron_job, cron_missed,
+  system_trigger}`，而 `dispatchTurnEvent` 让这些 turn **不需要 prompt driver** 也能通过。
+- `docs/en/reference/tools.md`：*"后台模式立刻返回 task ID，任务完成时自动通知 Agent。"*
+
+所以 ACP 收到了这些 update，**不是桥把它们丢了**。
+
+**桥已经做了什么（以及为什么它不是单纯坏了）。** `applyToolCall` 拿到的
+`messageId()` = `activeMessage.get(...) ?? ensureMessage(record)`，而 `ensureMessage` 调用
+`beginTurn`。因此**轮次外的 update 会新开一条 assistant 消息**，而不是被丢弃 ——
+`src/translate/events.ts` 里的设计注释写得很明白（"apply() creates an assistant row when none is
+active"）。
+
+**真正的缺口。** `beginTurn` 会 emit `session.status: busy` 和 `turnWait`；但**永远没有人** emit
+对应的 `succeeded`，因为 **ACP 没有 turn 结束后的事件**：`session/prompt` 只回答一次，而
+agent 自发的 turn 根本没有请求可以被回答。结果就压在那套 `beginTurn` 记账一直没关着。
+
+★ **动手之前先读冻结历史**（`../opencode-acp-client-frozen`，`git show 65a97a4`）：
+*一个结束的 tool 必须结束这一轮的进度指示* —— 一个**失败的** tool（`[tool error:
+FS_STALE_VERSION]`）曾经让 spinner 永远转下去，修法是"completed/error 的 tool 把它的消息标记为
+completed"。那个机制还在（`events.ts`，`status === 'completed' || status === 'error'`），所以 kimi
+任务的**工具行**应该会自己停下来。未知的是：当一条消息是由 update 而不是 prompt 开启的时候，
+它的 `completed` 会不会被报出去 —— **先量这件事再设计修法**，否则"修法"会把 65a97a4 去掉的那个
+转圈重新造出来。
+
+**可能的修法形状（未定）。** 给 agent 自发的 turn 一条收尾的路：要么"一段时间没有
+`session/update` 就关闭"，要么让工具完成那条路径顺便关掉它创建的消息。两者都需要 fake agent
+能**在没有 prompt 的情况下开启一个 turn** —— 它今天做不到。

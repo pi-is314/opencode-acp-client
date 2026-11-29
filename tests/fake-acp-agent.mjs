@@ -555,6 +555,21 @@ async function runPrompt(sessionId, prompt) {
     }
   }
 
+  // ★ `FAKE_ACP_LEAVE_TOOL_OPEN=1` is kimi's shape, measured against its own wire log: an agent
+  // that starts a DETACHED background task reports the "start" as a completed tool call and answers
+  // `end_turn` immediately, while the work keeps running with no channel to report it. What the
+  // client does with a turn that ends while a tool is still open is therefore a real question, not
+  // a synthetic one.
+  if (process.env.FAKE_ACP_LEAVE_TOOL_OPEN === '1') {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-detached',
+      title: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'long-running-background-task' },
+    })
+  }
   if (process.env.FAKE_ACP_TOOL === '1') {
     update(sessionId, {
       sessionUpdate: 'tool_call',

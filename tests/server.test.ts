@@ -220,6 +220,43 @@ describe('SSE-driven flows', () => {
     }
   });
 
+  it('does not leave a spinner running when the agent ends a turn with a tool open', async () => {
+    // ★ kimi's shape, measured against its own wire log: `Bash(detached: true)` reports the START as
+    // a completed action, answers `end_turn` immediately, and the real work keeps running with no
+    // channel to report back — ACP has no post-turn event and `session/prompt` answers once.
+    //
+    // We cannot invent that channel. What we must not do is hand the client a tool that stays
+    // `in_progress` forever: the person sees a spinner that will never stop, next to a turn that
+    // produced nothing, and only finds out by typing another message.
+    const { url } = await start({ FAKE_ACP_LEAVE_TOOL_OPEN: '1' });
+    const session = await createSession(url);
+    const stream = openStream(url);
+    try {
+      await stream.ready;
+      await prompt(url, session, 'start a background task');
+      await stream.until((types) => types.includes('session.execution.succeeded'), 20_000);
+      const messages = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+        data: Array<{ id?: string }>;
+      };
+      const statuses: string[] = [];
+      for (const info of messages.data ?? []) {
+        if (!info.id) continue;
+        const detail = (await (await fetch(`${url}/api/session/${session}/message/${info.id}`)).json()) as {
+          data?: { content?: Array<{ type?: string; state?: { status?: string } }> };
+        };
+        for (const part of detail.data?.content ?? []) {
+          if (part.type === 'tool' && part.state?.status) statuses.push(part.state.status);
+        }
+      }
+      // It must not be rewritten to a success either: the agent said the turn ended, and inventing
+      // "completed" for a task we know nothing about would be a lie the UI cannot take back.
+      expect(statuses).not.toContain('pending');
+      expect(statuses).not.toContain('in_progress');
+    } finally {
+      stream.close();
+    }
+  });
+
   it('answers every client from the same session state', async () => {
     // There is one copy of the state: whoever asks sees the same sessions, titles and models. That
     // is what makes a browser page and a TUI the same conversation rather than two.

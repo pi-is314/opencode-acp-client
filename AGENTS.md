@@ -21,8 +21,14 @@
 | **Outward identity** | community-maintained, not affiliated with opencode |
 
 
-> ★ **This repository starts from a single commit.** The older history lives in the old working
-> directory, which is frozen (`pre-commit` / `pre-push` refuse to write) and exists to be read.
+> ★ **This repository starts from a single commit.** The older history lives in
+> **`../opencode-acp-client-frozen/`** (405 commits), which is frozen (`pre-commit` / `pre-push`
+> refuse to write) and exists to be read. **Read it before claiming a design is arbitrary**: it is
+> where the reasons behind today's code live. Worked example — the "auto-create a message when an
+> update arrives outside a turn" rule in `src/translate/events.ts` looks like a convenience, and
+> `git show 65a97a4` in that repo shows it exists because a FAILED tool (`[tool error:
+> FS_STALE_VERSION]`) otherwise left the spinner running forever. A surprising line is usually a
+> fixed bug.
 
 ---
 
