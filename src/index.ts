@@ -31,7 +31,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { accessSync, constants, createWriteStream, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -147,7 +147,15 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'ps' | 'stop' | 'sessions' | 'upgrade';
+  bridgeCommand?: 'ps' | 'stop' | 'sessions' | 'upgrade' | 'daemon' | 'supervisor';
+  /** `--agent-name <name>`: the identity this daemon answers to. */
+  agentName?: string;
+  /** `--no-supervisor`: run standalone (the supervisor passes it to its children). */
+  noSupervisor: boolean;
+  /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
+  supervisorPort?: number;
+  /** `--opencode-bin <path>`: what the web-UI helper is started from. */
+  opencodeBin?: string;
   /** `--web-proxy <url>`: serve the opencode web UI, borrowed from that server. */
   webProxy?: string;
   /** `--web-password <pass>`: what the web UI must present. */
@@ -427,6 +435,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let webProxy: string | undefined;
   /** `--web-password <pass>` (or OPENCODE_WEB_PASSWORD): what that page must present. */
   let webPassword: string | undefined;
+  /** `--agent-name`: the identity a daemon answers to, and what a client attaches by. */
+  let agentName: string | undefined;
+  /** `--no-supervisor`: this process is a daemon owned by a supervisor, or deliberately alone. */
+  let noSupervisor = false;
+  /** `--supervisor-port`: where the supervisor itself listens. */
+  let supervisorPort: number | undefined;
+  /** `--opencode-bin`: the binary the web-UI helper is started from. */
+  let opencodeBin: string | undefined;
   // The bridge's workspace: the FIRST bare positional (opencode's own
   // `opencode [flags] [<directory>]` spelling), defaulting to the cwd.
   let directory: string | undefined;
@@ -458,7 +474,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
-  let bridgeCommand: 'ps' | 'stop' | 'sessions' | 'upgrade' | undefined;
+  let bridgeCommand: 'ps' | 'stop' | 'sessions' | 'upgrade' | 'daemon' | 'supervisor' | undefined;
   let psJson = false;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
@@ -570,6 +586,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           lastWasForwardedFlag = false;
           continue;
         }
+        // ★ `daemon` and `supervisor` are ours. `daemon` runs one bridge in the foreground for a
+        // supervisor to own; `supervisor` is the parent that starts daemons and the web-UI helper.
+        if (arg === 'daemon') {
+          bridgeCommand = 'daemon';
+          lastWasForwardedFlag = false;
+          continue;
+        }
+        if (arg === 'supervisor') {
+          bridgeCommand = 'supervisor';
+          lastWasForwardedFlag = false;
+          continue;
+        }
         // `sessions` and `ls` are ours too: opencode has both words (`opencode session`),
         // so `ls` only claims the slot when nothing has been parsed as native — the
         // `OPENCODE_SUBCOMMANDS` check below still wins for the bare `opencode` words.
@@ -634,6 +662,24 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     if (arg === '--bridge-host' || arg.startsWith('--bridge-host=')) {
       host = arg === '--bridge-host' ? String(argv[++index]) : arg.slice('--bridge-host='.length);
       hostSpecified = true;
+      continue;
+    }
+    if (arg === '--agent-name' || arg.startsWith('--agent-name=')) {
+      agentName = arg === '--agent-name' ? String(argv[++index]) : arg.slice('--agent-name='.length);
+      continue;
+    }
+    if (arg === '--no-supervisor') {
+      noSupervisor = true;
+      continue;
+    }
+    if (arg === '--supervisor-port' || arg.startsWith('--supervisor-port=')) {
+      supervisorPort = Number(
+        arg === '--supervisor-port' ? argv[++index] : arg.slice('--supervisor-port='.length),
+      );
+      continue;
+    }
+    if (arg === '--opencode-bin' || arg.startsWith('--opencode-bin=')) {
+      opencodeBin = arg === '--opencode-bin' ? String(argv[++index]) : arg.slice('--opencode-bin='.length);
       continue;
     }
     if (arg === '--web-proxy' || arg.startsWith('--web-proxy=')) {
@@ -794,6 +840,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     psKill,
     webProxy,
     webPassword,
+    agentName,
+    noSupervisor,
+    supervisorPort,
+    opencodeBin,
     stopPid,
     stopAll,
     agentCommand,
@@ -1673,6 +1723,87 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
 }
 
 /**
+ * `oc-acp-client supervisor`
+ *
+ * The parent of every daemon and the web-UI helper on this machine. It is started detached by
+ * whichever command needs an agent first, and it is the only process that knows what it started —
+ * so stopping it stops everything, and a SIGKILL on it cannot orphan an agent.
+ *
+ * ★ It is not a router: each daemon keeps its own port. A desktop or a browser points at a URL and
+ * gets exactly one agent, which is the shape users already had.
+ */
+async function runSupervisorCommand(args: ParsedArgs): Promise<void> {
+  const { Supervisor } = await import('./supervisor-server.js');
+  const { findSupervisor } = await import('./supervisor.js');
+  const running = findSupervisor();
+  if (running && running.record.pid !== process.pid) {
+    process.stdout.write(`  a supervisor is already running (pid ${running.record.pid})\n`);
+    return;
+  }
+  const password =
+    args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
+  const supervisor = new Supervisor({
+    host: '127.0.0.1',
+    port: args.supervisorPort ?? 0,
+    version: PACKAGE_VERSION,
+    webPassword: password,
+    ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+    onLog: (line) => process.stdout.write(`${line}\n`),
+  });
+  const address = await supervisor.listen();
+  process.stdout.write(`  supervisor ready: http://${address.host}:${address.port} (pid ${process.pid})\n`);
+
+  const stop = (reason: string): void => {
+    void supervisor.shutdown(reason).then(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('SIGINT', () => stop('SIGINT'));
+  // Keep the process alive: the HTTP server does, but say so explicitly for a reader wondering
+  // why nothing awaits here.
+  await new Promise<void>(() => {
+    /* the server holds the loop open */
+  });
+}
+
+/**
+ * `oc-acp-client daemon -- <agent>`
+ *
+ * One bridge, in the foreground, for a supervisor to own — or, with `--no-supervisor`, on its own.
+ * It is what `--bridge-port` already was, plus the identity it answers to and the credentials it
+ * shares with the rest of the machine.
+ */
+async function runDaemonCommand(args: ParsedArgs): Promise<void> {
+  if (!args.agentCommand) throw new Error('daemon needs an agent: oc-acp-client daemon -- <agent>');
+  // ★ The daemon IS the bridge, and `main()` already knows how to run one: the same lifecycle,
+  //    the same signal handling, the same shutdown that takes the agent with it. Duplicating that
+  //    here would be a second code path to keep in step with the first. So rewrite argv to the
+  //    server-only spelling and let `main()` do the work.
+  const broker = process.argv.indexOf('daemon');
+  if (broker !== -1) process.argv.splice(broker, 1);
+  if (!process.argv.includes('--no-tui')) process.argv.push('--no-tui');
+
+  // ★ A daemon owned by a supervisor must not outlive it. `detached: false` only covers a CLEAN
+  // parent exit; measured, a SIGKILLed supervisor left its daemons running, and an orphan holds
+  // the workspace lock that makes the next restore fail.
+  //
+  // `--supervisor-port` is what says "a supervisor owns me" — it is the one argument only the
+  // supervisor passes. `--no-supervisor` says the opposite and wins, so a daemon started by hand
+  // to debug something is never reaped from under the person watching it.
+  if (args.supervisorPort !== undefined && !args.noSupervisor) {
+    const { watchParent } = await import('./supervisor-server.js');
+    watchParent({
+      onParentGone: () => {
+        process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
+        // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves
+        // rather than calling exit keeps ONE shutdown implementation.
+        process.kill(process.pid, 'SIGTERM');
+      },
+    });
+  }
+  await main();
+}
+
+/**
  * `oc-acp-client stop [pid | --all]`
  *
  * The bridge started with `--no-tui` serves whoever connects, so it has no idea when the desktop
@@ -2053,8 +2184,59 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
   return { log: (line) => stream.write(`${line}\n`), where: path };
 }
 
-async function main(): Promise<void> {
+/**
+ * Get a daemon for this agent from the supervisor, then start the TUI against it.
+ *
+ * The supervisor owns the daemon, so this process can exit whenever the user closes the TUI and the
+ * desktop or the browser keeps working. The TUI is started exactly as before — same environment,
+ * same state roots — with one difference: the URL is the daemon's.
+ *
+ * ★ State isolation is unchanged and still ours: `XDG_STATE_HOME`/`XDG_DATA_HOME` are injected into
+ * the TUI we spawn, which is the injection point that matters. Moving the bridge out of this
+ * process does not move that.
+ */
+async function attachThroughSupervisor(args: ParsedArgs): Promise<void> {
+  const { ensureSupervisor, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
+    './supervisor-server.js'
+  );
+  const { agentIdentity } = await import('./agent-identity.js');
+
+  const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
+  const supervisor = await ensureSupervisor({
+    version: PACKAGE_VERSION,
+    ...(password ? { webPassword: password } : {}),
+    ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+  });
+  const identity = agentIdentity(args.agentCommand!, args.agentArgs, {
+    ...(args.agentName ? { name: args.agentName } : {}),
+  });
+  const endpoint = await requestAgent(
+    supervisor,
+    {
+      command: identity.command,
+      args: identity.args,
+      directory: args.directory,
+      ...(args.agentName ? { name: args.agentName } : {}),
+    },
+    AGENT_REQUEST_TIMEOUT_MS,
+  );
+  const url = `http://${endpoint.host}:${endpoint.port}`;
+  process.stderr.write(
+    `  bridge for ${identity.name} is running in the background at ${url}\n` +
+      `  (it outlives this terminal; \`oc-acp-client ps\` lists it, \`oc-acp-client stop\` stops it)\n`,
+  );
+  // ★ The URL is passed as a value, NOT through argv. `--server` is refused on this command line
+  //   on purpose ("this tool IS the server"), so a handover that re-typed it would be rejected by
+  //   our own parser — measured. `main()` takes the attach target directly, which is also honest:
+  //   no user ever typed it.
+  await main({ attachTo: url });
+}
+
+async function main(options: { attachTo?: string } = {}): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+  // Set when a supervisor already owns the bridge for this agent: skip starting one here, and
+  // point the TUI at the daemon's URL.
+  const attachedUrl = options.attachTo;
 
   // `ps`: no agent, no TUI, no opencode binary — just the registry.
   if (args.bridgeCommand === 'upgrade') {
@@ -2071,6 +2253,14 @@ async function main(): Promise<void> {
   }
   if (args.bridgeCommand === 'stop') {
     runStopCommand(args);
+    return;
+  }
+  if (args.bridgeCommand === 'supervisor') {
+    await runSupervisorCommand(args);
+    return;
+  }
+  if (args.bridgeCommand === 'daemon') {
+    await runDaemonCommand(args);
     return;
   }
 
@@ -2178,6 +2368,28 @@ async function main(): Promise<void> {
   const clientVersionLabel = clientVersion
     ? `${clientVersion.major}.${clientVersion.minor}.${clientVersion.patch}`
     : undefined;
+  // ★ `oc-acp-client -- <agent>` with no explicit port no longer starts a bridge inside this
+  // process: it asks the supervisor for one and points the TUI at it. That is what lets the desktop
+  // and the browser stay connected after the terminal closes — the daemon is not this process's
+  // child, so this process exiting says nothing about it.
+  //
+  // `--bridge-port` still means "run it here, in the foreground": it is the scripted, one-shot
+  // spelling every e2e uses, and changing it would break them for no user's benefit.
+  // `--server <url>` in argv means a bridge already exists somewhere: never start another here.
+  const alreadyAttached = process.argv.some(
+    (value) => value === '--server' || value.startsWith('--server='),
+  );
+  // A `--bridge-port` launch is already `server-only` (`launch` is false for it), so `args.launch`
+  // alone is the question "does the user want a TUI"; if they do, the bridge belongs to the
+  // supervisor unless they pointed us at one.
+  // ★ `attachedUrl` is the re-entry guard: `main()` calls itself with the daemon's URL, and the
+  //   argv it re-parses still looks exactly like "start a TUI for this agent". Without this the
+  //   second pass asked the supervisor again — measured as the same daemon announced three times.
+  if (args.launch && args.agentCommand && !args.noSupervisor && !alreadyAttached && !attachedUrl) {
+    await attachThroughSupervisor(args);
+    return;
+  }
+
   const server = new BridgeServer({
     command: args.agentCommand!,
     args: args.agentArgs,
@@ -2194,8 +2406,14 @@ async function main(): Promise<void> {
     onLog: log,
   });
 
-  const { host, port } = await server.listen();
-  const url = `http://${host}:${port}`;
+  // ★ When a supervisor already runs this agent's bridge, this process starts no server at all:
+  //   it only launches the TUI. `server` stays unlistened, and the shutdown path tolerates that —
+  //   that is what makes closing the terminal leave the daemon (and the desktop, and the browser)
+  //   completely untouched.
+  const { host, port } = attachedUrl
+    ? { host: new URL(attachedUrl).hostname, port: Number(new URL(attachedUrl).port) }
+    : await server.listen();
+  const url = attachedUrl ?? `http://${host}:${port}`;
   // Same rule as the log line: the ready line is for scripts that need the port.
   // On a terminal the user never reads it, and it was part of the exit noise.
   if (!args.launch || !process.stdout.isTTY) {
@@ -2209,9 +2427,10 @@ async function main(): Promise<void> {
     );
   }
 
-  // Record this bridge so `ps` can find it even if the process is killed later
-  // (the record is removed on a clean shutdown; a leftover IS the stale signal).
-  registerDaemon({
+  // ★ Only a process that actually serves records itself. When attached, the bridge lives in the
+  // daemon (which registers its own record) — a second record here would make `ps` show two
+  // bridges for one agent and make `stop` have to choose between them.
+  if (!attachedUrl) registerDaemon({
     directory: args.directory,
     agent: args.agentCommand!,
     agentArgs: args.agentArgs ?? [],

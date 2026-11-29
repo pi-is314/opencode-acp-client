@@ -1,0 +1,210 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+import { isAlive } from './daemons.js';
+import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.js';
+
+/**
+ * The parent of every bridge this machine runs.
+ *
+ * A daemon per agent solves "the bridge must outlive the TUI", but it leaves the bookkeeping that
+ * made the old single-process model workable: who owns the web-UI helper, what to kill on a
+ * `stop --all`, and what happens to an agent when its daemon dies. Without a parent, each of those
+ * is a process-table scan with a different answer on each platform.
+ *
+ * So there is one supervisor. It:
+ *
+ *   - **owns the children it started** (`daemon` per agent, and the web-UI helper), so a clean stop
+ *     is one SIGTERM to it and a SIGKILL cannot orphan anything: the children die with it;
+ *   - **is the only thing that writes `<root>/supervisor.json`**, so "is there a supervisor" is one
+ *     file read rather than a `ps` parse;
+ *   - **holds the credential the web UI shares** (see `web-password.ts`), which is what lets the
+ *     browser page and this machine's other clients agree on one door.
+ *
+ * ★ It is not a router and it never proxies. Each daemon keeps its own port, so a desktop or a
+ * browser points at a URL and gets exactly that agent — the same shape a user had with one bridge
+ * per agent, which is the point.
+ *
+ * ★ A daemon started with `--no-supervisor` works alone. The supervisor is the happy path, not a
+ * prerequisite: a crash in it must leave a usable product, and the daemons it started simply exit
+ * with it rather than being adopted by something else.
+ */
+
+export interface SupervisorRecord {
+  pid: number;
+  /** Where the supervisor answers, as seen by this machine. */
+  host: string;
+  /** The supervisor's own HTTP port (the daemons it drives have their own). */
+  port: number;
+  startedAt: number;
+  version: string;
+  /** The password the web UI and the credentialed clients use. Never logged. */
+  webPassword?: string;
+}
+
+export interface SupervisorEntry {
+  record: SupervisorRecord;
+  alive: boolean;
+  file: string;
+}
+
+/** The supervisor's state directory; `OPENCODE_ACP_CLIENT_STATE` relocates it for tests. */
+export function supervisorDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env['OPENCODE_ACP_CLIENT_STATE'];
+  return override && override.trim() !== ''
+    ? override
+    : join(homedir(), '.opencode-acp-client');
+}
+
+export function supervisorPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(supervisorDir(env), 'supervisor.json');
+}
+
+/**
+ * The running supervisor, or `undefined`.
+ *
+ * ★ A record whose pid is gone is removed rather than reported: the supervisor is a single long
+ * lived process and its file is the only trace of it, so a stale file is exactly the "it died
+ * without cleaning up" signal. Anything reading this can therefore trust a non-undefined answer.
+ */
+export function findSupervisor(env: NodeJS.ProcessEnv = process.env): SupervisorEntry | undefined {
+  const file = supervisorPath(env);
+  let record: SupervisorRecord;
+  try {
+    record = JSON.parse(readFileSync(file, 'utf8')) as SupervisorRecord;
+  } catch {
+    return undefined;
+  }
+  if (!record || !isAlive(record.pid)) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      /* next reader tries again */
+    }
+    return undefined;
+  }
+  return { record, alive: true, file };
+}
+
+/** Write the record for THIS process. Called once by the supervisor after it is listening. */
+export function registerSupervisor(
+  record: Omit<SupervisorRecord, 'pid'>,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const directory = supervisorDir(env);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(supervisorPath(env), `${JSON.stringify({ ...record, pid: process.pid }, undefined, 2)}\n`);
+}
+
+/** Remove the record — only if it is ours, so a second supervisor cannot delete the first. */
+export function unregisterSupervisor(env: NodeJS.ProcessEnv = process.env): void {
+  const file = supervisorPath(env);
+  try {
+    const record = JSON.parse(readFileSync(file, 'utf8')) as SupervisorRecord;
+    if (record.pid !== process.pid) return;
+  } catch {
+    return;
+  }
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    /* the process is going anyway */
+  }
+}
+
+/** One agent a supervisor is driving. */
+export interface ManagedDaemon {
+  identity: AgentIdentity;
+  /** The HTTP port the daemon listens on. */
+  port: number;
+  /** The directory it was started for — a session's workspace. */
+  directory: string;
+  child?: ChildProcess;
+  /** The supervisor's own endpoint file for this agent, once it is listening. */
+  endpoint?: string;
+  startedAt: number;
+}
+
+/**
+ * Where a daemon advertises itself so a client can attach without guessing a port.
+ *
+ * One file per agent, named by the agent's slug, inside the supervisor's directory. A client that
+ * wants "the daemon for this agent" reads this instead of parsing `ps` output, which is the one
+ * lookup that works the same way on three platforms.
+ */
+export function agentEndpointFile(
+  identity: AgentIdentity,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return join(supervisorDir(env), 'agents', `${agentSlug(identity)}.json`);
+}
+
+export interface AgentEndpoint {
+  agent: string;
+  command: string;
+  args: string[];
+  host: string;
+  port: number;
+  directory: string;
+  pid: number;
+  version: string;
+  startedAt: number;
+}
+
+export function readAgentEndpoint(
+  identity: AgentIdentity,
+  env: NodeJS.ProcessEnv = process.env,
+): AgentEndpoint | undefined {
+  const file = agentEndpointFile(identity, env);
+  try {
+    const endpoint = JSON.parse(readFileSync(file, 'utf8')) as AgentEndpoint;
+    if (!endpoint || !isAlive(endpoint.pid)) {
+      rmSync(file, { force: true });
+      return undefined;
+    }
+    return endpoint;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Ask the supervisor to make sure an agent is running, and answer where it is.
+ *
+ * The negotiation is a plain HTTP POST to the supervisor's own port: the supervisor owns ports and
+ * child lifetimes, so it — not the client — decides whether this is a new daemon or an existing
+ * one. Doing that in a shared file instead would mean two clients racing to start the same agent.
+ */
+export async function requestAgent(
+  supervisor: SupervisorRecord,
+  request: { command: string; args: string[]; directory: string; name?: string },
+  timeoutMs = 30_000,
+): Promise<AgentEndpoint> {
+  const url = `http://${supervisor.host}:${supervisor.port}/agents`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(`the supervisor answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
+  }
+  return (await response.json()) as AgentEndpoint;
+}
+
+/** Resolve the identity a launch should use, honouring an explicit `--name`. */
+export function identityFor(command: string, args: string[], name?: string): AgentIdentity {
+  return agentIdentity(command, args, { name });
+}
+
+/**
+ * Whether a path exists and is a file — used by the supervisor before spawning a program it was
+ * handed over HTTP, so a bad request fails cleanly instead of producing a `spawn ENOENT` in a
+ * child that has already been recorded.
+ */
+export function isExecutableFile(path: string): boolean {
+  return existsSync(path);
+}
