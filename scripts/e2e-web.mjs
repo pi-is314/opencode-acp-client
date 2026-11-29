@@ -388,6 +388,16 @@ async function main() {
       return 'clicked';
     `;
     const clicked = await cdp.evaluate(openProject);
+    if (process.env['OC_ACP_CLIENT_E2E_DEBUG'] === '1') {
+      const projects = await fetch(`${bridgeUrl}/api/project`).then((r) => r.json()).catch(() => []);
+      console.log(`    [debug] workDir = ${workDir}`);
+      console.log(`    [debug] looking for = ${basename(workDir)}`);
+      console.log(`    [debug] bridge projects = ${JSON.stringify(projects.map((p) => p.directory))}`);
+      const rows = await cdp.evaluate(
+        'return [...document.querySelectorAll("a,button,[role=button]")].map((e) => (e.innerText || "").slice(0, 40)).filter(Boolean).slice(0, 12);',
+      );
+      console.log(`    [debug] clickable rows = ${JSON.stringify(rows)}`);
+    }
     if (clicked === 'clicked') {
       ok('the project the bridge exposes is in the page');
     } else {
