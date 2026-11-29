@@ -334,10 +334,16 @@ ACP declares `rawInput` as "any JSON value is accepted", and `kind` (`read` / `e
 and still rendered as an empty `Preparing edit…` / `Reading file…` row (measured on
 v2.2.0 against an agent whose file arguments are `file_path`).
 
-We bridge it with the **kind**, never with a particular agent's field name: for
-`read`/`edit`/`delete`/`move`/`write` the first value that looks like a path is copied to
-`path`, and for `execute` the first string is copied to `command`. Keys the agent sent are
-never overwritten, and nothing is guessed without a `kind`. Guard: `tests/translate.test.ts`.
+We bridge it in two layers (most reliable first), without special-casing any agent:
+1. Case-insensitive matching on argument names that explicitly name the client's field
+   (`Path`/`file_path` → `path`, `Content`/`file_text` → `content` when not an edit pair,
+   `CommandLine`/`cmd` → `command`, `StartLine`/`EndLine` → `offset`/`limit`) — this works even
+   for relative paths and `kind: "other"`.
+2. When no named key matched, `kind` (`read`/`edit`/`delete`/`move`/`write`, `execute`) falls back
+   to the first value that looks like a path (`/` / `~/` / `./`) or non-JSON command string.
+
+Keys the agent sent are never overwritten or deleted, and nothing is guessed from unrecognised
+keys when `kind` is `other`. Guard: `tests/translate.test.ts`.
 
 ## 7. Deliberate differences from opencode v2's published spec
 

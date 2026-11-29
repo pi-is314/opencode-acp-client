@@ -156,6 +156,11 @@ else
     bash scripts/e2e-real-tui.sh \
     || fail "e2e-real-tui (tool-stages): a tool row stayed on the pending label"
 
+  step "e2e: real TUI, native Write/Edit/Read/Shell cards across live and replay"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=rich-tools \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (rich-tools): tool cards did not render native bodies/diffs"
+
   step "e2e: real TUI, v2.1's todo list is fed by a todowrite call"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=todo \
     bash scripts/e2e-real-tui.sh \

@@ -126,6 +126,9 @@ elif [ "$MODE" = "queue" ]; then
   # the gate is opened by the script. The follow-up must show as queued — not as the
   # agent's "already has an active ACP prompt" error — and must run after the turn.
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_HOLD_ON=QUEUE_HOLD FAKE_ACP_HOLD_RELEASE=/tmp/oac-queue-release-$$}"
+elif [ "$MODE" = "rich-tools" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_RICH_TOOLS=1 FAKE_ACP_REPLY=RICH_TOOLS_DONE}"
+  REPLY_TEXT="${REPLY_TEXT:-RICH_TOOLS_DONE}"
 elif [ "$MODE" = "tool-stages" ]; then
   # opencode's real shape: the pending frame carries `{cwd}` (or `{}`), the command/query
   # arrives with `in_progress`. The rows must render the command and the query; publishing
@@ -518,6 +521,54 @@ if [ "$MODE" = "queue" ]; then
   fi
   save_pane queue-delivered "$(tmux capture-pane -p -S -200 -t "$CLIENT")"
   rm -f "$RELEASE"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=rich-tools` — native Write bodies, colored Edit diffs, Read ranges, and
+# Shell commands from PascalCase ACP inputs, across both live SSE and replay.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "rich-tools" ]; then
+  assert_rich_pane() {
+    local label="$1" pane="$2" write_marker="$3" old_marker="$4" new_marker="$5" read_file="$6" read_range="$7" shell_cmd="$8"
+    printf '%s' "$pane" | grep -q "$write_marker" && ok "$label Write card renders code body" \
+      || fail "$label Write card did not render $write_marker"
+    printf '%s' "$pane" | grep -q "$old_marker" && printf '%s' "$pane" | grep -q "$new_marker" \
+      && ok "$label Edit card renders diff lines" \
+      || fail "$label Edit card did not render diff lines ($old_marker/$new_marker)"
+    printf '%s' "$pane" | grep -qE "${read_file}[^0-9]*${read_range}" && ok "$label Read card renders line range" \
+      || fail "$label Read card did not render ${read_file} ${read_range}"
+    printf '%s' "$pane" | grep -q "$shell_cmd" && ok "$label Shell card renders command" \
+      || fail "$label Shell card did not render $shell_cmd"
+    printf '%s' "$pane" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus on $label rich-tools pane" \
+      || ok "no UnexpectedStatus on $label rich-tools pane"
+  }
+
+  tmux new-session -d -s "$CLIENT" -x 140 -y 50 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
+  send_prompt "go"
+  wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
+  PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane rich-tools-live "$PANE"
+  assert_rich_pane live "$PANE" 'WRITE_BODY_OK' 'oldMarker' 'newMarker' 'app\.ts' '5-24' 'echo SHELL_CMD_OK'
+
+  SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
+
+  tmux kill-session -t "$CLIENT" 2>/dev/null || true
+  tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
+
+  tmux new-session -d -s "$BRIDGE" -x 140 -y 50 \
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
+  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+
+  tmux new-session -d -s "$CLIENT" -x 140 -y 50 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
+  wait_for_pane 'REPLAY_TOOLS_DONE' 'the replayed transcript' 90 || fail "replayed rich-tools transcript never rendered"
+  PANE_REPLAY="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane rich-tools-replay "$PANE_REPLAY"
+  assert_rich_pane replayed "$PANE_REPLAY" 'REPLAY_WRITE_OK' 'replayOldMarker' 'replayNewMarker' 'replay\.ts' '12-31' 'echo REPLAY_SHELL_OK'
   exit "$FAILED"
 fi
 

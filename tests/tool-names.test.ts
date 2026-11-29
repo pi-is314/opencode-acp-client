@@ -74,4 +74,11 @@ describe('the inference does not read English into a tool name', () => {
     // `args` alone is an argument list passed to a tool, not the command line itself.
     expect(inferToolName('mytool', 'other', { args: ['-x'] })).toBe('mytool');
   });
+
+  it('classifies PascalCase input shapes regardless of prose title or generic kind', () => {
+    expect(inferToolName('File src/a.py', 'edit', { Path: 'src/a.py', Content: 'print(1)\n' })).toBe('write');
+    expect(inferToolName('File src/a.ts', 'other', { Path: 'src/a.ts', Target: 'a', Replacement: 'b' })).toBe('edit');
+    expect(inferToolName('File src/a.ts', 'other', { Path: 'src/a.ts', StartLine: 1, EndLine: 10 })).toBe('read');
+    expect(inferToolName('git status', 'other', { CommandLine: 'git status' })).toBe('shell');
+  });
 });
