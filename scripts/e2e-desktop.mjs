@@ -342,8 +342,8 @@ async function main() {
       [
         ENTRY,
         '--no-tui',
-        '--bridge-host', BRIDGE_HOST,
-        '--bridge-port', String(port),
+        '--hostname', BRIDGE_HOST,
+        '--port', String(port),
         workDir,
         '--', process.execPath, FAKE_AGENT,
       ],

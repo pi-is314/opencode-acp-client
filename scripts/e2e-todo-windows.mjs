@@ -79,7 +79,8 @@ const plain = (raw) =>
 
 const bridge = spawn(
   process.execPath,
-  [ENTRY, '--no-tui', '--bridge-port', '5729', work, '--', process.execPath, AGENT],
+  [ENTRY, 'serve',
+        '--port', '5729', work, '--', process.execPath, AGENT],
   {
     cwd: ROOT,
     env: {

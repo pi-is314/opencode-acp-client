@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -145,7 +145,7 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'ps' | 'stop' | 'sessions' | 'upgrade' | 'daemon' | 'supervisor' | 'service' | 'pair';
+  bridgeCommand?: 'sessions' | 'upgrade' | 'daemon' | 'supervisor' | 'service' | 'pair';
   /** `service start|stop|status`. */
   serviceAction?: 'start' | 'stop' | 'status';
   /** `--agent-name <name>`: the identity this daemon answers to. */
@@ -176,7 +176,6 @@ interface ParsedArgs {
   webProxy?: string;
   /** `--web-password <pass>`: what the web UI must present. */
   webPassword?: string;
-  psJson: boolean;
   sessionsJson: boolean;
   /** 0 means every row (`--all`). */
   sessionsLimit: number;
@@ -190,10 +189,6 @@ interface ParsedArgs {
   upgradeTarget?: string;
   unknownUpgrade: string[];
   sessionsWidth?: number;
-  psPrune: boolean;
-  psKill: boolean;
-  stopPid?: number;
-  stopAll: boolean;
 }
 
 /**
@@ -462,8 +457,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let serveCommand = false;
   /** `serve --cors <origin>`: repeatable, and an empty list means the permissive default. */
   const corsOrigins: string[] = [];
-  /** `--bridge-port` was used: still works, and the run says what it is now called. */
-  let bridgePortAliasUsed = false;
   /** `--standalone`: a private bridge that dies with this process, not the supervisor's. */
   let standalone = false;
   /** `--supervisor-port`: where the supervisor itself listens. */
@@ -504,8 +497,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let session: string | undefined;
   let continueSession = false;
   let bridgeCommand:
-    | 'ps'
-    | 'stop'
     | 'sessions'
     | 'upgrade'
     | 'daemon'
@@ -519,7 +510,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let sawSessionWord = false;
   /** `service start|stop|status`. */
   let serviceAction: 'start' | 'stop' | 'status' | undefined;
-  let psJson = false;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
   let sessionsLimit = DEFAULT_PAGE;
@@ -534,10 +524,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
    */
   const sessionsUnknown: string[] = [];
   const unknownUpgrade: string[] = [];
-  let psPrune = false;
-  let psKill = false;
-  let stopPid: number | undefined;
-  let stopAll = false;
   const passThrough: string[] = [];
   let index = 0;
 
@@ -631,15 +617,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         upgradeTarget = arg;
         continue;
       }
-      // ★ A bare number after `stop` is the PID. It has to be claimed HERE, beside `upgrade`:
-      // the later `bridgeCommand === 'stop'` block sits AFTER the bare-word rule, so a pid
-      // (a bare word, not a flag) never reached it and `stop 12345` fell through to the
-      // directory rule — measured: the command refused with "2 bridge processes are running",
-      // the same answer as no argument at all.
-      if (bridgeCommand === 'stop' && /^\d+$/.test(arg) && stopPid === undefined) {
-        stopPid = Number(arg);
-        continue;
-      }
       // The FIRST bare word chooses the mode. A subcommand is native opencode:
       // NO bridge, NO TUI, and every later word is the subcommand's own
       // argument (`opencode session ls`, `opencode api POST …`) — never a
@@ -647,20 +624,23 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       // corrupt. Everything before `--` forwards untouched.
       if (!sawFirstBare) {
         sawFirstBare = true;
-        // A bridge-owned subcommand: `ps` lists the bridges this tool started.
-        // opencode has no `ps`, so claiming the word cannot shadow its CLI.
-        if (arg === 'ps' || arg === 'daemons') {
-          bridgeCommand = 'ps';
-          lastWasForwardedFlag = false;
-          continue;
-        }
-        // ★ `stop` is ours: opencode has no such word, and stopping a bridge you started by hand
-        // is the one piece of housekeeping `ps` alone left to `kill <pid>`. Accepts a pid, `--all`,
-        // and nothing at all (stop the only live bridge, refuse when there are several).
-        if (arg === 'stop') {
-          bridgeCommand = 'stop';
-          lastWasForwardedFlag = false;
-          continue;
+        // ★ `ps` and `stop` are GONE. With the supervisor owning every daemon, the service IS the
+        // agent list, so `service status` answers what `ps` did and `service stop` does what `stop
+        // --all` did. Neither word exists in opencode, and keeping a second name for a job that
+        // already has one is how a command surface doubles in size for nothing.
+        //
+        // Refused by name rather than forwarded: opencode has no `ps`, and a passthrough would
+        // answer about its own server — a different product, silently.
+        if (arg === 'sessions' || arg === 'ls') {
+        throw new Error(
+          `\`${arg}\` is gone: it is \`oc-acp-client session list\`, the spelling opencode uses`,
+        );
+      }
+      if (arg === 'ps' || arg === 'daemons' || arg === 'stop') {
+          throw new Error(
+            `\`${arg}\` is gone: \`oc-acp-client service status\` lists the agents the background ` +
+              `service is running, and \`oc-acp-client service stop\` stops it (with every daemon it owns)`,
+          );
         }
         // ★ `daemon` and `supervisor` are ours. `daemon` runs one bridge in the foreground for a
         // supervisor to own; `supervisor` is the parent that starts daemons and the web-UI helper.
@@ -705,12 +685,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         // implement must look like what opencode implements. `sessions` and `ls` remain as
         // aliases so existing muscle memory and scripts keep working; the documented form is
         // opencode's.
-        if (arg === 'session' || arg === 'sessions' || (arg === 'ls' && !nativeCommand)) {
+        // ★ Only opencode's spelling. `sessions` and `ls` were our aliases; with compatibility off
+        // the table there is one name for this, and it is the one opencode uses.
+        if (arg === 'session') {
           bridgeCommand = 'sessions';
           lastWasForwardedFlag = false;
           // `session` takes `list` as its subcommand; its absence is handled where the command
           // runs (a bare `session` means `session list`, which is the only verb we have).
-          sawSessionWord = arg === 'session';
+          sawSessionWord = true;
           continue;
         }
         // Our own updater. It was a passthrough once, which meant `oc-acp-client upgrade`
@@ -784,21 +766,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       lastWasForwardedFlag = false;
       continue;
     }
+    // ★ `serve --directory D` is the workspace, the same value opencode's own `--directory` names.
+    // Without this the argument reached only the TUI (which `serve` does not start) and the bridge
+    // quietly served its own cwd — the same shape of failure as the lost positional directory.
+    if (serveCommand && (arg === '--directory' || arg.startsWith('--directory='))) {
+      directory = arg === '--directory' ? String(argv[++index]) : arg.slice('--directory='.length);
+      lastWasForwardedFlag = false;
+      continue;
+    }
     if (serveCommand && (arg === '--hostname' || arg.startsWith('--hostname='))) {
       host = arg === '--hostname' ? String(argv[++index]) : arg.slice('--hostname='.length);
       hostSpecified = true;
       lastWasForwardedFlag = false;
-      continue;
-    }
-    if (arg === '--bridge-port' || arg.startsWith('--bridge-port=')) {
-      port = arg === '--bridge-port' ? Number(argv[++index]) : Number(arg.slice('--bridge-port='.length));
-      portSpecified = true;
-      bridgePortAliasUsed = true;
-      continue;
-    }
-    if (arg === '--bridge-host' || arg.startsWith('--bridge-host=')) {
-      host = arg === '--bridge-host' ? String(argv[++index]) : arg.slice('--bridge-host='.length);
-      hostSpecified = true;
       continue;
     }
     if (arg === '--agent-name' || arg.startsWith('--agent-name=')) {
@@ -836,10 +815,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       webPassword = arg === '--web-password' ? String(argv[++index]) : arg.slice('--web-password='.length);
       continue;
     }
-    if (arg === '--bridge-log' || arg.startsWith('--bridge-log=')) {
-      logPath = arg === '--bridge-log' ? String(argv[++index]) : arg.slice('--bridge-log='.length);
-      continue;
-    }
     if (bridgeCommand === 'upgrade') {
       if (arg === '--check') upgradeCheck = true;
       else unknownUpgrade.push(arg);
@@ -873,25 +848,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
       continue;
     }
-    if (bridgeCommand === 'stop') {
-      if (arg === '--all') {
-        stopAll = true;
-        continue;
-      }
-      if (/^\d+$/.test(arg) && stopPid === undefined) {
-        stopPid = Number(arg);
-        continue;
-      }
-    }
-    if (bridgeCommand === 'ps' && (arg === '--json' || arg === '--prune' || arg === '--kill')) {
-      if (arg === '--json') psJson = true;
-      if (arg === '--prune') psPrune = true;
-      if (arg === '--kill') psKill = true;
-      continue;
-    }
-    if (arg === '--no-tui') {
-      launch = false;
-      continue;
+    // ★ Removed, and refused by name. Falling through would hand them to opencode, which would
+    // answer about ITS port — a different product answering a question nobody asked.
+    if (
+      arg === '--bridge-port' || arg.startsWith('--bridge-port=') ||
+      arg === '--bridge-host' || arg.startsWith('--bridge-host=') ||
+      arg === '--bridge-log' || arg.startsWith('--bridge-log=') ||
+      arg === '--no-tui'
+    ) {
+      throw new Error(
+        `\`${arg.split('=')[0]}\` is gone: \`serve\` replaced it ` +
+          `(\`serve --port N --hostname H <dir> -- <agent>\` and it prints the ready line itself)`,
+      );
     }
     if (arg === '--help' || arg === '-h') {
       printHelp();
@@ -927,12 +895,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   if (portSpecified) launch = false;
   if (serveCommand) {
     process.stderr.write('  `serve` is the foreground bridge; `--bridge-port` still works as its alias\n');
-  }
-  // ★ The old spelling, said once and only when it was used. A run that never passes
-  // `--bridge-port` should not be told about a rename it does not care about — and a script that
-  // does pass it gets the line on stderr, where a warning belongs.
-  if (bridgePortAliasUsed && !serveCommand) {
-    process.stderr.write('  note: `--bridge-port` is now `serve`; this run behaves exactly the same\n');
   }
   if (hostSpecified && !portSpecified && launch) {
     throw new Error(
@@ -1007,7 +969,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     nativeCommand,
     nativeSubcommand,
     bridgeCommand,
-    psJson,
     sessionsJson,
     sessionsLimit,
     sessionsOffset,
@@ -1020,8 +981,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(upgradeTarget ? { upgradeTarget } : {}),
     unknownUpgrade,
     ...(sessionsWidth ? { sessionsWidth } : {}),
-    psPrune,
-    psKill,
     webProxy,
     webPassword,
     agentName,
@@ -1035,8 +994,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     supervisorPort,
     opencodeBin,
     resumeAgentSession,
-    stopPid,
-    stopAll,
     agentCommand,
     agentArgs,
     launch,
@@ -1207,16 +1164,12 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI (the old name for `serve`)'],
-        ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
         ['--web-proxy <url>', 'Serve the opencode web UI, borrowing the page from a running `opencode serve` at <url>; /api/* is always answered here'],
         ['--web-password <p>', 'What that page must present (or OPENCODE_WEB_PASSWORD); required with --web-proxy, and only asked of non-loopback requests'],
-        ['--bridge-log <p>', 'Bridge log path (default: stderr, or a file under TMPDIR once the TUI starts)'],
         ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
         ['--standalone', 'Run with a private bridge in this process, instead of the supervisor\'s'],
         ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
         ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
-        ['--no-tui', 'Serve HTTP/SSE only; prints a ready line carrying the chosen port, for a script to read'],
         ['--version, -v', "Show this package's version"],
       ]),
       '',
@@ -1230,10 +1183,8 @@ export function printHelp(): void {
         // history (finished conversations included), `ps` is the live process table. One
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
-        ['session list', 'History: conversations this tool remembers, newest first (aliases: `sessions`, `ls`)'],
+        ['session list', 'History: conversations this tool remembers, newest first'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
-        ['ps', 'Now: bridge processes running right now (pid, port, age); --prune forgets dead ones'],
-        ['stop', 'Stop a bridge started with --bridge-port (SIGTERM; its agent dies with it)'],
         ['service <a>', 'start | stop | status the background supervisor that owns the daemons'],
         ['pair', 'Print the supervisor password and a tokenised link for each running agent'],
         ['upgrade, update', 'Move this package to a newer version'],
@@ -1980,16 +1931,63 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  // ★ `status` is where a person answers "what is this background service serving, and where".
+  // That is the whole of what `ps` used to show — with one daemon per agent, the service IS the
+  // agent list — so the answer belongs here rather than in a command opencode does not have.
   const record = running.record;
   process.stdout.write(`  supervisor ${record.pid}  http://${record.host}:${record.port}  (${record.version})\n`);
-  const agents = readSupervisedAgents();
-  if (agents.length === 0) {
+  const endpoints = readSupervisedEndpoints();
+  if (endpoints.length === 0) {
     process.stdout.write('  no agents yet; one starts with the first client\n');
     return;
   }
-  for (const agent of agents) {
-    process.stdout.write(`  agent: ${agent}\n`);
+  for (const endpoint of endpoints) {
+    process.stdout.write(
+      `  agent ${endpoint.agent}  pid ${endpoint.pid}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
+    );
   }
+}
+
+/**
+ * The daemons the running supervisor owns, read from the endpoint files it writes.
+ *
+ * A dead pid is skipped: the file of a daemon that crashed outlives it (it is also the port memory
+ * the next start reuses), and a `status` that lists a process nobody can talk to is worse than one
+ * that lists nothing.
+ */
+function readSupervisedEndpoints(): Array<{
+  agent: string;
+  pid: number;
+  host: string;
+  port: number;
+  directory: string;
+}> {
+  const directory = join(supervisorDir(), 'agents');
+  if (!existsSync(directory)) return [];
+  const rows: Array<{ agent: string; pid: number; host: string; port: number; directory: string }> = [];
+  for (const name of readdirSync(directory)) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const record = JSON.parse(readFileSync(join(directory, name), 'utf8')) as {
+        agent?: string;
+        pid?: number;
+        host?: string;
+        port?: number;
+        directory?: string;
+      };
+      if (!record.agent || typeof record.pid !== 'number' || !isAlive(record.pid)) continue;
+      rows.push({
+        agent: record.agent,
+        pid: record.pid,
+        host: record.host ?? '127.0.0.1',
+        port: record.port ?? 0,
+        directory: record.directory ?? '',
+      });
+    } catch {
+      /* a half-written record is not worth failing status for */
+    }
+  }
+  return rows;
 }
 
 /**
@@ -2118,96 +2116,6 @@ async function runDaemonCommand(args: ParsedArgs): Promise<void> {
   await main();
 }
 
-/**
- * `oc-acp-client stop [pid | --all]`
- *
- * The bridge started with `--no-tui` serves whoever connects, so it has no idea when the desktop
- * goes away — stopping it is the user's job, and before this the only way was `ps` plus `kill`. The
- * default (no argument) stops the only LIVE bridge and refuses when several are running, because
- * guessing which one somebody meant is how the wrong agent gets killed.
- *
- * ★ SIGTERM, never SIGKILL: the bridge's own shutdown closes the server, unregisters the record and
- * kills the agent it spawned. A SIGKILL leaves the agent orphaned with `ppid=1`, holding the
- * workspace lock the next `session/load` needs.
- *
- * ★ The record is a FILE, and a pid can be reused after a reboot. `isAlive` only answers whether
- * the number is in use; a pid that is alive but whose record was written before this process
- * started is still worth signalling — the alternative (never stopping anything) is worse than
- * occasionally signalling a reused pid, and `ps` prints the agent and directory so a wrong target
- * is visible before it is sent.
- */
-function runStopCommand(args: ParsedArgs): void {
-  const entries = listDaemons();
-  const alive = entries.filter((entry) => entry.alive);
-  const explicitPid = args.stopPid;
-
-  // ★ A supervisor and its daemons are ONE thing to a user: `stop --all` means "everything this
-  // machine is running for me", and stopping the supervisor is enough — its shutdown takes the
-  // daemons and the web-UI helper with it, and removes their endpoint files. Stopping the daemons
-  // one by one and leaving the supervisor would leave a parent with no children and a record that
-  // says otherwise.
-  if (explicitPid === undefined) {
-    const supervisor = findSupervisor();
-    if (supervisor && (args.stopAll || alive.length <= 1)) {
-      void (async () => {
-        const { stopSupervisor } = await import('./supervisor-server.js');
-        try {
-          await stopSupervisor(supervisor.record, 'oc-acp-client stop');
-          process.stdout.write(`  supervisor ${supervisor.record.pid} stopped (with its daemons)\n`);
-        } catch (error) {
-          process.stderr.write(`  could not stop the supervisor: ${String(error)}\n`);
-          process.exitCode = 1;
-          return;
-        }
-        pruneDaemons();
-      })();
-      return;
-    }
-  }
-
-  if (explicitPid !== undefined) {
-    const target = entries.find((entry) => entry.record.pid === explicitPid);
-    if (!target) {
-      process.stderr.write(`  no bridge process has pid ${explicitPid} (see \`oc-acp-client ps\`)\n`);
-      process.exitCode = 1;
-      return;
-    }
-    if (!target.alive) {
-      process.stdout.write(`  pid ${explicitPid} is not running any more; forgetting its record\n`);
-      pruneDaemons();
-      return;
-    }
-    signalOne(target.record.pid);
-    return;
-  }
-
-  if (args.stopAll) {
-    if (alive.length === 0) {
-      process.stdout.write('  no bridge processes are running\n');
-      return;
-    }
-    for (const entry of alive) signalOne(entry.record.pid);
-    return;
-  }
-
-  if (alive.length === 0) {
-    process.stdout.write('  no bridge processes are running\n');
-    return;
-  }
-  if (alive.length > 1) {
-    process.stderr.write(
-      `  ${alive.length} bridge processes are running; name one by pid or pass --all:\n`,
-    );
-    for (const entry of alive) {
-      process.stderr.write(
-        `    ${entry.record.pid}  ${entry.record.url ?? ''}  ${entry.record.directory ?? ''}\n`,
-      );
-    }
-    process.exitCode = 1;
-    return;
-  }
-  signalOne(alive[0]!.record.pid);
-}
 
 /** Send SIGTERM to one bridge and wait briefly for it to go, so the next command sees the truth. */
 function signalOne(pid: number): void {
@@ -2261,93 +2169,6 @@ function readSupervisedAgents(): string[] {
   }
 }
 
-function runPsCommand(args: ParsedArgs): void {
-  // ★ `ps -- <agent>` narrows the list to one agent, compared exactly — the same spelling every
-  // other command uses. A partial match is `| grep`, which shows what it matched.
-  const wanted = args.agentCommand
-    ? [args.agentCommand, ...(args.agentArgs ?? [])].join(' ')
-    : undefined;
-  const entries = wanted
-    ? listDaemons().filter((entry) => `${entry.record.agent} ${(entry.record.agentArgs ?? []).join(' ')}`.trim() === wanted)
-    : listDaemons();
-  const alive = entries.filter((entry) => entry.alive);
-  const stale = entries.filter((entry) => !entry.alive);
-
-  // ★ The supervisor first: it is the parent of everything else in the list, and a reader who sees
-  //   three daemons with no explanation wants to know what owns them. `findSupervisor` deletes a
-  //   record whose process is gone, so a printed line is always a live one.
-  {
-    const supervisor = findSupervisor();
-    if (supervisor) {
-      const record = supervisor.record;
-      const agents = readSupervisedAgents();
-      process.stdout.write(
-        `  supervisor ${record.pid}  http://${record.host}:${record.port}  ` +
-          `(${agents.length} agent${agents.length === 1 ? '' : 's'}: ${agents.join(', ') || 'none yet'})\n`,
-      );
-    }
-  }
-
-  if (args.psKill) {
-    // ★ `--kill` acts on what `ps` SELECTED, so `ps -- kimi acp --kill` stops only that agent.
-    // That is the useful reading (and the only one where the filter is not a trap); the warning
-    // below exists because "I filtered and then killed" is easy to do by accident.
-    if (wanted) {
-      process.stdout.write(`  --kill limited to: ${wanted} (${alive.length} process(es))\n`);
-    }
-    for (const entry of alive) {
-      try {
-        process.kill(entry.record.pid, 'SIGTERM');
-        process.stdout.write(`  sent SIGTERM to ${entry.record.pid}\n`);
-      } catch (err) {
-        process.stdout.write(`  could not signal ${entry.record.pid}: ${String(err)}\n`);
-      }
-    }
-  }
-
-  if (args.psJson) {
-    process.stdout.write(
-      `${JSON.stringify(
-        {
-          daemons: entries.map((entry) => ({ ...entry.record, alive: entry.alive })),
-          alive: alive.length,
-          stale: stale.length,
-        },
-        undefined,
-        2,
-      )}\n`,
-    );
-  } else if (entries.length === 0) {
-    process.stdout.write('  no bridge processes recorded.\n');
-  } else {
-    const header = ['PID', 'STATE', 'AGE', 'AGENT', 'DIRECTORY', 'URL'];
-    const rows = entries.map((entry) => [
-      String(entry.record.pid),
-      entry.alive ? 'alive' : 'stale',
-      formatAge(entry.record.startedAt),
-      [entry.record.agent, ...(entry.record.agentArgs ?? [])].join(' '),
-      entry.record.directory,
-      entry.record.url,
-    ]);
-    const widths = header.map((title, index) =>
-      Math.max(title.length, ...rows.map((row) => (row[index] ?? '').length)),
-    );
-    const render = (row: string[]): string =>
-      '  ' + row.map((cell, index) => (cell ?? '').padEnd(widths[index]!)).join('  ').trimEnd();
-    process.stdout.write(`${render(header)}\n`);
-    for (const row of rows) process.stdout.write(`${render(row)}\n`);
-    process.stdout.write(
-      `\n  ${alive.length} alive, ${stale.length} stale` +
-        (stale.length > 0 ? ' (--prune forgets stale records)' : '') +
-        '\n',
-    );
-  }
-
-  if (args.psPrune) {
-    const removed = pruneDaemons();
-    process.stdout.write(`  pruned ${removed} stale record(s)\n`);
-  }
-}
 
 /**
  * Fix the TUI's exit epilogue so the `Continue` line resumes THIS product.
@@ -2557,7 +2378,12 @@ function runToCompletion(command: string, argv: string[], log: (line: string) =>
  * before the TUI starts, while the terminal is still ours.
  */
 function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: string } {
-  const path = args.logPath ?? (args.launch ? join(mkdtempSync(join(tmpdir(), 'acp-bridge-')), 'bridge.log') : undefined);
+  // ★ `--bridge-log` is gone; the file still needs a destination when the TUI owns the terminal.
+  // An environment switch is where every other debug knob already lives, and it keeps the flag list
+  // matching opencode's.
+  const path =
+    process.env['OPENCODE_ACP_CLIENT_LOG'] ||
+    (args.launch ? join(mkdtempSync(join(tmpdir(), 'acp-bridge-')), 'bridge.log') : undefined);
   if (!path) return { log: (line) => process.stderr.write(`${line}\n`), where: 'stderr' };
   const stream = createWriteStream(path, { flags: 'a' });
   // Everything that writes to the terminal must go through here, or it tears the TUI's
@@ -2697,14 +2523,6 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   }
   if (args.bridgeCommand === 'sessions') {
     runSessionsCommand(args);
-    return;
-  }
-  if (args.bridgeCommand === 'ps') {
-    runPsCommand(args);
-    return;
-  }
-  if (args.bridgeCommand === 'stop') {
-    runStopCommand(args);
     return;
   }
   if (args.bridgeCommand === 'service') {

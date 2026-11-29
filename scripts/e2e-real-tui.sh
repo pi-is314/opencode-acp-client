@@ -408,10 +408,10 @@ if [ "${ENTRY:-0}" = "1" ]; then
   echo "▸ single-entry TUI in tmux:$CLIENT, workspace $WORK"
   if [ -n "${AGENT:-}" ]; then
     tmux new-session -d -s "$CLIENT" -x 110 -y 34 \
-      "cd $WORK && zsh -lic 'cd $WORK && OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC node $REPO/dist/index.js $WORK --bridge-log $LOG -- ${AGENT}'"
+      "cd $WORK && zsh -lic 'cd $WORK && OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_LOG=$LOG node $REPO/dist/index.js $WORK -- ${AGENT}'"
   else
     tmux new-session -d -s "$CLIENT" -x 110 -y 34 \
-      "cd $WORK && env $FAKE_ENV OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC node $REPO/dist/index.js $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+      "cd $WORK && env $FAKE_ENV OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_LOG=$LOG node $REPO/dist/index.js $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   fi
   # 120s, not 60: measured on opencode v2.0.32 the TUI performs one more round of
   # server reads before its composer appears (/api/provider, /api/reference,
@@ -446,12 +446,10 @@ echo "▸ bridge in tmux:$BRIDGE (server-only), workspace $WORK"
 # relying on hand-typed keys, whose submission timing is not reproducible.
 if [ -n "${AGENT:-}" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- ${AGENT}'"
+    "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- ${AGENT}'"
 else
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
 fi
 
 for _ in $(seq 1 40); do
@@ -1403,8 +1401,7 @@ if [ "$MODE" = "cd" ]; then
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
   sleep 1
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
   ok "the bridge restarted"
@@ -1482,8 +1479,7 @@ if [ "$MODE" = "restore-turn" ]; then
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
   sleep 1
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
   ok "the bridge restarted"
@@ -1564,12 +1560,10 @@ if [ "$MODE" = "restore-tab" ]; then
   # silently measured the fake agent and its verdict said nothing about the real one.
   if [ -n "${AGENT:-}" ]; then
     tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-      "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-       --bridge-log $LOG -- ${AGENT}'"
+      "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- ${AGENT}'"
   else
     tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-      "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-       --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+      "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   fi
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
@@ -1669,8 +1663,7 @@ if [ "$MODE" = "mode" ]; then
   sleep 1
 
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
   ok "restarted the bridge"

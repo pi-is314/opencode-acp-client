@@ -286,7 +286,8 @@ async function runCell(tui, agent) {
   const port = String(5800 + Math.floor(Math.random() * 180));
   const bridge = spawn(
     process.execPath,
-    [ENTRY, '--no-tui', '--bridge-port', port, work, '--', ...agent.command],
+    [ENTRY, 'serve',
+        '--port', port, work, '--', ...agent.command],
     {
       cwd: ROOT,
       env: {

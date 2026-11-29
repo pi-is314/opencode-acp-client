@@ -282,8 +282,8 @@ async function main() {
       process.execPath,
       [
         ENTRY,
-        '--no-tui',
-        '--bridge-port', String(bridgePort),
+        'serve',
+        '--port', String(bridgePort),
         '--web-proxy', helperUrl,
         '--web-password', password,
         workDir,

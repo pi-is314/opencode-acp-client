@@ -51,9 +51,9 @@ echo "▸ building"
 [ -f dist/index.js ] || ./node_modules/.bin/tsc -p tsconfig.json
 
 echo "▸ starting bridge on :$PORT (fake agent)"
-# --no-tui: starting the opencode TUI is the default; the harness wants only
+# serve: starting the opencode TUI is the default; the harness wants only
 # the HTTP/SSE surface.
-node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 
 for _ in $(seq 1 40); do
@@ -130,7 +130,7 @@ kill "$BRIDGE_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" 2>/dev/null || true
 : >"$OUT"; : >"$ERR"; : >"$SSE"
 
-FAKE_ACP_PERMISSION=allow node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+FAKE_ACP_PERMISSION=allow node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 for _ in $(seq 1 40); do
   grep -q '"type":"ready"' "$OUT" 2>/dev/null && break
@@ -308,7 +308,7 @@ wait "$BRIDGE_PID" 2>/dev/null || true
 # `session.model.selected` and `session.renamed` are the events the TUI's store
 # actually reads for these two changes; `session.updated` is in neither path.
 FAKE_ACP_MODELS=1 FAKE_ACP_MODEL_UPDATE='["fake","model-2"]' FAKE_ACP_TITLE='Renamed by the agent' \
-  node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+  node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 for _ in $(seq 1 40); do
   grep -q '"type":"ready"' "$OUT" 2>/dev/null && break
@@ -376,7 +376,7 @@ kill "$BRIDGE_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" 2>/dev/null || true
 : >"$OUT"; : >"$ERR"; : >"$SSE"
 
-FAKE_ACP_ELICIT=1 node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+FAKE_ACP_ELICIT=1 node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 for _ in $(seq 1 40); do
   grep -q '"type":"ready"' "$OUT" 2>/dev/null && break
@@ -481,7 +481,7 @@ kill "$BRIDGE_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" 2>/dev/null || true
 : >"$OUT"; : >"$ERR"; : >"$SSE"
 
-FAKE_ACP_ELICIT=url node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+FAKE_ACP_ELICIT=url node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 for _ in $(seq 1 40); do
   grep -q '"type":"ready"' "$OUT" 2>/dev/null && break
@@ -540,7 +540,7 @@ kill "$BRIDGE_PID" 2>/dev/null || true
 wait "$BRIDGE_PID" 2>/dev/null || true
 : >"$OUT"; : >"$ERR"; : >"$SSE"
 
-FAKE_ACP_PERMISSION=allow node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+FAKE_ACP_PERMISSION=allow node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
 BRIDGE_PID=$!
 for _ in $(seq 1 40); do
   grep -q '"type":"ready"' "$OUT" 2>/dev/null && break
@@ -627,7 +627,7 @@ start_bridge() {
   kill "$BRIDGE_PID" 2>/dev/null || true
   wait "$BRIDGE_PID" 2>/dev/null || true
   : >"$OUT"; : >"$ERR"; : >"$SSE"
-  env "$@" node dist/index.js --no-tui --bridge-port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
+  env "$@" node dist/index.js serve --port "$PORT" --directory /tmp -- node "$AGENT" >"$OUT" 2>"$ERR" &
   BRIDGE_PID=$!
   for _ in $(seq 1 60); do
     grep -q '"type":"ready"' "$OUT" 2>/dev/null && return 0

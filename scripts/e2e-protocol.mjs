@@ -49,7 +49,8 @@ const env = {
   FAKE_ACP_MODELS: '1',
 };
 
-const bridge = spawn(process.execPath, [ENTRY, '--no-tui', '--bridge-port', '0'.replace('0', '5659'), work, '--', process.execPath, FAKE_AGENT], {
+const bridge = spawn(process.execPath, [ENTRY, 'serve',
+        '--port', '0'.replace('0', '5659'), work, '--', process.execPath, FAKE_AGENT], {
   env,
   stdio: ['ignore', 'pipe', 'pipe'],
 });
