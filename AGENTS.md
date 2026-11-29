@@ -14,12 +14,20 @@
 | | |
 |---|---|
 | **What it is** | an **ACP client**, whose **interface is opencode v2's TUI** |
-| **How you use it** | `opencode-acp-client -- <any ACP agent command>`: one command starts the TUI + the adapter layer (`oc-acp-client` is the short command alias) |
+| **How you use it** | `opencode-acp-client -- <any ACP agent command>`: one command starts the TUI and attaches it to a **daemon** (`oc-acp-client` is the short command alias). The daemon outlives the TUI, so a desktop or a browser stays connected — see [docs/DAEMON.md](docs/DAEMON.md) |
 | **Direction** | the **reverse** of projects that "treat opencode as the agent": **borrow opencode v2's TUI as the interface and use it to consume any ACP agent** |
 | **Bound to no agent** | anything that speaks ACP over stdio works; which ones have actually been driven is in the README's "Connecting an agent" |
 | **Protocol surface** | **outward = ACP** (the product's protocol surface); **inward, opencode v2 `/api/*` + SSE = the UI adapter layer (an implementation detail)** |
 | **Outward identity** | community-maintained, not affiliated with opencode |
 
+
+> ★ **The command surface mirrors opencode's**, with one systematic difference: every command that
+> starts a context takes `-- <agent>`, because a daemon is keyed on the agent. `oc-acp-client -- agent`
+> attaches to a daemon; `--server <url>` attaches to one already running; `--standalone` runs a private
+> bridge in this process; `serve` is the foreground bridge (`--bridge-port` is its old name);
+> `service start|stop|status`, `pair`, `ps` and `stop` manage the supervisor. Filtering by agent is
+> `-- <agent>`, matched exactly, on `ps` / `sessions` / `pair`. The design and every decision behind it
+> are in [COMMAND-DESIGN.md](COMMAND-DESIGN.md).
 
 > ★ **This repository starts from a single commit.** The older history lives in the old working
 > directory, which is frozen (`pre-commit` / `pre-push` refuse to write) and exists to be read.

@@ -162,7 +162,10 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 | `-s <id>` / `--session <id>` | 恢复指定会话 |
 | `-c` / `--continue` | 恢复当前目录最近的会话 |
 | `--no-tui` | 只提供 HTTP/SSE 面，不起 TUI |
-| `--bridge-port <n>` | 只在这个端口提供服务（隐含 `--no-tui`）|
+| `serve` | 在前台当那个桥（无 TUI）；端口来自 `--bridge-port` |
+| `--bridge-port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
+| `--server <url>` | 让 TUI 连一个已经在跑的桥 |
+| `--standalone` | 在本进程里跑私有桥，而不是 supervisor 的那个 |
 | `--bridge-log <path>` | 桥日志位置 |
 | `$OPENCODE_BIN` | opencode v2 二进制路径 |
 
@@ -177,13 +180,35 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 | `-c` / `--continue` | 原样转发 —— 由 TUI 自己去读它记的会话列表 |
 | `-s <id>` / `--session <id>` | **桥先解析**：认你看到的 `ses_…`，再以 `--session` 交给 TUI |
 
-`--server` / `--standalone` 由本工具接管（桥就是那个 server），传了会被丢掉而**不是**转发。
+`--server <url>` 和 `--standalone` 由本工具接管，**不转发**：
+
+| 参数 | 做什么 |
+|---|---|
+| `--server <url>` | 让 TUI 连一个已经在跑的桥。连之前**先探测**（一次 `/api/health`，5 秒超时），所以拼错地址会说 `could not reach a bridge at …`，而不是让屏幕上全是失败请求。opencode 版本不同只**警告**、不拒绝 —— 和 opencode 一样。桥需要密码时从 `OPENCODE_PASSWORD` 取。 |
+| `--standalone` | 在**本进程**里跑一个**私有**桥，而不是 supervisor 的那个。TUI 退出它就结束，也绝不碰共享的那个 —— 所以一台机器上已经在服务的 agent 不受打扰。和 `--server` 同时给会被拒绝。 |
+
 其余参数不转给 TUI：`auth`、`plugin`、`upgrade` 这类子命令是**原样直通给 opencode 可执行文件本身**（见下）。
 
 `--help` 先打印 opencode v2 自己的帮助，再追加本工具的参数段。
 
 **子命令**：`models` / `api` / `session` 走桥（答案属于你接的 agent），其余（`auth`、`plugin`、
-`upgrade`、`debug`…）原样直通给 opencode。`ps` 列出本工具启动过的桥进程。
+`upgrade`、`debug`…）原样直通给 opencode。
+
+本工具自己的子命令，全都围绕后台 supervisor：
+
+| 命令 | 做什么 |
+|---|---|
+| `serve` | 在前台当那个桥（就是原来的 `--bridge-port`）|
+| `service start` / `stop` / `status` | 管理拥有 daemon 的 supervisor。`status` 是唯一能看到「哪些 agent 在被服务、在哪个端口」的地方 |
+| `pair [-- <agent>]` | 打印 supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
+| `ps [-- <agent>]` | 当前在跑的桥 |
+| `stop [<pid> \| --all]` | 停掉它们（有 supervisor 时，`stop` 收掉整棵树）|
+| `sessions [-- <agent>]` | 本工具记得的会话 |
+| `upgrade` | 升级本包 |
+
+按 agent 过滤的写法是 `-- <agent>`，**精确匹配**，用在 `ps`、`sessions`、`pair` 上。
+它以前接受片段匹配（`--agent kimi` 能找到 `kimi acp`），代价是 `acp` 会一次命中所有 agent；
+`--agent` 现在被拒绝并说明原因，片段匹配交给 `grep`，它做得更好。
 
 ## 已实测的平台与版本
 

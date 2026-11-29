@@ -43,10 +43,14 @@ together.
 | Command | What it does |
 |---|---|
 | `oc-acp-client -- <agent>` | gets a daemon for that agent (starting a supervisor if there is none) and starts the TUI against it. **The daemon keeps running when the TUI exits.** |
-| `oc-acp-client daemon -- <agent>` | runs one bridge in the foreground — what the supervisor starts, useful for debugging |
-| `oc-acp-client supervisor` | runs the supervisor in the foreground |
-| `oc-acp-client ps` | the supervisor, its agents, and every bridge record |
+| `oc-acp-client --server <url>` | attaches the TUI to a bridge that already runs (probed first, version mismatch is a warning) |
+| `oc-acp-client --standalone -- <agent>` | a **private** bridge in this process: it ends with the TUI and never disturbs the supervisor's |
+| `oc-acp-client serve -- <agent>` | the bridge in the foreground (`--bridge-port` is its old name and still works) |
+| `oc-acp-client service start` / `stop` / `status` | the supervisor: start it, stop it with everything it owns, or see which agents are being served |
+| `oc-acp-client pair [-- <agent>]` | the supervisor password and a `?auth_token=` link per running agent |
+| `oc-acp-client ps [-- <agent>]` | the supervisor, its agents, and every bridge record |
 | `oc-acp-client stop` / `stop <pid>` / `stop --all` | with a supervisor running, **`stop` takes the whole tree** |
+| `oc-acp-client daemon -- <agent>` / `supervisor` | internal: what `service` starts, useful for debugging |
 
 ★ **`--bridge-port` is unchanged.** It still runs a server in the foreground, in this process:
 every e2e script, every systemd unit and every "point the desktop at this URL" workflow depends on

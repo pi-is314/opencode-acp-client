@@ -39,7 +39,12 @@ helper"、"daemon 死掉时 agent 怎么办"都没有所有者时，每条都退
 | 命令 | 做什么 |
 |---|---|
 | `oc-acp-client -- <agent>` | 拿到该 agent 的 daemon（没有 supervisor 就起一个），把 TUI 连上去。**TUI 退出后 daemon 继续跑。** |
-| `oc-acp-client daemon -- <agent>` | 在前台跑一个桥 —— 就是 supervisor 启动的那个，调试时用 |
+| `oc-acp-client --server <url>` | 把 TUI 连到已经在跑的桥（先探测；版本不同是警告）|
+| `oc-acp-client --standalone -- <agent>` | 本进程里的**私有**桥：随 TUI 结束，绝不打扰 supervisor 的 |
+| `oc-acp-client serve -- <agent>` | 在前台当那个桥（`--bridge-port` 是它的旧名字，仍然可用）|
+| `oc-acp-client service start` / `stop` / `status` | supervisor：启动、连同它拥有的一切停掉、或看哪些 agent 在被服务 |
+| `oc-acp-client pair [-- <agent>]` | supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 |
+| `oc-acp-client daemon -- <agent>` | 内部命令：`service` 启动的就是它，调试时用 |
 | `oc-acp-client supervisor` | 在前台跑 supervisor |
 | `oc-acp-client ps` | supervisor、它的 agent、以及所有桥记录 |
 | `oc-acp-client stop` / `stop <pid>` / `stop --all` | 有 supervisor 时，**`stop` 收掉整棵树** |

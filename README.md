@@ -174,7 +174,10 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `-s <id>` / `--session <id>` | resume that session |
 | `-c` / `--continue` | resume the most recent session in this directory |
 | `--no-tui` | serve the HTTP/SSE surface only, without the TUI |
-| `--bridge-port <n>` | serve on this port only (implies `--no-tui`) |
+| `serve` | be the bridge in the foreground (no TUI); the port comes from `--bridge-port` |
+| `--bridge-port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
+| `--server <url>` | attach the TUI to a bridge that is already running |
+| `--standalone` | run a private bridge in this process, instead of the supervisor's |
 | `--bridge-log <path>` | where the bridge log goes |
 | `$OPENCODE_BIN` | the opencode v2 binary |
 
@@ -189,15 +192,37 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `-c` / `--continue` | forwarded verbatim — the TUI reads its own remembered session list |
 | `-s <id>` / `--session <id>` | **the bridge resolves it first**: it accepts the `ses_…` you were shown, then hands the TUI a `--session` |
 
-`--server` / `--standalone` are ours (the bridge *is* that server) — they are dropped, **not**
-forwarded. Nothing else goes to the TUI: subcommands like `auth`, `plugin` and `upgrade` pass
-straight through to the opencode **binary** instead (see below).
+`--server <url>` and `--standalone` are ours and are **not** forwarded:
+
+| Flag | What it does |
+|---|---|
+| `--server <url>` | attach the TUI to a bridge that is already running. It is probed first (one `/api/health`, 5 s) so a typo says `could not reach a bridge at …` instead of filling the screen with failures. A different opencode version is a **warning**, not a refusal — as in opencode. The password, if the bridge wants one, comes from `OPENCODE_PASSWORD`. |
+| `--standalone` | run a **private** bridge in this process instead of the supervisor's. It ends when the TUI does, and it never touches the shared one — so a machine already serving an agent is undisturbed. Refused together with `--server`. |
+
+Nothing else goes to the TUI: subcommands like `auth`, `plugin` and `upgrade` pass straight through
+to the opencode **binary** instead (see below).
 
 `--help` prints opencode v2's own help first, then this tool's section.
 
 **Subcommands**: `models` / `api` / `session` go through the bridge (the answer belongs to the
 agent you attached); the rest (`auth`, `plugin`, `upgrade`, `debug`, …) pass straight through to
-opencode. `ps` lists the bridge processes this tool has started.
+opencode.
+
+Our own subcommands, all of them about the background supervisor:
+
+| Command | What it does |
+|---|---|
+| `serve` | the bridge in the foreground (what `--bridge-port` used to be) |
+| `service start` / `stop` / `status` | manage the supervisor that owns the daemons. `status` is where you see which agents are being served, and on what port |
+| `pair [-- <agent>]` | print the supervisor password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
+| `ps [-- <agent>]` | the bridges running right now |
+| `stop [<pid> \| --all]` | stop them (with a supervisor running, `stop` takes the whole tree) |
+| `sessions [-- <agent>]` | the conversations this tool remembers |
+| `upgrade` | update this package |
+
+Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `sessions` and `pair`. It used to
+accept a fragment (`--agent kimi` finding `kimi acp`), which matched `acp` against every agent at
+once; `--agent` is now refused with that explanation, and `grep` does partial matching better.
 
 ## Platforms and versions measured
 

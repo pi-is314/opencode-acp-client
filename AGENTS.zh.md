@@ -13,11 +13,18 @@
 | | |
 |---|---|
 | **是什么** | 一个 **ACP client**，**界面就是 opencode v2 的 TUI** |
-| **怎么用** | `opencode-acp-client -- <任意 ACP agent 命令>`：一条命令起 TUI + 适配层（`oc-acp-client` 是短命令 alias） |
+| **怎么用** | `opencode-acp-client -- <任意 ACP agent 命令>`：一条命令起 TUI 并把它接到一个 **daemon**（`oc-acp-client` 是短命令 alias）。daemon 比 TUI 活得久，所以 desktop 和浏览器不会断 —— 见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md) |
 | **方向** | 与「把 opencode 当 agent」的项目**反向**：**借 opencode v2 的 TUI 当界面，用它去消费任意 ACP agent** |
 | **不绑定任何 agent** | 任何说 ACP、走 stdio 的东西都能用；具体驱动过哪些见 README 的「Connecting an agent」 |
 | **协议面** | **对外 = ACP**（产品协议面）；**内部 opencode v2 `/api/*` + SSE = 界面适配层（实现细节）** |
 | **对外身份** | community-maintained、与 opencode 官方无关 |
+
+> ★ **命令面是照着 opencode 抄的**，只有一个系统性差异：凡是要开一个新上下文的命令都带
+> `-- <agent>`，因为 daemon 是按 agent 认的。`oc-acp-client -- agent` 接 daemon；`--server <url>`
+> 接一个已经在跑的；`--standalone` 在本进程里跑私有桥；`serve` 是前台桥（`--bridge-port` 是它的
+> 旧名字）；`service start|stop|status`、`pair`、`ps`、`stop` 管 supervisor。按 agent 过滤一律写
+> `-- <agent>`，**精确匹配**，用在 `ps` / `sessions` / `pair` 上。设计与背后的每个决定见
+> [COMMAND-DESIGN.md](COMMAND-DESIGN.md)。
 
 > ★ **本仓库从一次提交开始。** 更早的历史留在一个**本地旧工作目录**里，那一份已冻结
 > （`pre-commit` / `pre-push` 钩子拒绝写入），**只作为历史查询**用。
