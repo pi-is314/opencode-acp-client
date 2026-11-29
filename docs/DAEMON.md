@@ -121,5 +121,12 @@ See [WEB-UI.md](WEB-UI.md) for the page itself.
 
   Measured on both: on macOS `kill -9` the supervisor and the daemon is gone within a second; on
   Windows, a lease holder that `os._exit(9)`s takes its daemon with it (`/api/health` stops
-  answering, the pid is gone). The ppid poll stays as a fallback for a launch where stdin was
-  redirected to a file, which anyone debugging this by hand may well do.
+  answering, the pid is gone).
+
+  ★ **What the Windows tests do not cover, said plainly.** They were run over SSH, and an SSH login
+  lands in **session 0** — the services session, with no `explorer.exe` and no interactive desktop
+  (measured). Processes started there are reaped with the session, which is why every detach
+  strategy failed before the pipe existed. A person runs `oc-acp-client` from a terminal on their
+  own desktop, which is session 1, and that environment has not been exercised here. The pipe makes
+  the failure mode safe either way — if the supervisor goes for any reason, the daemon follows — but
+  "the daemon survives a desktop session" is **unverified**, not verified.

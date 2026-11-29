@@ -1800,19 +1800,18 @@ async function runDaemonCommand(args: ParsedArgs): Promise<void> {
   // supervisor passes. `--no-supervisor` says the opposite and wins, so a daemon started by hand
   // to debug something is never reaped from under the person watching it.
   if (args.supervisorPort !== undefined && !args.noSupervisor) {
-    const { watchParent, watchStdinLease } = await import('./supervisor-server.js');
-    const onGone = (): void => {
-      process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
-      // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves rather
-      // than calling exit keeps ONE shutdown implementation.
-      process.kill(process.pid, 'SIGTERM');
-    };
-    // ★ Two mechanisms, deliberately. The PIPE is primary: the OS closes it on every kind of parent
-    // death and reports it immediately. The poll stays as the fallback for a launch where stdin was
-    // redirected to a file or /dev/null, which a user debugging this by hand may well do — and
-    // without it that run would outlive its supervisor, the exact failure both exist to prevent.
-    if (args.stdinLease) watchStdinLease(onGone);
-    watchParent({ onParentGone: onGone });
+    const { watchStdinLease } = await import('./supervisor-server.js');
+    // ★ One mechanism, because it covers every case the two covered: the supervisor holds our stdin
+    // open, and the OS closes it on any kind of parent death. A poll bought nothing the pipe did not
+    // already give, and cost a syscall every 500 ms plus a second path to keep correct.
+    if (args.stdinLease) {
+      watchStdinLease(() => {
+        process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
+        // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves
+        // rather than calling exit keeps ONE shutdown implementation.
+        process.kill(process.pid, 'SIGTERM');
+      });
+    }
   }
   await main();
 }

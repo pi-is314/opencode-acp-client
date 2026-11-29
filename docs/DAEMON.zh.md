@@ -111,4 +111,10 @@ helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参�
 
   两个平台都实测过：macOS 上 `kill -9` supervisor，daemon 一秒内消失；Windows 上，一个
   `os._exit(9)` 的租约持有者会带走它的 daemon（`/api/health` 不再应答，pid 不存在了）。
-  ppid 轮询保留作为兜底，应对 stdin 被重定向到文件的情况 —— 手工调试时很可能这么做。
+
+  ★ **Windows 的测试没有覆盖到什么，直说。** 那些测试是通过 SSH 跑的，而 SSH 登录落在
+  **session 0** —— 服务会话，没有 `explorer.exe`，没有交互式桌面（实测）。在那里启动的进程会随
+  会话被回收，这也是管道出现之前每一种 detach 手段都失败的原因。真实用户是在自己桌面的终端里跑
+  `oc-acp-client`，那是 session 1，而这个环境在这里没有被验证过。管道让失败方式在两种情况下都安全
+  —— supervisor 无论因为什么没了，daemon 都跟着走 —— 但"daemon 能在桌面会话中存活"是
+  **未验证**，不是已验证。

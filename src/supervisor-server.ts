@@ -58,56 +58,6 @@ async function freePort(): Promise<number> {
   });
 }
 
-/**
- * Exit when the process that owns us is gone.
- *
- * ★ `detached: false` only means "a clean exit of the parent takes the child with it". Measured:
- * a SIGKILLed supervisor leaves its daemons running as orphans — the exact failure that makes the
- * next `session/load` fail with "Internal error" while every log looks healthy, and the one thing
- * the daemons registry exists to report after the fact rather than prevent.
- *
- * Node has no prctl here, so the child polls: `kill(ppid, 0)` throws once the parent is gone, and
- * the child shuts itself down through its own path (which disposes the agent). A dead parent that
- * is reaped by init reports ppid 1, which is not a supervisor either.
- */
-export function watchParent(options: { onParentGone: () => void; intervalMs?: number }): () => void {
-  const parent = process.ppid;
-  if (!parent || parent === 1) return () => {};
-  const timer = setInterval(() => {
-    let alive = true;
-    try {
-      process.kill(parent, 0);
-    } catch {
-      alive = false;
-    }
-    // `ppid` changes to 1 (or to a reaper) when the real parent dies; a live-but-different pid is
-    // still "our parent is gone" for this purpose.
-    if (!alive || (process.ppid !== parent && process.ppid !== 0)) {
-      clearInterval(timer);
-      options.onParentGone();
-    }
-  // 500ms: an orphan holds a workspace lock, and every extra second is a second in which the
-  // next restore fails for a reason that looks unrelated. The probe is two syscalls.
-  }, options.intervalMs ?? 500);
-  timer.unref?.();
-  return () => clearInterval(timer);
-}
-
-/**
- * Exit when the supervisor's stdin pipe closes.
- *
- * ★ This is the primary lifetime mechanism, and it is deliberately the *pipe* rather than a poll:
- * `watchParent` costs a syscall every 500 ms and reports a death up to half a second late, while a
- * closed pipe is an event the OS delivers immediately — and it fires for every kind of death,
- * including the ones that leave no chance to run cleanup.
- *
- * opencode does the same thing for its own background server (`--stdio` +
- * `waitForStdinClose`, `packages/cli/src/server-process.ts`), which is why this shape was chosen
- * over a Windows service: it needs no administrator rights and no platform-specific registration.
- *
- * ★ `resume()` is required. A paused stdin never emits `end`, and the absence of that line is
- * exactly the kind of bug that only shows up after a crash.
- */
 export function watchStdinLease(onClosed: () => void): () => void {
   const stdin = process.stdin;
   const close = (): void => onClosed();
