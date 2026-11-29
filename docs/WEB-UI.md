@@ -69,7 +69,7 @@ browser ──GET /──────────▶ bridge ──plain GET─�
 
 ```bash
 opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
+oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
 ```
 
 ★ **The bridge does not spawn the helper.** Spawning it would mean managing a second process's
@@ -96,7 +96,7 @@ answer. The only thing taken from the helper is static bytes.
 
 The page assumes it can authenticate: on a real server every `/api/*` call carries Basic
 credentials, and a page that gets `401` shows the sign-in screen. The bridge has no authentication at
-all today (see `docs/DESKTOP.md`, `--bridge-host`). **Serving a browser UI on that basis would
+all today (see `docs/DESKTOP.md`, `serve --hostname`). **Serving a browser UI on that basis would
 publish the agent's execution to anything that can reach the port** — worse than the desktop
 situation, because the desktop at least is not a URL a person bookmarks.
 
@@ -124,7 +124,7 @@ The line is drawn by where the request came from, not by which client it is:
 | loopback (`127.0.0.1`, `::1`) | not required |
 | anything else | required |
 
-★ That is the same rule the rest of the bridge already lives by: `--bridge-host` defaults to
+★ That is the same rule the rest of the bridge already lives by: `serve --hostname` defaults to
 `127.0.0.1` because there is no auth; the moment it accepts other machines, there is. A TUI on the
 same machine keeps working with no configuration, and a browser anywhere else must sign in.
 
@@ -161,6 +161,26 @@ serves files and nothing else is asked of it.
 the TUI never asked for a web UI, and the proxy is the part that depends on another process.
 
 ---
+
+## 5.5 Windows: the bridge is fine, the page's own navigation is not
+
+Measured on Windows 11 with headless Edge. The bridge passed everything the harness asks of it —
+the helper served the page, every asset came from our origin, `/api/*` was answered here, and
+`/api/project` listed the directory the run had asked for. What failed was the page:
+
+- at `/` it rendered the **empty state** (`添加项目` / "add a project"), with no project row to click
+  and therefore no composer;
+- at `/project/<dir>` it rendered **nothing clickable at all**.
+
+`OC_ACP_CLIENT_E2E_DEBUG=1` prints exactly this, which is how it was diagnosed after four wrong
+guesses (the launcher, `which`, path separators, `realpath`) — every one of which looked plausible
+and none of which was the cause.
+
+**So the Windows web-UI e2e is an interactive check that cannot be completed headless**, and the
+harness reports 8 of 11 rather than pretending. It is NOT a bridge limitation: the same bridge, the
+same page and the same assertions pass on macOS (15/15) and Linux (15/15). Whether a person driving
+Edge by hand sees the row is **unverified** — that needs a real desktop session, the same gap the
+daemon has on Windows (see [DAEMON.md](DAEMON.md)).
 
 ## 6. What was measured, and with what
 

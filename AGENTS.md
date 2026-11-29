@@ -24,9 +24,9 @@
 > ★ **The command surface mirrors opencode's**, with one systematic difference: every command that
 > starts a context takes `-- <agent>`, because a daemon is keyed on the agent. `oc-acp-client -- agent`
 > attaches to a daemon; `--server <url>` attaches to one already running; `--standalone` runs a private
-> bridge in this process; `serve` is the foreground bridge (`--bridge-port` is its old name);
-> `service start|stop|status`, `pair`, `ps` and `stop` manage the supervisor. Filtering by agent is
-> `-- <agent>`, matched exactly, on `ps` / `sessions` / `pair`. The design and every decision behind it
+> bridge in this process; `serve` is the foreground bridge;
+> `service start|stop|status` and `pair` manage the supervisor. Filtering by agent is
+> `-- <agent>`, matched exactly, on `session list` / `pair`. The design and every decision behind it
 > are in [COMMAND-DESIGN.md](COMMAND-DESIGN.md).
 
 > ★ **This repository starts from a single commit.** The older history lives in the old working
@@ -49,8 +49,8 @@
 | 7 | [docs/SCENARIOS.md](docs/SCENARIOS.md) | ★ **the fake-agent scenario matrix**: what it can simulate, what asserts each behaviour, what renders on screen, and what cannot |
 | 7.7 | [docs/WEB-UI.md](docs/WEB-UI.md) | ★ **serving the opencode web UI from the bridge**: the page is compiled, so it is borrowed from a running `opencode serve` and re-served on our origin (`/api/*` is never proxied); the password rule, the conflicts, and what a helper that is gone does. |
 | 7.5 | [docs/DESKTOP.md](docs/DESKTOP.md) | ★ **running opencode desktop against the bridge**: only the bridge's side — how to start one for a desktop, which routes the desktop decodes (and why a field the TUI ignores can crash it), `stop`/`ps`/`ps --prune`, and the two reconnects worth expecting in the log. **It does not teach the desktop**: adding a server, a project, `/agent`, the terminal tab are the desktop's own. |
-| 7.8 | [docs/DAEMON.md](docs/DAEMON.md) | ★ **the daemon**: the supervisor owns the children (one daemon per agent, one shared web-UI helper); a daemon reaps itself when its supervisor is killed; a version change restarts the tree; `--bridge-port` is unchanged on purpose. |
-| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **development notes**: server-only mode (`--no-tui`), how to watch a run, and the traps to know before touching the bridge |
+| 7.8 | [docs/DAEMON.md](docs/DAEMON.md) | ★ **the daemon**: the supervisor owns the children (one daemon per agent, one shared web-UI helper); a daemon reaps itself when its supervisor is killed; a version change restarts the tree; `serve` is unchanged on purpose. |
+| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **development notes**: server-only mode (`serve`), how to watch a run, and the traps to know before touching the bridge |
 | 9 | [docs/UPSTREAM-TUI-TESTS.md](docs/UPSTREAM-TUI-TESTS.md) | ★ **the official TUI test → bridge contract mapping, plus the per-release check pass** (start here for a new upstream release) |
 | 10 | [docs/SESSION-LIFECYCLE.md](docs/SESSION-LIFECYCLE.md) | ★ **The whole session machinery**: dual ids and the map, the three resume paths, `-c`/`--session`/adoption, ordering and the epilogue, five timing traps (each tied to a measured failure) |
 | 11 | [docs/E2E-PITFALLS.md](docs/E2E-PITFALLS.md) | ★★ **pitfalls when writing e2e scripts**: pinned ports, waiting for durations, asserting on UI wording, cleanup killing other runs, modal dialogs — **each one has already cost a whole gate run**. Read before editing `scripts/e2e-*.sh` |
@@ -148,7 +148,7 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ this process ──ACP stdio (
 
 | File | Responsibility |
 |---|---|
-| `src/index.ts` | CLI parsing, single-entry lifecycle (starts the TUI by default, `--no-tui` degrades), agent command preflight, opencode v2 binary resolution/version gate, signal and exit cleanup, the ready line |
+| `src/index.ts` | CLI parsing, single-entry lifecycle (starts the TUI by default, `serve` degrades), agent command preflight, opencode v2 binary resolution/version gate, signal and exit cleanup, the ready line |
 | `src/server.ts` | routes, session verbs, prompt/turn lifecycle, session rename/title, the permission queue |
 | `src/sse.ts` | `/api/event`: fan-out, the `server.connected` handshake, `Last-Event-ID` ring replay, `: keepalive` every 15s |
 | `src/state.ts` | sessions / messages / parts (in memory) |
@@ -259,7 +259,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   The CLI parser counts as large in particular: it is the entry to every path, and
   one lexical misclassification hides a branch from the whole e2e suite (a native
   subcommand's arguments were claimed as the directory, and every e2e script starts with
-  `--no-tui` so never hit it).
+  `serve` so never hit it).
 - ★ **Run the full gate inside a SUBAGENT, in the background**: never in the foreground of the main session, and not merely
   `&`-ed from it either — `pnpm verify` takes ~15 minutes and blocks interaction.
   Have a subagent run `bash scripts/verify.sh > /tmp/verify.log 2>&1` and report
@@ -459,7 +459,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   scripts clean up after themselves; ad-hoc probes do not.
 - Turn debug switches **off when you are done**: `OPENCODE_ACP_CLIENT_TRACE` writes every HTTP request and every ACP frame to the log (very loud);
   `OPENCODE_ACP_CLIENT_MESSAGE_PROBE` is the observer for the "messages disappear" bug.
-- **To watch `[http]` logs you must use `--no-tui`**: in the default mode the TUI owns the terminal, so we write the logs to a file under `$TMPDIR`
+- **To watch `[http]` logs you must use `serve`**: in the default mode the TUI owns the terminal, so we write the logs to a file under `$TMPDIR`
   (**a single stray output line tears the TUI's rendering apart**); in server-only mode the logs go straight to stderr. stdout is always reserved
   (the ready line / the ACP wire).
 - **Only one "start the TUI" process at a time**: a random port + one TUI child process; do not run two concurrently.

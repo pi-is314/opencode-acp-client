@@ -21,9 +21,8 @@
 
 > ★ **命令面是照着 opencode 抄的**，只有一个系统性差异：凡是要开一个新上下文的命令都带
 > `-- <agent>`，因为 daemon 是按 agent 认的。`oc-acp-client -- agent` 接 daemon；`--server <url>`
-> 接一个已经在跑的；`--standalone` 在本进程里跑私有桥；`serve` 是前台桥（`--bridge-port` 是它的
-> 旧名字）；`service start|stop|status`、`pair`、`ps`、`stop` 管 supervisor。按 agent 过滤一律写
-> `-- <agent>`，**精确匹配**，用在 `ps` / `sessions` / `pair` 上。设计与背后的每个决定见
+> 接一个已经在跑的；`--standalone` 在本进程里跑私有桥；`serve` 是前台桥；`service start|stop|status`、`pair` 管 supervisor。按 agent 过滤一律写
+> `-- <agent>`，**精确匹配**，用在 `ps` / `session list` / `pair` 上。设计与背后的每个决定见
 > [COMMAND-DESIGN.md](COMMAND-DESIGN.md)。
 
 > ★ **本仓库从一次提交开始。** 更早的历史留在一个**本地旧工作目录**里，那一份已冻结
@@ -46,8 +45,8 @@
 | 7 | [docs/SCENARIOS.md](docs/SCENARIOS.md) | ★ **假 agent 的场景矩阵**：能演哪些场景、各自由哪个测试断言、**屏幕上渲染成什么**、渲染不了的原因（含尚未断言的缺口）|
 | 7.7 | [docs/WEB-UI.zh.md](docs/WEB-UI.zh.md) | ★ **由桥提供 opencode web UI**：页面是编译产物，所以从运行中的 `opencode serve` 借来、在自己的 origin 上重新发出（`/api/*` 永不代理）；密码规则、两个 server 的冲突、helper 不在时的行为。 |
 | 7.5 | [docs/DESKTOP.zh.md](docs/DESKTOP.zh.md) | ★ **用 opencode desktop 连这个桥**：只写桥这一侧 —— 怎么为 desktop 起一个桥、desktop 会解析哪些路由（以及为什么 TUI 忽略的字段能让它崩）、`stop`/`ps`/`ps --prune`、日志里值得预期的两种重连。**它不教怎么用 desktop**：加 server、加项目、`/agent`、终端页签都是 desktop 自己的。 |
-| 7.8 | [docs/DAEMON.zh.md](docs/DAEMON.zh.md) | ★ **常驻桥**：supervisor 拥有子进程（一个 agent 一个 daemon，一个共享的 web-UI helper）；supervisor 被 kill 时 daemon 自我回收；版本变化重启整棵树；`--bridge-port` 刻意不变。 |
-| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **开发笔记**：纯服务端模式（`--no-tui`）、怎么观察一次运行、以及动这个桥之前该知道的坑 |
+| 7.8 | [docs/DAEMON.zh.md](docs/DAEMON.zh.md) | ★ **常驻桥**：supervisor 拥有子进程（一个 agent 一个 daemon，一个共享的 web-UI helper）；supervisor 被 kill 时 daemon 自我回收；版本变化重启整棵树；`serve` 刻意不变。 |
+| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **开发笔记**：纯服务端模式（`serve`）、怎么观察一次运行、以及动这个桥之前该知道的坑 |
 | 9 | [docs/UPSTREAM-TUI-TESTS.md](docs/UPSTREAM-TUI-TESTS.md) | ★ **官方 TUI 测试 → 本桥契约的映射表 + 逐版本对照流程**（官方发新版先看这里）|
 | 10 | [docs/SESSION-LIFECYCLE.zh.md](docs/SESSION-LIFECYCLE.zh.md) | ★ **session 全机制**：双 id 与映射表、三条恢复链路、`-c`/`--session`/adoption、排序与 epilogue、五个时序雷区（每个机制都对应一次实测故障）|
 | 11 | [docs/E2E-PITFALLS.zh.md](docs/E2E-PITFALLS.zh.md) | ★★ **写 e2e 脚本的禁忌**：固定端口、按时长等、按 UI 文案断言、cleanup 杀别人、模态框挡路……**每一条都已让人白跑一整轮门控**。改 `scripts/e2e-*.sh` 前先扫一遍 |
@@ -133,7 +132,7 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ 本进程 ──ACP stdio (JSO
 
 | 文件 | 职责 |
 |---|---|
-| `src/index.ts` | CLI 解析、单入口生命周期（默认起 TUI，`--no-tui` 退化）、agent 命令预检、opencode v2 二进制解析/版本门控、信号与退出清理、ready 行 |
+| `src/index.ts` | CLI 解析、单入口生命周期（默认起 TUI，`serve` 退化）、agent 命令预检、opencode v2 二进制解析/版本门控、信号与退出清理、ready 行 |
 | `src/server.ts` | 路由、会话动词、prompt/turn 生命周期、会话改名/标题、权限队列 |
 | `src/sse.ts` | `/api/event`：fan-out、`server.connected` 握手、`Last-Event-ID` 环形回放、每 15s `: keepalive` |
 | `src/state.ts` | sessions / messages / parts（内存） |
@@ -236,7 +235,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
     完整门控要十几分钟，为三行改动花这个时间是浪费。**想跑全量先问使用者**。
   - **大改动**（协议面、翻译层、**CLI 解析器**、路由行为、新增 MODE）：**直接跑完整 `pnpm verify`**，不用问。
     CLI 解析器尤其算大改动——它是一切路径的入口，词法分类错一处，e2e 全家都测不到那条分支
-    （原生子命令的后续词被认领成目录，而 e2e 全走 `--no-tui`，根本不经过那条分支）。
+    （原生子命令的后续词被认领成目录，而 e2e 全走 `serve`，根本不经过那条分支）。
   - ★ **跑全量时放进子智能体（subagent）后台执行**：
     不要在主会话里前台跑、也不要只用 `&` 挂在本会话——`pnpm verify` 要十几分钟，
     前台会卡住交互。让子智能体跑 `bash scripts/verify.sh > /tmp/verify.log 2>&1`，
@@ -418,7 +417,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
   cleanup trap，但**手写探针没有**，所以每次探针后自己核对。
 - 调试开关**用完就关**：`OPENCODE_ACP_CLIENT_TRACE` 会把每个 HTTP 请求和每个 ACP 帧都写进日志（很吵）；
   `OPENCODE_ACP_CLIENT_MESSAGE_PROBE` 是「消息消失」那个 bug 的观测器。
-- **要看 `[http]` 日志就得用 `--no-tui`**：默认模式下 TUI 占着终端，我们把日志落到 `$TMPDIR` 下的文件
+- **要看 `[http]` 日志就得用 `serve`**：默认模式下 TUI 占着终端，我们把日志落到 `$TMPDIR` 下的文件
   （**任何一行杂散输出都会撕裂 TUI 渲染**）；纯服务端模式下日志直接走 stderr。stdout 永远是保留的（ready 行 / ACP 线）。
 - **同时只能有一个「起 TUI」的进程**：随机端口 + 一个 TUI 子进程，别并发跑两个。
 - 别 `pnpm link --global .`：它把这个包变成它自己的依赖，改 `package.json`/lock，并要清 `node_modules`。

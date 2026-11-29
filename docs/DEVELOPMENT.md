@@ -36,10 +36,10 @@ child never produced output. Use an absolute path (`node "$PWD/tests/fake-acp-ag
 or a command on `PATH` (e.g. `npx -y @agentclientprotocol/claude-agent-acp`). It cost this project a confusing
 round: the probe looked like a broken client, and was a broken command.
 
-## Server-only mode (`--bridge-port <n>`, or `--no-tui`)
+## Server-only mode (`serve --port <n>`, or `serve`)
 
-`--bridge-port <n>` serves the HTTP/SSE surface on that port and starts no TUI (it
-implies `--no-tui`); `--no-tui` alone serves on a random port. This is also how
+`serve --port <n>` serves the HTTP/SSE surface on that port and starts no TUI (it
+implies `serve`); `serve` alone serves on a random port. This is also how
 another client attaches; the TUI is the only client verified
 end to end here.
 
@@ -48,7 +48,7 @@ verified end to end here. The test harness needs it without a TTY, and looking a
 the raw surface by hand is also the fastest way to debug it:
 
 ```bash
-node dist/index.js --bridge-port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
+node dist/index.js serve --port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
 ```
 
 It prints a ready line with the URL — always one JSON object on stdout:
@@ -76,11 +76,11 @@ nothing" into "the client sent nothing", and it is the fastest way to see the ne
 missing piece. Pair it with the client's own logs:
 
 ```bash
-OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js --no-tui --bridge-port 4096 -C /tmp -- <agent command>
+OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js --no-tui serve --port 4096 -C /tmp -- <agent command>
 opencode --server http://127.0.0.1:4096 --print-logs      # watch the TUI
 ```
 
-**To watch `[http]` logs you must use `--no-tui`**: in the default mode the TUI
+**To watch `[http]` logs you must use `serve`**: in the default mode the TUI
 owns the terminal, so our logs go to a file under `$TMPDIR` (a single stray output
 line tears its rendering apart). stdout is always reserved for the ready line and
 the ACP wire.
@@ -277,7 +277,7 @@ scripts and the version gate exist.
 
 `~/.opencode-acp-client/sessions.json` (relocate with `OPENCODE_ACP_CLIENT_SESSION_MAP`),
 plus a per-process `daemons/<pid>.json` record (written at startup and removed on a clean
-shutdown; `oc-acp-client ps` reads it to list live/stale bridges, `--prune` forgets the stale
+shutdown; `oc-acp-client service status` reads it to list live/stale bridges, `--prune` forgets the stale
 ones, `--kill` explicitly stops live ones; relocate with `OPENCODE_ACP_CLIENT_DAEMONS`).
 
 The map holds: the session id, the agent id behind it, the directory the session runs in, and an

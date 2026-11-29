@@ -893,9 +893,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     portSpecified = true;
   }
   if (portSpecified) launch = false;
-  if (serveCommand) {
-    process.stderr.write('  `serve` is the foreground bridge; `--bridge-port` still works as its alias\n');
-  }
   if (hostSpecified && !portSpecified && launch) {
     throw new Error(
       '--bridge-host needs --bridge-port (or --no-tui); pass --bridge-port <n> to serve, ' +

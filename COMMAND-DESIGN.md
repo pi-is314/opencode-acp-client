@@ -52,13 +52,13 @@ opencode api / models / session / debug / auth / mcp / plugin / run / mini / sta
 | `opencode` | `oc-acp-client -- <agent>` | 已有，行为改为 daemon |
 | `opencode --server <url>` | `oc-acp-client --server <url>` | **新增** ✅ 已实现 |
 | `opencode --standalone` | `oc-acp-client --standalone -- <agent>` | **新增** ✅ 已实现 |
-| `opencode serve` | `oc-acp-client serve -- <agent>` | **改名的 `--bridge-port`** ✅ 已实现（别名保留并警告）|
+| `opencode serve` | `oc-acp-client serve -- <agent>` | **改名的 `serve`** ✅ 已实现（别名保留并警告）|
 | `opencode service start/stop/status` | `oc-acp-client service start/stop/status` | **新增** ✅ 已实现 |
 | `opencode pair` | `oc-acp-client pair` | **新增** ✅ 已实现 |
 | `opencode -c` / `-s <id>` | `oc-acp-client -c` / `-s <id>` | 已有，**不变** |
 | `opencode models` | `oc-acp-client models -- <agent>` | 已有 |
 | `opencode upgrade` | `oc-acp-client upgrade` | 已有 |
-| — | `oc-acp-client ps` / `stop` / `sessions` | 我们独有（多 agent 才需要） |
+| — | `oc-acp-client service status` / `stop` / `session list` | 我们独有（多 agent 才需要） |
 | — | `oc-acp-client daemon` / `supervisor` | 我们独有（内部命令） |
 
 ### 2.2 三种 server 形态（对齐后）
@@ -84,10 +84,10 @@ oc-acp-client -s <ses_id>                 # 继续指定会话
 # ── 起/管 server ─────────────────────────────────────────
 # ★ `serve` 用的是 opencode 的拼法：--port / --hostname / --cors。
 #   opencode 顶层**没有** --port（`opencode --help` 实测），所以 `--port` 是 serve 子命令的参数，
-#   不存在"抢 TUI 参数"的问题 —— 早期的判断只对顶层成立。`--bridge-port` / `--bridge-host` 保留为
+#   不存在"抢 TUI 参数"的问题 —— 早期的判断只对顶层成立。`serve` / `serve --hostname` 保留为
 #   旧名字。
 oc-acp-client serve [--port N] [--hostname H] [--cors ORIGIN]… -- <agent>
-oc-acp-client serve [--bridge-port N] [--bridge-host H] -- <agent>   # 旧名字，仍然可用
+oc-acp-client serve [serve --port N] [--bridge-host H] -- <agent>   # 旧名字，仍然可用
 oc-acp-client service start|stop|status
 oc-acp-client pair [-- <agent>]
 oc-acp-client ps [-- <agent>]
@@ -111,7 +111,7 @@ oc-acp-client supervisor                  # 前台跑 supervisor
 | `serve --hostname/--port/--cors` | ✅ 同名同参数 | |
 | `service start/stop/status` | ✅ 同名 | |
 | `pair` | ✅ 同名 | |
-| `session list` | ✅ 同名 | `sessions`、`ls` 保留为别名 |
+| `session list` | ✅ 同名 | `session list`、`ls` 保留为别名 |
 | `session delete/export/import` | ❌ **拒绝** | 它们管的是 opencode 自己的 store，不是这个桥的 |
 | `serve --service/--stdio` | ❌ 不暴露 | 内部租约机制，用户不需要 |
 
@@ -147,7 +147,7 @@ oc-acp-client supervisor                  # 前台跑 supervisor
 | `upgrade` | 升级包本身 |
 | `supervisor` | 管理进程 |
 
-★ `sessions` **不在这里** —— 它能过滤，见 §3.5。原先把它列进来是错的。
+★ `session list` **不在这里** —— 它能过滤，见 §3.5。原先把它列进来是错的。
 
 **现有错误信息（保持）：**
 
@@ -180,7 +180,7 @@ pid），要么是按 agent 过滤的管理命令。**"加了没反应"是最糟
 
 ### 决定
 
-**`sessions`、`ps`、`pair` 三个命令的 agent 过滤，写法统一为 `-- <agent>`，比较方式是精确相等。**
+**`session list`、`ps`、`pair` 三个命令的 agent 过滤，写法统一为 `-- <agent>`，比较方式是精确相等。**
 
 ```bash
 oc-acp-client session list -- kimi acp     # 只列 kimi 的会话
@@ -256,7 +256,7 @@ oc-acp-client ps -- kimi acp --kill
 |---|---|---|
 | `oc-acp-client -- agent` | 桥在 TUI 进程里，**TUI 退出桥也没了** | **桥变 daemon，TUI 退出桥继续** |
 | desktop / web 能否连 | 只能趁 TUI 开着，且要知道端口 | **随时可连** |
-| `--bridge-port N` | 前台桥 | **改名 `serve`**（保留别名） |
+| `serve --port N` | 前台桥 | **改名 `serve`**（保留别名） |
 | `--server` | **明确拒绝** | **接受** |
 | `-s` / `-c` | 可用 | **不变** |
 
@@ -278,7 +278,7 @@ $ oc-acp-client ~/PycharmProjects/charon -- kimi acp
   [upgrade] 1 bridge(s) from another version are still running; stopping them so this one can serve the same agents
   [upgrade]   47330  kimi acp  （0.3.0）
   bridge for kimi acp is running in the background at http://127.0.0.1:8765
-  (it outlives this terminal; `oc-acp-client ps` lists it, `oc-acp-client stop` stops it)
+  (it outlives this terminal; `oc-acp-client service status` lists it, `oc-acp-client service stop` stops it)
 ```
 
 **为什么必须停旧 daemon**：同一个 agent 后端**只能有一个写入者**。旧 daemon 在跑时，新 daemon 去
@@ -338,7 +338,7 @@ oc-acp-client -s <ses_id>
 而新版里它依然是"起一个 daemon 去 load" —— **只是那个 daemon 是独立进程，不在这条命令里而已**。
 
 **一个已经跑着的 daemon 没有加载你要接的会话时**，`-s` 起一个新的桥去接它 —— 和今天的
-`--bridge-port` 多开一个端口是同一件事。
+`serve` 多开一个端口是同一件事。
 
 **那如果另一个 TUI 正开着同一个会话呢？** 今天也接不上，而且原因写在代码里：
 
@@ -418,7 +418,7 @@ web UI **继续用旧代码跑，会话不受影响** —— 它们连的是一�
 | `oc-acp-client service start` | **会** —— 走同一个 `ensureSupervisor` |
 | `oc-acp-client pair` | **不会**（实测后修正）—— 它只读 `supervisor.json`，不碰 supervisor |
 | `oc-acp-client serve -- <agent>` | 不会（不起 supervisor） |
-| `oc-acp-client ps` / `sessions` / `stop` | 不会（只读） |
+| `oc-acp-client service status` / `session list` / `stop` | 不会（只读） |
 | 已经打开的 TUI / desktop / web UI | **不会** —— 它们不重新找 supervisor |
 
 **所以：升级后第一个新开的客户端会触发重启，旧的已经打开的不会。**
@@ -469,7 +469,7 @@ opencode 的做法（实测源码）：
 | 情况 | 结果 |
 |---|---|
 | 端口被别的进程占了 | 只能换端口 → TUI 的 SSE 重试永远失败（它试的还是老 URL）→ 用户看到"断开" |
-| 用户改了 `--bridge-port` | 同上 |
+| 用户改了 `serve` | 同上 |
 
 **这就是为什么端口必须持久化，而不能每次随机。**
 
@@ -549,7 +549,7 @@ opencode 的做法（实测源码）：
 | 0 | 统一 agent 过滤（`-- <agent>` 精确） | `ea5a341` | `acp` 不再一次命中所有 agent |
 | 1 | **supervisor 启动时**停掉别的版本的 daemon（只停受管的） | `625f6ea` | 伪造 `0.3.0-old` 记录后，下次启动它消失 |
 | 2 | `--server <url>` | `b7f2305` | 连上在跑的桥，版本不同只警告 |
-| 3 | `serve`（`--bridge-port` 别名 + warning） | `11cce55` | 两种写法都起得来 |
+| 3 | `serve`（`serve` 别名 + warning） | `11cce55` | 两种写法都起得来 |
 | 4 | `--standalone` | `e5aa5c4` | supervisor 目录前后都是 0 个文件 |
 | 5+6+7 | `service` / `pair` / `ps` 过滤 | `e5aa5c4` | `status` 列出 agent；`pair` 的 token 解出 `opencode:<password>` |
 | — | **daemon 重启复用端口**（§5.3） | `c162076` | 63698 → 63698 |
@@ -579,11 +579,11 @@ opencode 的做法（实测源码）：
 | # | 决定 |
 |---|---|
 | 1 | `session list` 的 `--agent` **删除**，改用 `-- <agent>` 精确匹配；旧用法**报错**并提示用 `grep` |
-| 2 | `sessions` / `ps` / `pair` 的过滤写法**统一**为 `-- <agent>`，**精确匹配** |
+| 2 | `session list` / `ps` / `pair` 的过滤写法**统一**为 `-- <agent>`，**精确匹配** |
 | 3 | `--server` / `-s` / `-c` 带 agent 时**报错** |
 | 4 | `ps -- <agent> --kill` 只杀被过滤出来的，并打印确认行 |
 | 5 | **supervisor 启动时**停掉异版本的 **受管 daemon**（不是 `upgrade` 干的；`serve`/`--standalone` 不碰，和 opencode 一致），**不保留** `OC_ACP_CLIENT_KEEP_OLD` |
-| 6 | `--bridge-port` 保留为 `serve` 的别名，**并打印一行提示** |
+| 6 | `serve` 保留为 `serve` 的别名，**并打印一行提示** |
 | 7 | `--standalone` **绑定 TUI 生命周期**，和 opencode 一致 |
 | 8 | **daemon 重启后复用同一个端口**，从 `agents/<slug>.json` 读回 |
 

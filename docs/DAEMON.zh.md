@@ -18,7 +18,7 @@ supervisor                     一台机器一个
  └── helper  (opencode serve)  只有有人要 web UI 时才启动
 ```
 
-`oc-acp-client ps` 会把 supervisor 和它驱动的 agent 显示在桥表格上方。
+`oc-acp-client service status` 会把 supervisor 和它驱动的 agent 显示在桥表格上方。
 
 **supervisor 拥有这些子进程。** 它存在的全部理由就是这个：当"谁关掉一切"、"谁启动 web-UI
 helper"、"daemon 死掉时 agent 怎么办"都没有所有者时，每条都退化成一次进程表扫描，而且三个平台答
@@ -41,15 +41,15 @@ helper"、"daemon 死掉时 agent 怎么办"都没有所有者时，每条都退
 | `oc-acp-client -- <agent>` | 拿到该 agent 的 daemon（没有 supervisor 就起一个），把 TUI 连上去。**TUI 退出后 daemon 继续跑。** |
 | `oc-acp-client --server <url>` | 把 TUI 连到已经在跑的桥（先探测；版本不同是警告）|
 | `oc-acp-client --standalone -- <agent>` | 本进程里的**私有**桥：随 TUI 结束，绝不打扰 supervisor 的 |
-| `oc-acp-client serve -- <agent>` | 在前台当那个桥（`--bridge-port` 是它的旧名字，仍然可用）|
+| `oc-acp-client serve -- <agent>` | 在前台当那个桥（`serve` 是它的旧名字，仍然可用）|
 | `oc-acp-client service start` / `stop` / `status` | supervisor：启动、连同它拥有的一切停掉、或看哪些 agent 在被服务 |
 | `oc-acp-client pair [-- <agent>]` | supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 |
 | `oc-acp-client daemon -- <agent>` | 内部命令：`service` 启动的就是它，调试时用 |
 | `oc-acp-client supervisor` | 在前台跑 supervisor |
-| `oc-acp-client ps` | supervisor、它的 agent、以及所有桥记录 |
-| `oc-acp-client stop` / `stop <pid>` / `stop --all` | 有 supervisor 时，**`stop` 收掉整棵树** |
+| `oc-acp-client service status` | supervisor、它的 agent、以及所有桥记录 |
+| `oc-acp-client service stop` | 有 supervisor 时，**`stop` 收掉整棵树** |
 
-★ **`--bridge-port` 没变。** 它仍然在本进程里前台跑一个 server：每个 e2e 脚本、每个 systemd
+★ **`serve` 没变。** 它仍然在本进程里前台跑一个 server：每个 e2e 脚本、每个 systemd
 单元、每个"把 desktop 指向这个 URL"的流程都依赖它。把它改成 daemon 会改变它们的语义，而对任何人都
 没有好处。
 

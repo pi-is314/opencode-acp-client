@@ -101,7 +101,7 @@ agent 隔离（`~/.opencode-acp-client/opencode/<agent-slug>/`），属于其它
 
 ```bash
 opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 \
+oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 \
   --web-password "$(openssl rand -hex 16)" . -- qwen --acp
 ```
 
@@ -114,7 +114,7 @@ loopback，不受影响。也可以用 `OPENCODE_WEB_PASSWORD`，免得留在 sh
 desktop 说的是和 TUI 同一套 HTTP 接口，所以它也可以连这个桥。起一个桥，然后把 desktop 指过来：
 
 ```bash
-oc-acp-client --bridge-port 8765 . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
 它会打印一行带地址的输出 —— `http://127.0.0.1:8765` —— 那就是要在 desktop 里添加的 server。
@@ -123,8 +123,8 @@ oc-acp-client --bridge-port 8765 . -- qwen --acp
 **桥会一直跑着，直到你把它停掉。** 它没有任何办法知道 desktop 已经关了，所以用完要收尾：
 
 ```bash
-oc-acp-client ps            # 当前有哪些：pid、agent、目录、URL
-oc-acp-client stop          # 停掉它（有多个时加 <pid> 或 --all）
+oc-acp-client service status            # 当前有哪些：pid、agent、目录、URL
+oc-acp-client service stop          # 停掉它（有多个时加 <pid> 或 --all）
 ```
 
 `stop` 会把 agent 和桥一起关掉，不留残余进程。
@@ -142,12 +142,12 @@ oc-acp-client stop          # 停掉它（有多个时加 <pid> 或 --all）
 
 ```bash
 oc-acp-client -- qwen --acp          # TUI + 一个比它活得久的 daemon
-oc-acp-client ps                     # 在跑什么：supervisor、agent、URL
-oc-acp-client stop                   # 停掉那个 agent 的 daemon
-oc-acp-client stop --all             # 停掉这台机器上跑的一切
+oc-acp-client service status                     # 在跑什么：supervisor、agent、URL
+oc-acp-client service stop                   # 停掉那个 agent 的 daemon
+oc-acp-client service stop --all             # 停掉这台机器上跑的一切
 ```
 
-**`--bridge-port` 没变** —— 它仍然在前台跑一个 server，这是脚本和 systemd 单元期待的。想要桥与某个
+**`serve` 没变** —— 它仍然在前台跑一个 server，这是脚本和 systemd 单元期待的。想要桥与某个
 进程同生共死时用它。
 
 同一个 agent 的第二次启动会接上已在跑的 daemon，而不是再起一个（每个约 150 MB）。agent 由你敲的命
@@ -161,9 +161,9 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 | `<directory>` | 工作目录（opencode 的拼写；`--directory` / `-C` 也透传给 TUI）|
 | `-s <id>` / `--session <id>` | 恢复指定会话 |
 | `-c` / `--continue` | 恢复当前目录最近的会话 |
-| `--no-tui` | 只提供 HTTP/SSE 面，不起 TUI |
-| `serve` | 在前台当那个桥（无 TUI）。接受 opencode 的 `--port` / `--hostname` / `--cors`；`--bridge-port` / `--bridge-host` 仍是它的旧名字 |
-| `--bridge-port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
+| `serve` | 只提供 HTTP/SSE 面，不起 TUI |
+| `serve` | 在前台当那个桥（无 TUI）。接受 opencode 的 `--port` / `--hostname` / `--cors`；`serve` / `serve --hostname` 仍是它的旧名字 |
+| `serve --port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
 | `--server <url>` | 让 TUI 连一个已经在跑的桥 |
 | `--standalone` | 在本进程里跑私有桥，而不是 supervisor 的那个 |
 | `--bridge-log <path>` | 桥日志位置 |
@@ -198,15 +198,15 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 
 | 命令 | 做什么 |
 |---|---|
-| `serve` | 在前台当那个桥（就是原来的 `--bridge-port`）|
+| `serve` | 在前台当那个桥（就是原来的 `serve`）|
 | `service start` / `stop` / `status` | 管理拥有 daemon 的 supervisor。`status` 是唯一能看到「哪些 agent 在被服务、在哪个端口」的地方 |
 | `pair [-- <agent>]` | 打印 supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
 | `ps [-- <agent>]` | 当前在跑的桥 |
 | `stop [<pid> \| --all]` | 停掉它们（有 supervisor 时，`stop` 收掉整棵树）|
-| `session list [-- <agent>]` | 本工具记得的会话（`sessions`、`ls` 是别名）|
+| `session list [-- <agent>]` | 本工具记得的会话（`session list`、`ls` 是别名）|
 | `upgrade` | 升级本包 |
 
-按 agent 过滤的写法是 `-- <agent>`，**精确匹配**，用在 `ps`、`sessions`、`pair` 上。
+按 agent 过滤的写法是 `-- <agent>`，**精确匹配**，用在 `ps`、`session list`、`pair` 上。
 它以前接受片段匹配（`--agent kimi` 能找到 `kimi acp`），代价是 `acp` 会一次命中所有 agent；
 `--agent` 现在被拒绝并说明原因，片段匹配交给 `grep`，它做得更好。
 

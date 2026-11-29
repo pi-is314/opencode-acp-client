@@ -21,7 +21,7 @@ minor is a much better trade than a silent one.
 | Rejected | v1 (different event vocabulary), and anything unparseable |
 | CLI surface | `opencode --server <url>` (v2). v1's `opencode attach` is *not* what this drives |
 | Enforced fatally | when we launch the TUI ourselves (the default) |
-| Enforced as advice | with `--no-tui` (see [DEVELOPMENT.md](DEVELOPMENT.md)): the TUI may be started separately, so a missing or v1 binary is a warning, not a failure |
+| Enforced as advice | with `serve` (see [DEVELOPMENT.md](DEVELOPMENT.md)): the TUI may be started separately, so a missing or v1 binary is a warning, not a failure |
 
 ## Versions verified
 

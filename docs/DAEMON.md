@@ -20,7 +20,7 @@ supervisor                     one per machine
  └── helper  (opencode serve)  started only when someone asks for the web UI
 ```
 
-`oc-acp-client ps` shows the supervisor and the agents it drives above the bridge table.
+`oc-acp-client service status` shows the supervisor and the agents it drives above the bridge table.
 
 **The supervisor owns the children.** That is the whole reason it exists: "who stops everything",
 "who starts the web-UI helper", and "what happens to an agent when its daemon dies" each become a
@@ -45,14 +45,14 @@ together.
 | `oc-acp-client -- <agent>` | gets a daemon for that agent (starting a supervisor if there is none) and starts the TUI against it. **The daemon keeps running when the TUI exits.** |
 | `oc-acp-client --server <url>` | attaches the TUI to a bridge that already runs (probed first, version mismatch is a warning) |
 | `oc-acp-client --standalone -- <agent>` | a **private** bridge in this process: it ends with the TUI and never disturbs the supervisor's |
-| `oc-acp-client serve -- <agent>` | the bridge in the foreground (`--bridge-port` is its old name and still works) |
+| `oc-acp-client serve -- <agent>` | the bridge in the foreground |
 | `oc-acp-client service start` / `stop` / `status` | the supervisor: start it, stop it with everything it owns, or see which agents are being served |
 | `oc-acp-client pair [-- <agent>]` | the supervisor password and a `?auth_token=` link per running agent |
-| `oc-acp-client ps [-- <agent>]` | the supervisor, its agents, and every bridge record |
-| `oc-acp-client stop` / `stop <pid>` / `stop --all` | with a supervisor running, **`stop` takes the whole tree** |
+| `oc-acp-client service status [-- <agent>]` | the supervisor, its agents, and every bridge record |
+| `oc-acp-client service stop` | with a supervisor running, **`stop` takes the whole tree** |
 | `oc-acp-client daemon -- <agent>` / `supervisor` | internal: what `service` starts, useful for debugging |
 
-★ **`--bridge-port` is unchanged.** It still runs a server in the foreground, in this process:
+★ **`serve` is unchanged.** It still runs a server in the foreground, in this process:
 every e2e script, every systemd unit and every "point the desktop at this URL" workflow depends on
 it. Turning it into a daemon would have changed their meaning for nobody's benefit.
 

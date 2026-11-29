@@ -18,7 +18,7 @@
 | 拒绝 | v1（事件词汇不同）、以及版本号解析不出来的 |
 | CLI 用法 | `opencode --server <url>`（v2）。**不是** v1 的 `opencode attach` |
 | 致命时机 | 我们自己启动 TUI 时（默认行为）|
-| 仅告警 | `--no-tui` 时（见 [DEVELOPMENT.zh.md](DEVELOPMENT.zh.md)）：TUI 可能由别人启动，所以缺失或 v1 只是警告 |
+| 仅告警 | `serve` 时（见 [DEVELOPMENT.zh.md](DEVELOPMENT.zh.md)）：TUI 可能由别人启动，所以缺失或 v1 只是警告 |
 
 ## 已实测版本
 

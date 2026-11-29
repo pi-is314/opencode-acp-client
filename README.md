@@ -109,7 +109,7 @@ than to opencode's own sessions. That needs both processes:
 
 ```bash
 opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 \
+oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 \
   --web-password "$(openssl rand -hex 16)" . -- qwen --acp
 ```
 
@@ -124,7 +124,7 @@ The desktop speaks the same HTTP API as the TUI, so it can talk to this bridge. 
 point the desktop at it:
 
 ```bash
-oc-acp-client --bridge-port 8765 . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
 It prints one line with the address it is serving — `http://127.0.0.1:8765` — and that is the server
@@ -134,8 +134,8 @@ to add in the desktop. From there it is ordinary desktop use: add the project, o
 when you are done:
 
 ```bash
-oc-acp-client ps            # what is running: pid, agent, directory, URL
-oc-acp-client stop          # stop it (add <pid> or --all when there are several)
+oc-acp-client service status            # what is running: pid, agent, directory, URL
+oc-acp-client service stop          # stop it (add <pid> or --all when there are several)
 ```
 
 `stop` shuts the agent down with the bridge, so nothing is left behind.
@@ -153,12 +153,12 @@ terminal no longer drops a desktop or a browser that was connected to the same a
 
 ```bash
 oc-acp-client -- qwen --acp          # TUI + a daemon that outlives it
-oc-acp-client ps                     # what is running: supervisor, agents, URLs
-oc-acp-client stop                   # stop that agent's daemon
-oc-acp-client stop --all             # stop everything this machine runs
+oc-acp-client service status                     # what is running: supervisor, agents, URLs
+oc-acp-client service stop                   # stop that agent's daemon
+oc-acp-client service stop --all             # stop everything this machine runs
 ```
 
-**`--bridge-port` is unchanged** — it still runs a server in the foreground, which is what scripts
+**`serve` is unchanged** — it still runs a server in the foreground, which is what scripts
 and systemd units expect. Use it when you want the bridge tied to one process.
 
 A second launch for the same agent attaches to the running daemon instead of starting another
@@ -173,9 +173,9 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `<directory>` | the working directory (opencode's spelling; `--directory` / `-C` also forward to the TUI) |
 | `-s <id>` / `--session <id>` | resume that session |
 | `-c` / `--continue` | resume the most recent session in this directory |
-| `--no-tui` | serve the HTTP/SSE surface only, without the TUI |
-| `serve` | be the bridge in the foreground (no TUI). Takes opencode's `--port` / `--hostname` / `--cors`; `--bridge-port` / `--bridge-host` still work as its old spellings |
-| `--bridge-port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
+| `serve` | serve the HTTP/SSE surface only, without the TUI |
+| `serve` | be the bridge in the foreground (no TUI). Takes opencode's `--port` / `--hostname` / `--cors`; `serve` / `serve --hostname` still work as its old spellings |
+| `serve --port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
 | `--server <url>` | attach the TUI to a bridge that is already running |
 | `--standalone` | run a private bridge in this process, instead of the supervisor's |
 | `--bridge-log <path>` | where the bridge log goes |
@@ -212,15 +212,15 @@ Our own subcommands, all of them about the background supervisor:
 
 | Command | What it does |
 |---|---|
-| `serve` | the bridge in the foreground (what `--bridge-port` used to be) |
+| `serve` | the bridge in the foreground (what `serve` used to be) |
 | `service start` / `stop` / `status` | manage the supervisor that owns the daemons. `status` is where you see which agents are being served, and on what port |
 | `pair [-- <agent>]` | print the supervisor password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
 | `ps [-- <agent>]` | the bridges running right now |
 | `stop [<pid> \| --all]` | stop them (with a supervisor running, `stop` takes the whole tree) |
-| `session list [-- <agent>]` | the conversations this tool remembers (`sessions` and `ls` are aliases) |
+| `session list [-- <agent>]` | the conversations this tool remembers (`session list` and `ls` are aliases) |
 | `upgrade` | update this package |
 
-Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `sessions` and `pair`. It used to
+Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `session list` and `pair`. It used to
 accept a fragment (`--agent kimi` finding `kimi acp`), which matched `acp` against every agent at
 once; `--agent` is now refused with that explanation, and `grep` does partial matching better.
 

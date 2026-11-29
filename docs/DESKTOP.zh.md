@@ -12,15 +12,15 @@ opencode desktop 说的是和 TUI 同一套 HTTP/SSE 接口，所以它可以连
 ## 起一个桥
 
 ```bash
-oc-acp-client --bridge-port 8765 ~/project -- <agent command>
+oc-acp-client serve --port 8765 ~/project -- <agent command>
 ```
 
-`--bridge-port` 隐含 `--no-tui`，不会画终端界面；桥打印一行 ready 行，带着它正在服务的 URL，
+`serve` 隐含 `serve`，不会画终端界面；桥打印一行 ready 行，带着它正在服务的 URL，
 那就是要让 desktop 连的地址。
 
 | 参数 | 为什么拉 desktop 时需要 |
 |---|---|
-| `--bridge-port <n>` | 定端口；不给的话桥自己挑一个空闲的，地址每次都不一样 |
+| `serve --port <n>` | 定端口；不给的话桥自己挑一个空闲的，地址每次都不一样 |
 | `--bridge-host <addr>` | 只在 desktop 跑在**另一台机器**上时需要 —— 见下面的警告 |
 | `--bridge-log <file>` | 把请求日志写到能看的地方；这时没有终端可以盯 |
 
@@ -55,15 +55,15 @@ TUI 用到的是这套接口里很窄的一部分，desktop 解析得更多，�
 
 ## 怎么停
 
-用 `--bridge-port` 起的桥是谁连上都服务，所以 **desktop 关掉时没有任何东西会告诉它** —— 它会一直
+用 `serve` 起的桥是谁连上都服务，所以 **desktop 关掉时没有任何东西会告诉它** —— 它会一直
 跑着，连同它的 agent，直到你把它停掉。
 
 ```bash
-oc-acp-client ps            # 当前活着的桥：pid、状态、多久之前、agent、目录、URL
-oc-acp-client stop          # 只有它一个活着时停掉；多个时会拒绝并列出来
-oc-acp-client stop <pid>    # 停那一个
-oc-acp-client stop --all    # 停所有活着的
-oc-acp-client ps --prune    # 忘掉那些进程已经不在的记录
+oc-acp-client service status            # 当前活着的桥：pid、状态、多久之前、agent、目录、URL
+oc-acp-client service stop          # 只有它一个活着时停掉；多个时会拒绝并列出来
+oc-acp-client service stop <pid>    # 停那一个
+oc-acp-client service stop --all    # 停所有活着的
+oc-acp-client service status 忘掉那些进程已经不在的记录
 ```
 
 ★ **`stop` 发 SIGTERM 并等它退出。** 桥自己的关闭流程会关掉服务端、注销记录，并**杀掉它起的

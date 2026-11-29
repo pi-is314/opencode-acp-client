@@ -13,15 +13,15 @@ start one for a desktop, what it can and cannot do in that role, and how to stop
 ## Start a bridge
 
 ```bash
-oc-acp-client --bridge-port 8765 ~/project -- <agent command>
+oc-acp-client serve --port 8765 ~/project -- <agent command>
 ```
 
-`--bridge-port` implies `--no-tui`, so no terminal UI is drawn; the bridge prints one ready line
+`serve` implies `serve`, so no terminal UI is drawn; the bridge prints one ready line
 carrying the URL it is serving, and that is the address to point the desktop at.
 
 | Flag | Why a desktop run needs it |
 |---|---|
-| `--bridge-port <n>` | picks the port; without it the bridge takes a free one and the address changes each run |
+| `serve --port <n>` | picks the port; without it the bridge takes a free one and the address changes each run |
 | `--bridge-host <addr>` | only when the desktop runs on **another machine** — see the warning below |
 | `--bridge-log <file>` | writes the request log somewhere you can read; there is no terminal to watch |
 
@@ -58,15 +58,15 @@ check it against a real `opencode serve` before assuming the bridge's answer is 
 
 ## Stopping it
 
-A bridge started with `--bridge-port` serves whoever connects, so **nothing tells it when the
+A bridge started with `serve` serves whoever connects, so **nothing tells it when the
 desktop closes** — it keeps running, with its agent, until you stop it.
 
 ```bash
-oc-acp-client ps            # the bridges running right now: pid, state, age, agent, directory, URL
-oc-acp-client stop          # the only live one; refuses and lists them when several are running
-oc-acp-client stop <pid>    # that one
-oc-acp-client stop --all    # every live one
-oc-acp-client ps --prune    # forget records whose process is already gone
+oc-acp-client service status            # the bridges running right now: pid, state, age, agent, directory, URL
+oc-acp-client service stop          # the only live one; refuses and lists them when several are running
+oc-acp-client service stop <pid>    # that one
+oc-acp-client service stop --all    # every live one
+oc-acp-client service status forget records whose process is already gone
 ```
 
 ★ **`stop` sends SIGTERM and waits for the exit.** The bridge's own shutdown closes the server,

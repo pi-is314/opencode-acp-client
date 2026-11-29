@@ -60,7 +60,7 @@ opencode v2.2 起自带一个 **web UI** —— 和 TUI、desktop 同一套界�
 
 ```bash
 opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
+oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
 ```
 
 ★ **桥不负责启动 helper。** 代起意味着要管理第二个进程的生命周期、端口和密码 —— 而桥已经解析的那个
@@ -82,7 +82,7 @@ oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --a
 ### 4.2 认证
 
 页面假设自己可以认证：真实服务器上每个 `/api/*` 调用都带 Basic 凭证，页面拿到 `401` 就显示登录页。而桥
-今天完全没有认证（见 `docs/DESKTOP.md` 的 `--bridge-host`）。**在这个基础上提供一个浏览器 UI，等于把
+今天完全没有认证（见 `docs/DESKTOP.md` 的 `serve --hostname`）。**在这个基础上提供一个浏览器 UI，等于把
 agent 的执行权交给任何能连上端口的东西** —— 比 desktop 的情况更糟，因为 desktop 至少不是一个人会收藏的 URL。
 
 所以这个功能自带一个密码：
@@ -106,7 +106,7 @@ TUI 和 desktop **不带凭证** —— 它们走 loopback，而且是那么验�
 | loopback（`127.0.0.1`、`::1`） | 不要求 |
 | 其它任何地方 | 要求 |
 
-★ 这和桥其它部分一直遵守的是同一条规则：`--bridge-host` 默认 `127.0.0.1` 就是因为没有认证；一旦它接受
+★ 这和桥其它部分一直遵守的是同一条规则：`serve --hostname` 默认 `127.0.0.1` 就是因为没有认证；一旦它接受
 其它机器，就要求了。同机的 TUI 不用任何配置继续工作，别的机器上的浏览器必须登录。
 
 ### 4.4 页面自己的路由 vs 我们的
@@ -140,6 +140,22 @@ desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由
 进程的部分。
 
 ---
+
+## 5.5 Windows：桥没问题，是页面自己的导航不行
+
+在 Windows 11 + 无头 Edge 上实测。桥通过了 harness 要求它做的每一件事 —— helper 提供页面、每个资源都
+来自我们的 origin、`/api/*` 在这里应答、`/api/project` 列出了这次运行要的目录。失败的是**页面**：
+
+- 访问 `/` 渲染出**空状态**（`添加项目`），没有可点的项目行，因此没有输入框；
+- 访问 `/project/<dir>` 则**完全没有可点的东西**。
+
+`OC_ACP_CLIENT_E2E_DEBUG=1` 打的就是这些 —— 在猜错四次（launcher、`which`、路径分隔符、`realpath`）之后
+才靠它定位，那四个都像模像样，没有一个是真因。
+
+**所以 Windows 的 web UI e2e 是一个无法在无头环境下完成的交互检查**，harness 报 11 项里的 8 项，而不是
+假装通过。它**不是桥的缺陷**：同一个桥、同一个页面、同一组断言在 macOS（15/15）和 Linux（15/15）都过。
+真人手动操作 Edge 时能不能看到那一行是**未验证**的 —— 那需要真实桌面会话，和 daemon 在 Windows 上的缺口
+是同一个（见 [DAEMON.zh.md](DAEMON.zh.md)）。
 
 ## 6. 测了什么，用什么测
 
