@@ -515,6 +515,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     | undefined;
   /** The next bare word after `service` is its subcommand. */
   let lastWasService = false;
+  /** `session` was typed, so its next word (`list`) belongs to it. */
+  let sawSessionWord = false;
   /** `service start|stop|status`. */
   let serviceAction: 'start' | 'stop' | 'status' | undefined;
   let psJson = false;
@@ -600,6 +602,22 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // `stop`'s pid, because `!sawFirstBare` already consumed the command name — a second bare word
     // never reaches that branch and fell through to the directory rule instead. Measured: every
     // `service <action>` answered "service needs an action".
+    // ★ `session list`. Claimed here, beside `service`'s action, because `!sawFirstBare` has
+    // already consumed the command name — a second bare word never reaches that branch.
+    if (bridgeCommand === 'sessions') {
+      if (arg === 'list') {
+        sawSessionWord = false;
+        continue;
+      }
+      if (arg.startsWith('--')) {
+        // flags fall through to the sessions handlers below
+      } else if (sawSessionWord) {
+        throw new Error(
+          `session ${arg}: only \`session list\` is implemented here ` +
+            `(opencode's session delete/export/import manage ITS store, not this bridge's)`,
+        );
+      }
+    }
     if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status')) {
       serviceAction = arg;
       lastWasService = false;
@@ -678,12 +696,16 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           lastWasForwardedFlag = false;
           continue;
         }
-        // `sessions` and `ls` are ours too: opencode has both words (`opencode session`),
-        // so `ls` only claims the slot when nothing has been parsed as native — the
-        // `OPENCODE_SUBCOMMANDS` check below still wins for the bare `opencode` words.
-        if (arg === 'sessions' || (arg === 'ls' && !nativeCommand)) {
+        // ★ `session list` — opencode's spelling, and the rule for everything here: what we
+        // implement must look like what opencode implements. `sessions` and `ls` remain as
+        // aliases so existing muscle memory and scripts keep working; the documented form is
+        // opencode's.
+        if (arg === 'session' || arg === 'sessions' || (arg === 'ls' && !nativeCommand)) {
           bridgeCommand = 'sessions';
           lastWasForwardedFlag = false;
+          // `session` takes `list` as its subcommand; its absence is handled where the command
+          // runs (a bare `session` means `session list`, which is the only verb we have).
+          sawSessionWord = arg === 'session';
           continue;
         }
         // Our own updater. It was a passthrough once, which meant `oc-acp-client upgrade`
@@ -1129,7 +1151,14 @@ export function printHelp(): void {
       const description = match?.[2];
       if (!name || !description) continue;
       // A flag this tool takes over never reaches the TUI, so it does not belong in the list.
-      if (/^--(server|standalone|session|continue|help|version|wizard|completions)\b/.test(name)) continue;
+      // ★ `--auto` and `--prompt` are listed in OUR section now: they are ours as much as
+      // opencode's — they change how this tool behaves — so repeating them below would say the
+      // opposite of what the two sections mean.
+      if (
+        /^--(server|standalone|session|continue|help|version|wizard|completions|auto|prompt)\b/.test(name)
+      ) {
+        continue;
+      }
       rows.push([name, description]);
     }
     forwarded = rows;
@@ -1166,7 +1195,6 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI (the old name for `serve`)'],
         ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
         ['--web-proxy <url>', 'Serve the opencode web UI, borrowing the page from a running `opencode serve` at <url>; /api/* is always answered here'],
@@ -1174,6 +1202,8 @@ export function printHelp(): void {
         ['--bridge-log <p>', 'Bridge log path (default: stderr, or a file under TMPDIR once the TUI starts)'],
         ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
         ['--standalone', 'Run with a private bridge in this process, instead of the supervisor\'s'],
+        ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
+        ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
         ['--no-tui', 'Serve HTTP/SSE only; prints a ready line carrying the chosen port, for a script to read'],
         ['--version, -v', "Show this package's version"],
       ]),
@@ -1188,7 +1218,8 @@ export function printHelp(): void {
         // history (finished conversations included), `ps` is the live process table. One
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
-        ['sessions', 'History: conversations this tool remembers, newest first'],
+        ['session list', 'History: conversations this tool remembers, newest first (aliases: `sessions`, `ls`)'],
+        ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['ps', 'Now: bridge processes running right now (pid, port, age); --prune forgets dead ones'],
         ['stop', 'Stop a bridge started with --bridge-port (SIGTERM; its agent dies with it)'],
         ['service <a>', 'start | stop | status the background supervisor that owns the daemons'],

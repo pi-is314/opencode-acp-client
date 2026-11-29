@@ -71,7 +71,9 @@ describe('launched client arguments', () => {
     // the point: the word must never reach opencode.
     // ★ `serve` left this list: it is our command now, meaning what it means in opencode (be the
     // bridge in the foreground). The rest still belong to opencode.
-    for (const word of ['auth', 'mcp', 'plugin', 'run', 'session', 'models', 'api', 'acp']) {
+    // ★ `session` and `serve` left this list: both are ours now, spelled as opencode spells them
+    // (`session list` is the only verb we implement; the rest are refused with the reason).
+    for (const word of ['auth', 'mcp', 'plugin', 'run', 'models', 'api', 'acp']) {
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(/is opencode's command/);
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(new RegExp(`opencode ${word}`));
     }
@@ -842,7 +844,7 @@ describe('the help output', () => {
 
   it('lists its own subcommands and does NOT advertise the ones it refuses', () => {
     const text = help();
-    expect(text).toMatch(/sessions\s+History: conversations this tool remembers/);
+    expect(text).toMatch(/session list\s+History: conversations this tool remembers/);
     // `ps` reads the live process table, not the session map — the two used to be described
     // so alike that a reader could not tell which answered which question.
     expect(text).toMatch(/ps\s+Now: bridge processes running right now/);
@@ -886,7 +888,8 @@ describe('the help output', () => {
     };
     // `serve` replaces `--bridge-port` in the everyday list: it is the documented spelling now, and
     // the flag survives as its alias one row further down.
-    const order = ['--help', '-- <cmd>', '--continue', '--session', 'serve', '--bridge-port', '--bridge-host', '--bridge-log', '--no-tui', '--version'];
+    // `serve` is a SUBCOMMAND now, so it is not in the flags order — opencode lists it the same way.
+    const order = ['--help', '-- <cmd>', '--continue', '--session', '--bridge-port', '--bridge-host', '--bridge-log', '--no-tui', '--version'];
     const positions = order.map(row);
     // Every one present, and strictly increasing: a flag list is read top-down and
     // abandoned early, so the everyday ones must not sit under the bridge's knobs.

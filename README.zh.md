@@ -203,7 +203,7 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 | `pair [-- <agent>]` | 打印 supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
 | `ps [-- <agent>]` | 当前在跑的桥 |
 | `stop [<pid> \| --all]` | 停掉它们（有 supervisor 时，`stop` 收掉整棵树）|
-| `sessions [-- <agent>]` | 本工具记得的会话 |
+| `session list [-- <agent>]` | 本工具记得的会话（`sessions`、`ls` 是别名）|
 | `upgrade` | 升级本包 |
 
 按 agent 过滤的写法是 `-- <agent>`，**精确匹配**，用在 `ps`、`sessions`、`pair` 上。

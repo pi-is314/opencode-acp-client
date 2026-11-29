@@ -92,12 +92,34 @@ oc-acp-client service start|stop|status
 oc-acp-client pair [-- <agent>]
 oc-acp-client ps [-- <agent>]
 oc-acp-client stop [<pid> | --all]
-oc-acp-client sessions
+oc-acp-client session list
 
 # ── 内部 ─────────────────────────────────────────────────
 oc-acp-client daemon -- <agent>           # supervisor 用
 oc-acp-client supervisor                  # 前台跑 supervisor
 ```
+
+---
+
+## 2.4 命名的规矩
+
+**我们实现的每一项，拼写都和 opencode 一样**；opencode 有而我们不实现的，**不做**（不是换个名字，
+是明确拒绝并说明为什么）。
+
+| opencode | 我们 | 说明 |
+|---|---|---|
+| `serve --hostname/--port/--cors` | ✅ 同名同参数 | |
+| `service start/stop/status` | ✅ 同名 | |
+| `pair` | ✅ 同名 | |
+| `session list` | ✅ 同名 | `sessions`、`ls` 保留为别名 |
+| `session delete/export/import` | ❌ **拒绝** | 它们管的是 opencode 自己的 store，不是这个桥的 |
+| `serve --service/--stdio` | ❌ 不暴露 | 内部租约机制，用户不需要 |
+
+★ 两个例外，都有理由：
+
+- **`ps`**：opencode 没有这个概念，而多 agent 必须有地方看"现在在跑哪些桥"。
+- **`--web-proxy` / `--web-password`**：opencode 的 server **自己提供**页面；我们借用
+  `opencode serve` 的页面，所以必须告诉桥去哪儿拿。
 
 ---
 
@@ -161,7 +183,7 @@ pid），要么是按 agent 过滤的管理命令。**"加了没反应"是最糟
 **`sessions`、`ps`、`pair` 三个命令的 agent 过滤，写法统一为 `-- <agent>`，比较方式是精确相等。**
 
 ```bash
-oc-acp-client sessions -- kimi acp     # 只列 kimi 的会话
+oc-acp-client session list -- kimi acp     # 只列 kimi 的会话
 oc-acp-client ps -- kimi acp           # 只列 kimi 的 daemon
 oc-acp-client pair -- kimi acp         # 打印 kimi 那个 daemon 的链接
 ```
@@ -172,8 +194,8 @@ oc-acp-client pair -- kimi acp         # 打印 kimi 那个 daemon 的链接
 
 ```
 --agent is gone: name the agent after `--`, exactly as you launch it
-(e.g. `oc-acp-client sessions -- kimi acp`).
-For a partial match, pipe through grep: `oc-acp-client sessions | grep kimi`
+(e.g. `oc-acp-client session list -- kimi acp`).
+For a partial match, pipe through grep: `oc-acp-client session list | grep kimi`
 ```
 
 **为什么报错而不是静默忽略**：忽略会把"我的过滤失效了"变成"这命令列得太多了"，是那种查半天
@@ -222,7 +244,7 @@ oc-acp-client ps -- kimi acp --kill
 
 | 命令 | 语义 |
 |---|---|
-| `sessions` | 只列这个 agent 创建的会话（和 session map 里记录的完全相等） |
+| `session list` | 只列这个 agent 创建的会话（和 session map 里记录的完全相等） |
 | `ps` | 只列这个 agent 的 daemon；配合 `--kill` 时只杀它们 |
 | `pair` | 只打印这个 agent 的 daemon 链接（不带则打印 supervisor 级别的信息） |
 
@@ -556,7 +578,7 @@ opencode 的做法（实测源码）：
 
 | # | 决定 |
 |---|---|
-| 1 | `sessions` 的 `--agent` **删除**，改用 `-- <agent>` 精确匹配；旧用法**报错**并提示用 `grep` |
+| 1 | `session list` 的 `--agent` **删除**，改用 `-- <agent>` 精确匹配；旧用法**报错**并提示用 `grep` |
 | 2 | `sessions` / `ps` / `pair` 的过滤写法**统一**为 `-- <agent>`，**精确匹配** |
 | 3 | `--server` / `-s` / `-c` 带 agent 时**报错** |
 | 4 | `ps -- <agent> --kill` 只杀被过滤出来的，并打印确认行 |

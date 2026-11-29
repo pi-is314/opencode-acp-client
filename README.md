@@ -217,7 +217,7 @@ Our own subcommands, all of them about the background supervisor:
 | `pair [-- <agent>]` | print the supervisor password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
 | `ps [-- <agent>]` | the bridges running right now |
 | `stop [<pid> \| --all]` | stop them (with a supervisor running, `stop` takes the whole tree) |
-| `sessions [-- <agent>]` | the conversations this tool remembers |
+| `session list [-- <agent>]` | the conversations this tool remembers (`sessions` and `ls` are aliases) |
 | `upgrade` | update this package |
 
 Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `sessions` and `pair`. It used to
