@@ -65,9 +65,21 @@ describe('the inference does not read English into a tool name', () => {
   it('leaves a tool that MANAGES other agents named as it is', () => {
     // These are not file/shell tools; the generic card is the right rendering.
     expect(inferToolName('list_agents', 'other', {})).toBe('list_agents');
+    expect(inferToolName('manage_subagents', 'other', {})).toBe('manage_subagents');
+    expect(inferToolName('kill_subagent', 'other', {})).toBe('kill_subagent');
     expect(inferToolName('send_message', 'other', {})).toBe('send_message');
     expect(inferToolName('job_list', 'other', {})).toBe('job_list');
     expect(inferToolName('subagent_manager', 'other', {})).toBe('subagent_manager');
+  });
+
+  it('routes verb-prefixed subagent delegation tools to task', () => {
+    expect(
+      inferToolName('invoke_subagent', 'other', { Prompt: 'Check tests', Role: 'Verifier', TypeName: 'research' }),
+    ).toBe('task');
+    expect(inferToolName('spawn_subagent', 'other', {})).toBe('task');
+    expect(inferToolName('run_subagent', 'other', {})).toBe('task');
+    expect(inferToolName('launch_agent', 'other', {})).toBe('task');
+    expect(inferToolName('delegate_task', 'other', {})).toBe('task');
   });
 
   it('does not mistake the argv of a tool for a shell command', () => {

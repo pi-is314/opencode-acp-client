@@ -481,4 +481,54 @@ describe('historyFromReplay tool normalization and diff parity', () => {
       },
     });
   });
+
+  it('replays verb-prefixed subagent delegation as task with normalized description/agent while keeping management tools generic', () => {
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'delegate work' } }),
+      u('tool_call', {
+        toolCallId: 'c-sub',
+        name: 'invoke_subagent',
+        kind: 'other',
+        rawInput: { Prompt: 'Inspect src/', Role: 'Codebase Explorer', TypeName: 'research' },
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-sub',
+        status: 'completed',
+        rawOutput: 'Found 3 files',
+      }),
+      u('tool_call', {
+        toolCallId: 'c-mgmt',
+        name: 'manage_subagents',
+        kind: 'other',
+        rawInput: { Action: 'list' },
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-mgmt',
+        status: 'completed',
+        rawOutput: '[]',
+      }),
+    ]);
+
+    expect(entries).toHaveLength(2);
+    const assistant = entries[1]!;
+    expect(assistant.tools).toHaveLength(2);
+    expect(assistant.tools![0]).toMatchObject({
+      callId: 'c-sub',
+      name: 'task',
+      completed: true,
+      input: {
+        Prompt: 'Inspect src/',
+        Role: 'Codebase Explorer',
+        TypeName: 'research',
+        description: 'Codebase Explorer',
+        agent: 'research',
+      },
+    });
+    expect(assistant.tools![1]).toMatchObject({
+      callId: 'c-mgmt',
+      name: 'manage_subagents',
+      completed: true,
+      input: { Action: 'list' },
+    });
+  });
 });

@@ -240,7 +240,7 @@ export function historyFromReplay(
         const substantial = (mergedInput !== undefined && !isPartialToolInput(mergedInput)) || hasDiffContent(update['content']);
         const name = resolveReplayToolName(reportedName, kind, mergedInput, update['content']);
         const normalizedInput =
-          mergedInput === undefined ? undefined : withClientInputKey(mergedInput, kind, title);
+          mergedInput === undefined ? undefined : withClientInputKey(mergedInput, kind, title, name);
 
         const status = update['status'];
         const failed = isFailedStatus(status);
@@ -303,7 +303,9 @@ export function historyFromReplay(
           tool.name = resolveReplayToolName(tracker.reportedName, tracker.kind, tracker.rawInput, update['content']);
         }
         const normalizedInput =
-          tracker.rawInput === undefined ? undefined : withClientInputKey(tracker.rawInput, tracker.kind, tracker.title);
+          tracker.rawInput === undefined
+            ? undefined
+            : withClientInputKey(tracker.rawInput, tracker.kind, tracker.title, tool.name);
         tool.input = normalizedInput;
 
         const resolved = resolveToolMetadata(update, tool.metadata ?? {}, tracker.fileSource, {

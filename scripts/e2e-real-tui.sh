@@ -142,6 +142,9 @@ elif [ "$MODE" = "todo" ]; then
 elif [ "$MODE" = "plan" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_PLAN=1 FAKE_ACP_CHECKLIST=1 FAKE_ACP_REPLY=PLAN_OK}"
   REPLY_TEXT="${REPLY_TEXT:-PLAN_OK}"
+elif [ "$MODE" = "subagent" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_SUBAGENT=invoke FAKE_ACP_CAPS_CHILD_UPDATES=1 FAKE_ACP_REPLY=SUBAGENT_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-SUBAGENT_OK}"
 elif [ "$MODE" = "shell" ] || [ "$MODE" = "shell-history" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "mode" ]; then
@@ -697,6 +700,51 @@ if [ "$MODE" = "plan" ]; then
     || fail "replayed plan entry missing"
   printf '%s' "$PANE_REPLAY" | grep -q 'Replay checklist done' && ok "replayed checklist entry rendered" \
     || fail "replayed checklist entry missing"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=subagent` — verb-prefixed subagent delegation (`invoke_subagent` with
+# PascalCase Role/TypeName) renders native `<Subagent>` cards on both live
+# SSE and `session/load` replay, and exposes `metadata.sessionID` for clicks.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "subagent" ]; then
+  tmux new-session -d -s "$CLIENT" -x 160 -y 42 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
+  send_prompt "go"
+  wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
+  PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane subagent-live "$PANE"
+  printf '%s' "$PANE" | grep -q 'Research Subagent' && ok "live transcript renders native Research Subagent card" \
+    || fail "live transcript missing Research Subagent card"
+  printf '%s' "$PANE" | grep -q 'Codebase Explorer' && ok "live subagent description normalized from Role" \
+    || fail "live subagent description missing"
+  printf '%s' "$PANE" | grep -q 'Delegating' && fail "live subagent stuck on pending Delegating state" \
+    || ok "live subagent not stuck on pending Delegating state"
+
+  SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
+  curl -sf "$URL/api/session/$SESSION_ID/message" | grep -q '"sessionID":"child-1"' \
+    && ok "persisted tool metadata exposes child sessionID" \
+    || fail "persisted tool metadata missing child sessionID"
+
+  tmux kill-session -t "$CLIENT" 2>/dev/null || true
+  tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
+
+  tmux new-session -d -s "$BRIDGE" -x 160 -y 42 \
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_SUBAGENT=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
+  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+
+  tmux new-session -d -s "$CLIENT" -x 160 -y 42 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
+  wait_for_pane 'REPLAY_SUBAGENT_DONE' 'the replayed transcript' 90 || fail "replayed subagent transcript never rendered"
+  PANE_REPLAY="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
+  save_pane subagent-replay "$PANE_REPLAY"
+  printf '%s' "$PANE_REPLAY" | grep -q 'Research Subagent' && ok "replayed transcript renders native Research Subagent card" \
+    || fail "replayed transcript missing Research Subagent card"
+  printf '%s' "$PANE_REPLAY" | grep -q 'Replay Explorer' && ok "replayed subagent description normalized from Role" \
+    || fail "replayed subagent description missing"
   exit "$FAILED"
 fi
 

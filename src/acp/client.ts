@@ -229,6 +229,15 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       .onNotification('*', async (context) => {
         const method = (context as { method?: string }).method;
         if (method === 'session/update') return; // handled below
+        if (method === CHILD_UPDATE_METHOD) {
+          const params = (context.params ?? {}) as ChildSessionEvent;
+          if (typeof params.rootSessionId !== 'string') {
+            this.emit('log', `[acp] ${CHILD_UPDATE_METHOD} without a rootSessionId; ignored`);
+            return;
+          }
+          this.emit('child', params.rootSessionId, params);
+          return;
+        }
         this.emit('log', `[acp] notification ${String(method ?? '(unknown)')} has no handler`);
       })
       .onNotification('session/update', async (context) => {

@@ -182,11 +182,12 @@ export class AcpTranslator {
     if (!card) return;
 
     const caption = childCaption(progress);
-    const text = caption ? `${card.original} (${caption})` : card.original;
+    const text = caption ? (card.original ? `${card.original} (${caption})` : caption) : card.original;
     const input = this.toolInputs.get(card.callId);
     if (input && typeof input === 'object' && !Array.isArray(input)) {
       (input as Record<string, unknown>)['description'] = text;
     }
+    const normalizedInput = input === undefined ? {} : withClientInputKey(input, undefined, undefined, 'task');
     const partId = this.toolParts.get(card.callId);
     const messageId = this.activeMessage.get(record.session.id);
     if (!partId || !messageId) return;
@@ -196,17 +197,20 @@ export class AcpTranslator {
         sessionID: record.session.id,
         assistantMessageID: messageId,
         id: partId,
-        input: input ?? {},
+        input: normalizedInput,
         executed: true,
         state: undefined,
       },
       location: this.location,
     });
-    // The `Background` badge. `tool.progress` only rewrites `metadata` while the client
-    // thinks the row is running, so this is what keeps a returned card marked as busy.
+    // The `Background` badge + click-to-navigate target. `tool.progress` only rewrites
+    // `metadata` while the client thinks the row is running, so this keeps a returned card
+    // marked as busy and exposes `metadata.sessionID` for OpenCode's `<Subagent>` onClick.
+    const status = isStillRunning(progress) ? 'running' : 'completed';
     const nextMeta = {
       ...(this.childMeta.get(card.callId) ?? {}),
-      status: isStillRunning(progress) ? 'running' : 'completed',
+      status,
+      sessionID: progress.childSessionId,
       subagent: progress.childSessionId,
     };
     this.childMeta.set(card.callId, nextMeta);
@@ -219,7 +223,7 @@ export class AcpTranslator {
         sessionID: record.session.id,
         assistantMessageID: messageId,
         id: partId,
-        metadata: { status: isStillRunning(progress) ? 'running' : 'completed', subagent: progress.childSessionId },
+        metadata: { status, sessionID: progress.childSessionId, subagent: progress.childSessionId },
       },
       location: this.location,
     });
@@ -248,8 +252,13 @@ export class AcpTranslator {
     const open: Array<{ callId: string; original: string }> = [];
     for (const [callId, name] of this.toolNames) {
       if (name !== 'task') continue;
-      const input = this.toolInputs.get(callId) as { description?: unknown; agent?: unknown } | undefined;
-      const original = typeof input?.description === 'string' ? input.description : '';
+      const rawInput = this.toolInputs.get(callId);
+      const input =
+        rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>)
+          : undefined;
+      const rawDesc = input ? valueByKeyName(input, DESCRIPTION_KEYS) : undefined;
+      const original = typeof rawDesc === 'string' ? rawDesc : '';
       // A title the agent put on both the card and the child is the strongest link.
       if (progress.title && original.toLowerCase().includes(progress.title.toLowerCase())) {
         const entry = { callId, original };
@@ -950,7 +959,7 @@ export class AcpTranslator {
     // never look at it. Gated on the agent name so no other adapter's prose is read.
     const title = typeof update['title'] === 'string' ? update['title'] : '';
     const looksLikeSubagent =
-      SUBAGENT_NAME.test(reportedName) || (isCodex && SUBAGENT_VERB_TITLE.test(title));
+      isSubagentToolName(reportedName) || (isCodex && SUBAGENT_VERB_TITLE.test(title));
 
     // Merge the input instead of replacing it. opencode's pending frame often carries
     // only `{cwd}` and the command/query arrives with `in_progress`; publishing the
@@ -960,16 +969,6 @@ export class AcpTranslator {
     const raw = update['rawInput'];
     const previous = this.toolInputs.get(callId);
     const merged = mergeToolInput(previous, raw);
-    // ACP's `rawInput` is free-form ("Any JSON value is accepted"), and the ACP `kind` is
-    // what names the category — but opencode's TUI renders a tool from ITS OWN input field
-    // names (`input.path` for read/edit, `input.command` for execute). An agent that says
-    // `kind: "read"` with `{file_path: …}` is perfectly conformant and still rendered as an
-    // empty "Preparing edit…"/"Reading file…" row, because `input.path` does not exist.
-    // So: when `kind` tells us the category, add the key the client reads, taking the value
-    // from whatever the agent did send. This looks at the AGENT'S KIND, never at a
-    // particular agent's field names — `file_path`, `filePath`, `path` all work.
-    const normalized =
-      merged === undefined ? undefined : withClientInputKey(merged, update['kind'], update['title']);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
 
     const partId = this.toolParts.get(callId);
@@ -1001,14 +1000,19 @@ export class AcpTranslator {
     // ★ The name is decided HERE, after the input is known and non-partial, because the input is
     // the most reliable signal an adapter gives us (see `inferToolName`). It is still fixed at
     // first non-partial sighting: a later frame's title must never rename the row (`knownName`).
-    // ★ `merged`, NOT `normalized`: `withClientInputKey` has already added a `path`/`command` key by
-    // the time `normalized` exists, so inferring from it would read our own synthesised field as if
-    // the agent had sent it (`{n: 1}` became `read` that way, because the sanitising step gave it a
-    // `path`).
+    // ★ `merged`, NOT `normalized`: `withClientInputKey` adds client-expected keys, so inferring
+    // from it would read our own synthesised field as if the agent had sent it.
     const name =
       knownName ??
       (looksLikeSubagent ? 'task' : inferToolName(reportedName, update['kind'], merged, update['content']));
     if (knownName === undefined) this.toolNames.set(callId, name);
+    // ACP's `rawInput` is free-form ("Any JSON value is accepted"), and the ACP `kind` is
+    // what names the category — but opencode's TUI renders a tool from ITS OWN input field
+    // names (`input.path` for read/edit, `input.command` for execute, `input.description`/`agent`
+    // for subagent). Add the client keys only after the tool name is resolved so subagent-only
+    // aliases (`role`/`title`/`typename`) never leak onto unrelated generic tools.
+    const normalized =
+      merged === undefined ? undefined : withClientInputKey(merged, update['kind'], update['title'], name);
 
     let id = partId;
     if (!id) {
@@ -1394,6 +1398,8 @@ const OLD_SIDE_KEYS = ['old_string', 'oldtext', 'old_str', 'target'] as const;
 const COMMAND_KEYS = ['command', 'commandline', 'cmd', 'script', 'shell'] as const;
 const START_LINE_KEYS = ['startline', 'start_line'] as const;
 const END_LINE_KEYS = ['endline', 'end_line'] as const;
+const DESCRIPTION_KEYS = ['description', 'role', 'title'] as const;
+const AGENT_KEYS = ['agent', 'subagent_type', 'subagenttype', 'typename'] as const;
 
 function hasStringByKeyName(record: Record<string, unknown>, names: readonly string[]): boolean {
   return typeof valueByKeyName(record, names) === 'string';
@@ -1424,7 +1430,7 @@ function numberByKeyName(record: Record<string, unknown>, names: readonly string
  * keys. An edit's old/new pair is NOT copied onto `content`: that is a snippet, not the
  * file, and it belongs in `metadata.files` (see `translate/diffs.ts`).
  */
-export function withClientInputKey(input: unknown, kind: unknown, title: unknown): unknown {
+export function withClientInputKey(input: unknown, kind: unknown, title: unknown, toolName?: string): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   const record = input as Record<string, unknown>;
   const k = typeof kind === 'string' ? kind.toLowerCase() : '';
@@ -1459,6 +1465,18 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
   if (!isCanonicalTodoArray(record['todos'])) {
     const todos = extractChecklistTodos(record);
     if (todos) added['todos'] = todos;
+  }
+  const isSubagent =
+    toolName === 'task' || toolName === 'subagent' || (typeof title === 'string' && isSubagentToolName(title));
+  if (isSubagent) {
+    if (!Object.prototype.hasOwnProperty.call(record, 'description')) {
+      const description = valueByKeyName(record, DESCRIPTION_KEYS);
+      if (typeof description === 'string' && description.trim().length > 0) added['description'] = description;
+    }
+    if (!Object.prototype.hasOwnProperty.call(record, 'agent')) {
+      const agent = valueByKeyName(record, AGENT_KEYS);
+      if (typeof agent === 'string' && agent.trim().length > 0) added['agent'] = agent;
+    }
   }
   return Object.keys(added).length === 0 ? input : { ...record, ...added };
 }
@@ -1672,6 +1690,7 @@ export function hasDiffContent(content: unknown): boolean {
 
 export function inferToolName(reported: string, kind: unknown, input: unknown, content?: unknown): string {
   if (NATIVE_TOOL_NAMES.has(reported)) return reported;
+  if (isSubagentToolName(reported)) return 'task';
 
   const fromShape = toolNameFromInput(input, kind);
   if (hasDiffContent(content) && fromShape !== 'write') return 'edit';
@@ -1755,7 +1774,7 @@ function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
   return undefined;
 }
 
-const SUBAGENT_NAME = /^(subagents?|task|agent)$/i;
+const SUBAGENT_NAME = /^(?:(?:invoke|spawn|run|launch|start|delegate)[_-]?)?(subagents?|task|agent)$/i;
 /** `codex-acp` verb-prefixes its subagent activity instead of naming the tool. */
 const SUBAGENT_VERB_TITLE = /^(start|interact with|interrupt|complete) subagent\b/i;
 

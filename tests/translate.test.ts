@@ -692,6 +692,81 @@ describe('the input key the client renders from', () => {
       steps: 5,
     });
   });
+
+  it('additively normalizes description and agent keys for subagent cards without overwriting originals', () => {
+    expect(
+      withClientInputKey(
+        { Prompt: 'Inspect src/', Role: 'Codebase Explorer', TypeName: 'research' },
+        'other',
+        'invoke_subagent',
+      ),
+    ).toEqual({
+      Prompt: 'Inspect src/',
+      Role: 'Codebase Explorer',
+      TypeName: 'research',
+      description: 'Codebase Explorer',
+      agent: 'research',
+    });
+
+    expect(
+      withClientInputKey(
+        { Title: 'Audit routes', SubagentType: 'reviewer' },
+        'other',
+        'spawn_subagent',
+      ),
+    ).toEqual({
+      Title: 'Audit routes',
+      SubagentType: 'reviewer',
+      description: 'Audit routes',
+      agent: 'reviewer',
+    });
+
+    expect(
+      withClientInputKey(
+        { Description: 'Explicit desc', Role: 'Ignored role', Agent: 'planner', TypeName: 'ignored' },
+        'other',
+        'task',
+      ),
+    ).toEqual({
+      Description: 'Explicit desc',
+      Role: 'Ignored role',
+      Agent: 'planner',
+      TypeName: 'ignored',
+      description: 'Explicit desc',
+      agent: 'planner',
+    });
+
+    // Existing lowercase client keys (even non-string) are never overwritten.
+    expect(
+      withClientInputKey(
+        { description: 'Keep me', Role: 'Other', agent: 'keep-agent', TypeName: 'other' },
+        'other',
+        'task',
+      ),
+    ).toEqual({
+      description: 'Keep me',
+      Role: 'Other',
+      agent: 'keep-agent',
+      TypeName: 'other',
+    });
+    expect(
+      withClientInputKey({ description: null, Role: 'Fallback', agent: 123, TypeName: 'research' }, 'other', 'task'),
+    ).toEqual({
+      description: null,
+      Role: 'Fallback',
+      agent: 123,
+      TypeName: 'research',
+    });
+
+    // Non-subagent tools do not receive synthetic description/agent keys from generic Role/Title/TypeName fields.
+    expect(
+      withClientInputKey({ Title: 'List', Role: 'Admin', TypeName: 'worker' }, 'other', 'manage_subagents'),
+    ).toEqual({
+      Title: 'List',
+      Role: 'Admin',
+      TypeName: 'worker',
+    });
+  });
 });
 
 describe('a command that is still streaming in', () => {
@@ -793,6 +868,15 @@ describe('a delegated agent must be recognisable as one', () => {
     // claude-agent-acp names the two tools its renderer treats as subagents.
     expect(nameFor({ name: 'Agent', kind: 'other' })).toBe('task');
     expect(nameFor({ name: 'Task', kind: 'other' })).toBe('task');
+    // Generic verb-prefixed delegation tools map to `task` too.
+    expect(nameFor({ name: 'invoke_subagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'spawn_subagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'run_subagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'launch_subagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'start_subagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'delegate_task', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'invokeSubagent', kind: 'other' })).toBe('task');
+    expect(nameFor({ name: 'spawnAgent', kind: 'other' })).toBe('task');
     // codex-acp verb-prefixes the activity instead of naming the tool.
     expect(nameFor({ title: 'Start subagent explorer', kind: 'other' }, '@agentclientprotocol/codex-acp')).toBe(
       'task',
@@ -815,6 +899,9 @@ describe('a delegated agent must be recognisable as one', () => {
   it('leaves tools that merely mention agents on the generic card', () => {
     // These are ACP tools an agent uses to manage its children, not a child itself.
     expect(nameFor({ name: 'list_agents', kind: 'other' })).toBe('list_agents');
+    expect(nameFor({ name: 'manage_subagents', kind: 'other' })).toBe('manage_subagents');
+    expect(nameFor({ name: 'kill_subagent', kind: 'other' })).toBe('kill_subagent');
+    expect(nameFor({ name: 'define_subagent', kind: 'other' })).toBe('define_subagent');
     expect(nameFor({ name: 'send_message', kind: 'other' })).toBe('send_message');
     expect(nameFor({ name: 'job_list', kind: 'other' })).toBe('job_list');
     // Anchored: a longer tool name that contains the word is not a subagent.
@@ -824,6 +911,87 @@ describe('a delegated agent must be recognisable as one', () => {
     // unknown-tool fallback (`${name} ${JSON.stringify(input)}`), so the row is mapped to `shell`.
     // What this assertion still proves is that the TITLE is not consulted for the subagent decision.
     expect(nameFor({ name: 'exec_command', title: 'grep subagent logs', kind: 'read' })).toBe('shell');
+  });
+
+  it('emits and persists metadata.sessionID on child-session updates so clicking Subagent navigates', () => {
+    const { translator, record, events, state } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-child',
+      name: 'task',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { description: 'explore codebase', agent: 'research' },
+    } as never);
+
+    translator.applyChildUpdate(record, {
+      rootSessionId: record.session.id,
+      childSessionId: 'ses_child_nav_1',
+      title: 'explore',
+      type: 'update',
+      update: { sessionUpdate: 'tool_call', title: 'read' },
+    });
+
+    const progress = events.filter((e) => e.type === 'session.tool.progress').at(-1);
+    expect((progress?.data as { metadata?: Record<string, unknown> } | undefined)?.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_child_nav_1',
+      subagent: 'ses_child_nav_1',
+    });
+
+    const msgId = record.messages[0]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      expect(part.state.metadata).toMatchObject({
+        status: 'running',
+        sessionID: 'ses_child_nav_1',
+        subagent: 'ses_child_nav_1',
+      });
+    }
+
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-child',
+      status: 'completed',
+      rawOutput: 'done',
+    } as never);
+
+    const succeeded = events.filter((e) => e.type === 'session.tool.success').at(-1);
+    expect((succeeded?.data as { metadata?: Record<string, unknown> } | undefined)?.metadata).toMatchObject({
+      sessionID: 'ses_child_nav_1',
+      subagent: 'ses_child_nav_1',
+    });
+  });
+
+  it('preserves normalized description and agent when child updates arrive on a PascalCase subagent call', () => {
+    const { translator, record, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-invoke',
+      name: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Prompt: 'Inspect src/', Role: 'Codebase Explorer', TypeName: 'research' },
+    } as never);
+
+    translator.applyChildUpdate(record, {
+      rootSessionId: record.session.id,
+      childSessionId: 'ses_child_nav_2',
+      title: 'Explorer',
+      type: 'update',
+      update: { sessionUpdate: 'tool_call', title: 'read' },
+    });
+
+    const called = events.filter((e) => e.type === 'session.tool.called').at(-1);
+    expect((called?.data as { input?: Record<string, unknown> } | undefined)?.input).toMatchObject({
+      Role: 'Codebase Explorer',
+      TypeName: 'research',
+      agent: 'research',
+      description: 'Codebase Explorer (1 call, read)',
+    });
   });
 });
 

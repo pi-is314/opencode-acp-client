@@ -101,6 +101,30 @@ describe('the ACP trace', () => {
     expect(sent.length).toBeGreaterThan(0);
     expect(Math.max(...sent.map((line) => line.length))).toBeLessThan(4_100);
   });
+
+  it('forwards opencode/session/child_update notifications to child listeners instead of dropping them', async () => {
+    delete process.env['OPENCODE_ACP_CLIENT_TRACE'];
+    const logs: string[] = [];
+    const childEvents: Array<{ rootSessionId: string; childSessionId?: string }> = [];
+    const client = new AcpClient({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      env: { FAKE_ACP_SUBAGENT: 'invoke', FAKE_ACP_CAPS_CHILD_UPDATES: '1' },
+      onLog: (line) => logs.push(line),
+    });
+    clients.push(client);
+    client.on('child', (rootSessionId, event) => {
+      childEvents.push({ rootSessionId, childSessionId: event.childSessionId });
+    });
+    const session = await client.newSession(process.cwd());
+    await client.prompt(session.sessionId, [{ type: 'text', text: 'delegate' }]);
+
+    expect(childEvents.length).toBeGreaterThan(0);
+    expect(childEvents.every((e) => e.rootSessionId === session.sessionId && e.childSessionId === 'child-1')).toBe(
+      true,
+    );
+    expect(logs.some((line) => line.includes('opencode/session/child_update has no handler'))).toBe(false);
+  });
 });
 
 describe('launching an agent on Windows', () => {

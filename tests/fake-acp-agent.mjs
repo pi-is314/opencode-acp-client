@@ -594,12 +594,18 @@ async function runPrompt(sessionId, prompt) {
         ? { name: 'exec_command', title: 'Start subagent explorer', kind: 'other' }
         : shape === 'claude'
           ? { name: 'Task', title: 'List the files', kind: 'other' }
-          : { name: 'subagent', title: 'subagent', kind: 'other' }
+          : shape === 'invoke'
+            ? { name: 'invoke_subagent', title: 'invoke_subagent', kind: 'other' }
+            : { name: 'subagent', title: 'subagent', kind: 'other' }
+    const rawInput =
+      shape === 'invoke'
+        ? { Prompt: 'Inspect src/', Role: 'Codebase Explorer', TypeName: 'research' }
+        : { description: 'List files in current directory', prompt: 'ls' }
     update(sessionId, {
       sessionUpdate: 'tool_call',
       toolCallId: 'call-sub',
       status: 'in_progress',
-      rawInput: { description: 'List files in current directory', prompt: 'ls' },
+      rawInput,
       ...frame,
     })
     if (process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1') {
@@ -1412,6 +1418,26 @@ async function onMessage(msg) {
         update(sessionId, {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'REPLAY_PLAN_DONE' },
+        })
+      }
+      if (process.env.FAKE_ACP_REPLAY_SUBAGENT === '1') {
+        update(sessionId, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'replay subagent check' },
+        })
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'rep-sub',
+          name: 'invoke_subagent',
+          title: 'invoke_subagent',
+          kind: 'other',
+          status: 'completed',
+          rawInput: { Prompt: 'Inspect src/', Role: 'Replay Explorer', TypeName: 'research' },
+          rawOutput: 'Found 3 files',
+        })
+        update(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'REPLAY_SUBAGENT_DONE' },
         })
       }
       const loadModes =
