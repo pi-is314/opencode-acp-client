@@ -234,6 +234,15 @@ export interface BridgeServerOptions {
    */
   webProxy?: string;
   /**
+   * Resolve the web-UI helper on first use, instead of naming one up front.
+   *
+   * ★ Lazy because the helper is a second `opencode serve` (~150 MB measured) and most runs never
+   * open a browser. The first `GET /` is the signal that somebody wants the page; nothing pays for
+   * it before that. The daemon does not start the helper itself — the supervisor owns it — so this
+   * is a resolver rather than a URL, keeping the whole feature "ask the parent".
+   */
+  webProxyResolver?: () => Promise<string | undefined>;
+  /**
    * Password the web UI must present. Required whenever `webProxy` is set: the page is a URL a
    * person bookmarks, and everything reachable through it can drive the agent.
    */
@@ -337,6 +346,12 @@ export class BridgeServer {
   private listenUrl = '';
   private readonly log: (line: string) => void;
   private readonly clientVersion: string;
+
+  /**
+   * The helper's base URL once resolved. `undefined` = not asked yet; `null` = asked and unavailable
+   * (so a broken helper does not cost a supervisor round trip on every asset).
+   */
+  private resolvedWebProxy: string | null | undefined;
 
   constructor(private readonly options: BridgeServerOptions) {
     this.clientVersion = options.clientVersion ?? CLIENT_VERSION_HINT;
@@ -1457,7 +1472,10 @@ export class BridgeServer {
     // ★ Everything under `/api/` is OURS, always — including the routes we do not implement, which
     // answer the shaped empty envelope the clients expect. The web UI's page and assets are the
     // only things taken from elsewhere, and they live outside `/api/`. See docs/WEB-UI.md.
-    if (!path.startsWith('/api/') && this.options.webProxy) {
+    // ★ Either half of the web-UI configuration turns the page on: a URL someone named, or a
+    //   resolver that will ask the supervisor for one on first use. Checking only the URL made a
+    //   daemon answer `404` for the page while its resolver sat unused (measured).
+    if (!path.startsWith('/api/') && (this.options.webProxy || this.options.webProxyResolver)) {
       await this.serveWebUi(req, res, method, path);
       return;
     }
@@ -1487,7 +1505,19 @@ export class BridgeServer {
     method: string,
     path: string,
   ): Promise<void> {
-    const proxy = this.options.webProxy;
+    // Resolve once and remember: a page load is dozens of asset requests, and asking the
+    // supervisor each time would be a round trip per file for an answer that only changes when the
+    // helper dies — and then the fetch fails and the next request resolves again.
+    if (this.resolvedWebProxy === undefined && this.options.webProxyResolver) {
+      try {
+        this.resolvedWebProxy = await this.options.webProxyResolver();
+      } catch (error) {
+        this.log(`[web] could not start the web-UI helper: ${String(error)}`);
+        this.resolvedWebProxy = null;
+      }
+    }
+    const proxy =
+      this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
     if (!proxy) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       res.end(`not implemented: ${method} ${path}`);

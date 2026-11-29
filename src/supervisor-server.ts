@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 
 import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.js';
 import { isAlive } from './daemons.js';
+import { resolveOpenCodeBinary } from './opencode-bin.js';
 import {
   agentEndpointFile,
   registerSupervisor,
@@ -232,7 +233,11 @@ export class Supervisor {
         request.directory,
         '--', identity.command, ...identity.args,
       ],
-      { detached: false, stdio: ['ignore', 'inherit', 'inherit'] },
+      // ★ `cwd` is the workspace, not the supervisor's own directory. Measured: without it the
+      //   daemon inherited the supervisor's cwd and `/api/info` reported the wrong workspace while
+      //   the endpoint record — written from the request — claimed the right one. Two answers that
+      //   disagree are worse than either being wrong.
+      { cwd: request.directory, detached: false, stdio: ['ignore', 'inherit', 'inherit'] },
     );
     endpoint.pid = child.pid ?? 0;
     if (!endpoint.pid) throw new Error(`could not start a daemon for ${identity.name}`);
@@ -292,7 +297,11 @@ export class Supervisor {
     if (this.#helper && isAlive(this.#helper.child.pid ?? 0)) {
       return { host: this.options.host, port: this.#helper.port };
     }
-    const binary = this.options.opencodeBinary;
+    // ★ Resolve it here rather than requiring a flag: the supervisor already lives in the same
+    //   install, and `resolveOpenCodeBinary` is the single place that answers "which opencode is
+    //   this". A user who starts the supervisor by hand must not get a web UI that cannot find the
+    //   binary that is plainly on their PATH (measured: exactly that 500).
+    const binary = this.options.opencodeBinary ?? resolveOpenCodeBinary().path;
     if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
 
     const port = await freePort();

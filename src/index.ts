@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -37,6 +37,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregisterDaemon } from './daemons.js';
+import { findSupervisor, supervisorDir } from './supervisor.js';
 import { agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
 import {
@@ -1898,10 +1899,49 @@ function signalOne(pid: number): void {
   process.stdout.write(`  (the agent it spawned dies with it; SIGKILL would orphan the agent)\n`);
 }
 
+/**
+ * The agents the running supervisor is driving, from the endpoint files it writes.
+ *
+ * Reading the files rather than asking the supervisor keeps `ps` usable when the supervisor is being
+ * restarted, and costs one directory listing.
+ */
+function readSupervisedAgents(): string[] {
+  try {
+    const directory = join(supervisorDir(), 'agents');
+    return readdirSync(directory)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => {
+        try {
+          const endpoint = JSON.parse(readFileSync(join(directory, name), 'utf8')) as { agent?: string };
+          return typeof endpoint.agent === 'string' ? endpoint.agent : name.replace(/\.json$/, '');
+        } catch {
+          return name.replace(/\.json$/, '');
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
 function runPsCommand(args: ParsedArgs): void {
   const entries = listDaemons();
   const alive = entries.filter((entry) => entry.alive);
   const stale = entries.filter((entry) => !entry.alive);
+
+  // ★ The supervisor first: it is the parent of everything else in the list, and a reader who sees
+  //   three daemons with no explanation wants to know what owns them. `findSupervisor` deletes a
+  //   record whose process is gone, so a printed line is always a live one.
+  {
+    const supervisor = findSupervisor();
+    if (supervisor) {
+      const record = supervisor.record;
+      const agents = readSupervisedAgents();
+      process.stdout.write(
+        `  supervisor ${record.pid}  http://${record.host}:${record.port}  ` +
+          `(${agents.length} agent${agents.length === 1 ? '' : 's'}: ${agents.join(', ') || 'none yet'})\n`,
+      );
+    }
+  }
 
   if (args.psKill) {
     for (const entry of alive) {
@@ -2401,6 +2441,19 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     resumeVisibleSessionId: args.session,
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
     webProxy: args.webProxy,
+    // ★ A daemon does not run the helper — the supervisor owns it — so it asks on first use. The
+    //   flag turns the page ON; where its bytes come from is the supervisor's answer.
+    ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
+      ? {
+          webProxyResolver: async (): Promise<string | undefined> => {
+            const { findSupervisor, requestWebHelper } = await import('./supervisor.js');
+            const supervisor = findSupervisor();
+            if (!supervisor) return args.webProxy;
+            const helper = await requestWebHelper(supervisor.record);
+            return `http://${helper.host}:${helper.port}`;
+          },
+        }
+      : {}),
     webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],
     continueMode: false,
     onLog: log,

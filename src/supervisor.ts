@@ -195,6 +195,35 @@ export async function requestAgent(
   return (await response.json()) as AgentEndpoint;
 }
 
+/**
+ * Ask the supervisor to make sure the web-UI helper is running, and answer where it is.
+ *
+ * ★ Lazy on purpose. The helper is a second `opencode serve` (~150 MB measured) and most runs never
+ * open a browser; starting it with every daemon would pay for a feature nobody used. The first
+ * request for the page is the signal that somebody does want it.
+ *
+ * ★ It is shared by every daemon under this supervisor, because what it serves — the page and its
+ * assets — has nothing to do with which agent is driving the session, only with the opencode
+ * version installed.
+ */
+export async function requestWebHelper(
+  supervisor: SupervisorRecord,
+  timeoutMs = 120_000,
+): Promise<{ host: string; port: number }> {
+  const response = await fetch(`http://${supervisor.host}:${supervisor.port}/web-helper`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(
+      `the supervisor could not start the web-UI helper (${response.status}): ${(await response.text()).slice(0, 200)}`,
+    );
+  }
+  return (await response.json()) as { host: string; port: number };
+}
+
 /** Resolve the identity a launch should use, honouring an explicit `--name`. */
 export function identityFor(command: string, args: string[], name?: string): AgentIdentity {
   return agentIdentity(command, args, { name });
