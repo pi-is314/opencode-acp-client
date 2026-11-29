@@ -153,6 +153,8 @@ interface ParsedArgs {
   agentName?: string;
   /** `--no-supervisor`: run standalone (the supervisor passes it to its children). */
   noSupervisor: boolean;
+  /** `--stdin-lease`: this daemon dies when its stdin pipe closes (its supervisor's death). */
+  stdinLease: boolean;
   /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
   supervisorPort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
@@ -440,6 +442,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let agentName: string | undefined;
   /** `--no-supervisor`: this process is a daemon owned by a supervisor, or deliberately alone. */
   let noSupervisor = false;
+  /** `--stdin-lease`: the supervisor holds our stdin open; EOF on it means it is gone. */
+  let stdinLease = false;
   /** `--supervisor-port`: where the supervisor itself listens. */
   let supervisorPort: number | undefined;
   /** `--opencode-bin`: the binary the web-UI helper is started from. */
@@ -673,6 +677,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       noSupervisor = true;
       continue;
     }
+    if (arg === '--stdin-lease') {
+      stdinLease = true;
+      continue;
+    }
     if (arg === '--supervisor-port' || arg.startsWith('--supervisor-port=')) {
       supervisorPort = Number(
         arg === '--supervisor-port' ? argv[++index] : arg.slice('--supervisor-port='.length),
@@ -843,6 +851,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     webPassword,
     agentName,
     noSupervisor,
+    stdinLease,
     supervisorPort,
     opencodeBin,
     stopPid,
@@ -1791,15 +1800,19 @@ async function runDaemonCommand(args: ParsedArgs): Promise<void> {
   // supervisor passes. `--no-supervisor` says the opposite and wins, so a daemon started by hand
   // to debug something is never reaped from under the person watching it.
   if (args.supervisorPort !== undefined && !args.noSupervisor) {
-    const { watchParent } = await import('./supervisor-server.js');
-    watchParent({
-      onParentGone: () => {
-        process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
-        // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves
-        // rather than calling exit keeps ONE shutdown implementation.
-        process.kill(process.pid, 'SIGTERM');
-      },
-    });
+    const { watchParent, watchStdinLease } = await import('./supervisor-server.js');
+    const onGone = (): void => {
+      process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
+      // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves rather
+      // than calling exit keeps ONE shutdown implementation.
+      process.kill(process.pid, 'SIGTERM');
+    };
+    // ★ Two mechanisms, deliberately. The PIPE is primary: the OS closes it on every kind of parent
+    // death and reports it immediately. The poll stays as the fallback for a launch where stdin was
+    // redirected to a file or /dev/null, which a user debugging this by hand may well do — and
+    // without it that run would outlive its supervisor, the exact failure both exist to prevent.
+    if (args.stdinLease) watchStdinLease(onGone);
+    watchParent({ onParentGone: onGone });
   }
   await main();
 }

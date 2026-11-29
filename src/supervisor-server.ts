@@ -93,6 +93,39 @@ export function watchParent(options: { onParentGone: () => void; intervalMs?: nu
   return () => clearInterval(timer);
 }
 
+/**
+ * Exit when the supervisor's stdin pipe closes.
+ *
+ * ★ This is the primary lifetime mechanism, and it is deliberately the *pipe* rather than a poll:
+ * `watchParent` costs a syscall every 500 ms and reports a death up to half a second late, while a
+ * closed pipe is an event the OS delivers immediately — and it fires for every kind of death,
+ * including the ones that leave no chance to run cleanup.
+ *
+ * opencode does the same thing for its own background server (`--stdio` +
+ * `waitForStdinClose`, `packages/cli/src/server-process.ts`), which is why this shape was chosen
+ * over a Windows service: it needs no administrator rights and no platform-specific registration.
+ *
+ * ★ `resume()` is required. A paused stdin never emits `end`, and the absence of that line is
+ * exactly the kind of bug that only shows up after a crash.
+ */
+export function watchStdinLease(onClosed: () => void): () => void {
+  const stdin = process.stdin;
+  const close = (): void => onClosed();
+  stdin.once('end', close);
+  stdin.once('close', close);
+  stdin.resume();
+  // A parent that died before this line ran leaves the stream already ended.
+  if (stdin.readableEnded || stdin.destroyed) {
+    close();
+    return () => {};
+  }
+  return () => {
+    stdin.off('end', close);
+    stdin.off('close', close);
+    stdin.pause();
+  };
+}
+
 export class Supervisor {
   readonly #agents = new Map<string, ManagedAgent>();
   #server: http.Server | undefined;
@@ -230,6 +263,9 @@ export class Supervisor {
         ...(this.options.opencodeBinary ? ['--opencode-bin', this.options.opencodeBinary] : []),
         '--agent-name', identity.name,
         '--supervisor-port', String(this.options.port),
+        // The daemon needs to know stdin is a lease rather than a terminal it should leave alone.
+        // An env var is the channel because argv is already crowded and this is not user-facing.
+        '--stdin-lease',
         request.directory,
         '--', identity.command, ...identity.args,
       ],
@@ -237,7 +273,20 @@ export class Supervisor {
       //   daemon inherited the supervisor's cwd and `/api/info` reported the wrong workspace while
       //   the endpoint record — written from the request — claimed the right one. Two answers that
       //   disagree are worse than either being wrong.
-      { cwd: request.directory, detached: false, stdio: ['ignore', 'inherit', 'inherit'] },
+      {
+        cwd: request.directory,
+        detached: false,
+        // ★ stdin is a PIPE the supervisor holds open, and that is the child's death certificate:
+        // when this process dies — cleanly, by SIGKILL, by a closed terminal — the OS closes the
+        // write end, the daemon reads EOF, and it shuts itself down. opencode does exactly this
+        // (`--stdio`, `waitForStdinClose` in its server-process.ts), and it is the only mechanism
+        // found that works without a platform-specific service, administrator rights, or a poll.
+        //
+        // `detached: false` alone covers only a CLEAN parent exit; measured, a SIGKILLed supervisor
+        // left its daemons running, and an orphan holds the workspace lock that makes the next
+        // restore fail. The pipe closes on every kind of death, because the OS does it.
+        stdio: ['pipe', 'inherit', 'inherit'],
+      },
     );
     endpoint.pid = child.pid ?? 0;
     if (!endpoint.pid) throw new Error(`could not start a daemon for ${identity.name}`);
