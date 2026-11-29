@@ -98,6 +98,16 @@ helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参�
 - **一台机器一个 supervisor、一个 agent 一个 daemon。** 把 daemon 合并成一个进程监听多个端口，对
   desktop 用户毫无区别（它本来就是按 agent 一个 URL 指过去），却会把"某个 agent 崩了"变成"所有人
   都崩了"。而且那需要一个多租户的 `BridgeServer`；今天的形状原封不动地复用了单租户那个。
-- **Windows 未验证。** spawn 用的是 `detached` + `unref`（在那边就是
-  `CREATE_NEW_PROCESS_GROUP`），停整棵树用 `taskkill /T` —— 两者都是没有 `fork` 时的标准做法，都
-  还没在真实 Windows 上跑过。
+- **Windows 有一个已知问题，已实测，尚未解决。**
+
+  `--bridge-port`（前台 server）在那边是好的。坏的是**从 SSH 会话启动 supervisor**：会话一关，
+  Windows 把整个 job object 一起拆掉，supervisor —— 无论用 `Start-Process`、`start /min cmd /c`
+  还是从该会话注册的计划任务启动 —— 都随之消失。在 `win-test` 虚拟机上三种方式都试过；用
+  `Interactive` principal 注册的计划任务则根本没有响应。
+
+  所以在 Windows 上，daemon 目前只能在真实桌面会话里连接的场景下存活。可以考虑的修法（都还没做）：
+  **Windows 服务**（`opencode service` 本质上就是它）、用已存凭据注册从而跑在自己会话里的计划任务、
+  或者 `detached: true` 加上一个本身不是 SSH shell 子进程的启动器。
+
+  在这些落地之前，把这个 daemon 当作 **仅 Unix**，Windows 上用 `--bridge-port` —— 那正是这个特性
+  之前就有的行为。
