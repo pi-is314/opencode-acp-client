@@ -1,6 +1,7 @@
 import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { dirname } from 'node:path';
 
 import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.js';
@@ -43,6 +44,33 @@ interface ManagedAgent {
   identity: AgentIdentity;
   child: ChildProcess;
   endpoint: AgentEndpoint;
+}
+
+/**
+ * The port a previous run of this agent used, if it is still free.
+ *
+ * ★ Free-or-nothing on purpose. Rebinding a port somebody else took now would fail inside the
+ * daemon, where the error reads as "the supervisor could not start it" rather than "the port is
+ * gone" — and a port that changed is a client that cannot find us anyway, so a clean fallback is
+ * the honest answer.
+ */
+async function reusablePort(endpointFile: string): Promise<number | undefined> {
+  let previous: number;
+  try {
+    const record = JSON.parse(readFileSync(endpointFile, 'utf8')) as { port?: unknown };
+    if (typeof record.port !== 'number' || !Number.isInteger(record.port) || record.port <= 0) {
+      return undefined;
+    }
+    previous = record.port;
+  } catch {
+    return undefined;
+  }
+  const free = await new Promise<boolean>((done) => {
+    const probe = createServer();
+    probe.once('error', () => done(false));
+    probe.listen(previous, '127.0.0.1', () => probe.close(() => done(true)));
+  });
+  return free ? previous : undefined;
 }
 
 /** A free loopback port. The daemons need one each, and so does the helper. */
@@ -199,8 +227,16 @@ export class Supervisor {
       return existing.endpoint;
     }
 
-    const port = await freePort();
     const endpointFile = agentEndpointFile(identity);
+    // ★ **Reuse the port this agent had before.** A client that is already connected does not know
+    // how to find a new one: the TUI's event stream retries its OLD url (`reconnectDelay` in
+    // `client/src/solid/connection.ts`) and only the optional `service.reconnect` callback — which
+    // the CLI injects for ITS managed service, not for us — could change it. A desktop or a browser
+    // is worse off still.
+    //
+    // So a supervisor restart must bring the daemon back on the same port. `previousPort` is read
+    // from the record the last run left behind; `freePort()` is the fallback when it is taken.
+    const port = (await reusablePort(endpointFile)) ?? (await freePort());
     mkdirSync(dirname(endpointFile), { recursive: true });
     const endpoint: AgentEndpoint = {
       agent: identity.name,
@@ -274,6 +310,11 @@ export class Supervisor {
     this.#agents.set(identity.name, { identity, child, endpoint });
     child.on('exit', () => {
       this.#agents.delete(identity.name);
+      // ★ Keep the file when WE are the ones going away. Its pid check already tells a client the
+      // daemon is gone; the port inside is what lets the next supervisor bring it back on the same
+      // port, which is what keeps an already-connected client working. A crash or a `stop <pid>`
+      // removes it, because then there is no "next run" to inform.
+      if (this.#shuttingDown) return;
       try {
         rmSync(endpointFile, { force: true });
       } catch {
@@ -397,13 +438,16 @@ export class Supervisor {
         }
       }
     }
-    for (const managed of this.#agents.values()) {
-      try {
-        rmSync(agentEndpointFile(managed.identity), { force: true });
-      } catch {
-        /* gone */
-      }
-    }
+    // ★ The endpoint files are NOT removed here, and that is the whole point of keeping them.
+    //
+    // They are two things at once: "this agent is at <port>" for a client that wants to attach, and
+    // "this agent was at <port>" for the next supervisor. `readAgentEndpoint` already treats a dead
+    // pid as absent, so a stale file cannot mislead a client — but deleting it here threw away the
+    // one record that lets the next run bring the daemon back on the SAME port, which is what keeps
+    // an already-connected TUI, desktop or browser working (they retry their old url; nothing tells
+    // them a new one).
+    //
+    // Measured before this: restart the supervisor, and the agent came back on a different port.
     await new Promise<void>((done) => {
       if (!this.#server) return done();
       this.#server.close(() => done());
