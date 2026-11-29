@@ -1,5 +1,5 @@
 import * as http from 'node:http';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -407,7 +407,21 @@ export async function ensureSupervisor(options: {
 }): Promise<SupervisorRecord> {
   const { findSupervisor } = await import('./supervisor.js');
   const running = findSupervisor();
-  if (running) return running.record;
+  if (running) {
+    // ★ A package upgrade replaces the code on disk; the supervisor already running is still the
+    // old one, and every daemon it starts inherits that. Silently keeping it means a user upgrades,
+    // sees no change, and cannot tell why — so a version mismatch restarts the tree.
+    //
+    // The shutdown is the ordinary one (SIGTERM, children get it, the endpoint files are removed),
+    // and it is awaited: two supervisors fighting over the same agents is a worse failure than a
+    // slow restart.
+    if (running.record.version !== options.version) {
+      options.onLog?.(`[supervisor] ${running.record.version} -> ${options.version}; restarting`);
+      await stopSupervisor(running.record, 'version changed');
+    } else {
+      return running.record;
+    }
+  }
 
   const port = await freePort();
   const child = spawn(
@@ -430,6 +444,44 @@ export async function ensureSupervisor(options: {
     await new Promise((done) => setTimeout(done, 200));
   }
   throw new Error('the supervisor did not come up; run `oc-acp-client supervisor` to see why');
+}
+
+/**
+ * Stop a running supervisor and wait for it to be gone.
+ *
+ * ★ SIGTERM and wait, because the supervisor's own shutdown is what disposes the daemons' agents
+ * and removes their endpoint files. Killing it outright would leave both behind, which is the
+ * orphan-holds-the-workspace-lock failure this project has already paid for three times.
+ *
+ * ★ On Windows a detached child does not receive SIGTERM; `taskkill /T` is the way to take a tree
+ * down there, and it is the only branch of this function that needs a platform check.
+ */
+export async function stopSupervisor(
+  record: SupervisorRecord,
+  reason: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const { isAlive } = await import('./daemons.js');
+  if (!isAlive(record.pid)) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(record.pid), '/T', '/F'], { stdio: 'ignore' });
+    } catch {
+      /* already gone, or no permission — the wait below reports it */
+    }
+  } else {
+    try {
+      process.kill(record.pid, 'SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(record.pid)) return;
+    await new Promise((done) => setTimeout(done, 150));
+  }
+  throw new Error(`the supervisor (pid ${record.pid}) did not stop for "${reason}"`);
 }
 
 /** A bound on how long a client waits for the supervisor to hand back an agent endpoint. */

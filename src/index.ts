@@ -1827,6 +1827,30 @@ function runStopCommand(args: ParsedArgs): void {
   const alive = entries.filter((entry) => entry.alive);
   const explicitPid = args.stopPid;
 
+  // ★ A supervisor and its daemons are ONE thing to a user: `stop --all` means "everything this
+  // machine is running for me", and stopping the supervisor is enough — its shutdown takes the
+  // daemons and the web-UI helper with it, and removes their endpoint files. Stopping the daemons
+  // one by one and leaving the supervisor would leave a parent with no children and a record that
+  // says otherwise.
+  if (explicitPid === undefined) {
+    const supervisor = findSupervisor();
+    if (supervisor && (args.stopAll || alive.length <= 1)) {
+      void (async () => {
+        const { stopSupervisor } = await import('./supervisor-server.js');
+        try {
+          await stopSupervisor(supervisor.record, 'oc-acp-client stop');
+          process.stdout.write(`  supervisor ${supervisor.record.pid} stopped (with its daemons)\n`);
+        } catch (error) {
+          process.stderr.write(`  could not stop the supervisor: ${String(error)}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        pruneDaemons();
+      })();
+      return;
+    }
+  }
+
   if (explicitPid !== undefined) {
     const target = entries.find((entry) => entry.record.pid === explicitPid);
     if (!target) {
@@ -2244,6 +2268,13 @@ async function attachThroughSupervisor(args: ParsedArgs): Promise<void> {
   const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
   const supervisor = await ensureSupervisor({
     version: PACKAGE_VERSION,
+    // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
+    // the TUI starts, everything works, and nobody knows the previous supervisor was replaced.
+    onLog: (line) => {
+      if (line.includes('restarting') || line.includes('->')) {
+        process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`);
+      }
+    },
     ...(password ? { webPassword: password } : {}),
     ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
   });
