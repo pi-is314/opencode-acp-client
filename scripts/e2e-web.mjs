@@ -338,6 +338,28 @@ async function main() {
     ok('a headless browser is attached over CDP');
 
     await cdp.send('Page.enable');
+    // ★ Console output and uncaught exceptions were never captured, which is why four guesses at the
+    // Windows failure were guesses. `OC_ACP_CLIENT_E2E_DEBUG=1` now prints both.
+    const consoleLines = [];
+    const debugOn = process.env['OC_ACP_CLIENT_E2E_DEBUG'] === '1';
+    cdp.on('Runtime.consoleAPICalled', (event) => {
+      if (!debugOn) return;
+      const text = (event.args ?? [])
+        .map((arg) => arg.value ?? arg.description ?? arg.type ?? '?')
+        .join(' ');
+      consoleLines.push(`[console.${event.type}] ${text}`.slice(0, 300));
+    });
+    cdp.on('Runtime.exceptionThrown', (event) => {
+      if (!debugOn) return;
+      const detail = event.exceptionDetails ?? {};
+      consoleLines.push(
+        `[exception] ${detail.text ?? ''} ${detail.exception?.description ?? ''}`.slice(0, 400),
+      );
+    });
+    cdp.on('Log.entryAdded', (event) => {
+      if (!debugOn) return;
+      consoleLines.push(`[log.${event.entry?.level}] ${event.entry?.text ?? ''}`.slice(0, 300));
+    });
     await cdp.send('Runtime.enable');
     // ★ On Windows the web UI's `/` renders the "add a project" empty state while the bridge
     // lists the project fine (measured: rows were only 添加项目/设置/帮助). `/project/<dir>` names
@@ -356,6 +378,11 @@ async function main() {
     else {
       const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
       bad(`the page never painted (body was ${JSON.stringify(text.slice(0, 160))})`);
+      // ★ The console had never been looked at. Five guesses at the Windows failure were guesses;
+      // this prints what the page itself said when it failed to paint.
+      console.log(
+        `    [debug] console/exceptions:\n${consoleLines.map((line) => `      ${line}`).join('\n') || '      (nothing)'}`,
+      );
     }
     const title = await cdp.evaluate('return document.title;');
     title === 'OpenCode' ? ok('the document title is the app’s') : bad(`title was ${JSON.stringify(title)}`);
