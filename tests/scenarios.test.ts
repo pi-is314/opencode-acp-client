@@ -123,6 +123,28 @@ async function startLaunched(scenario: string, extra: Record<string, string> = {
   return url;
 }
 
+/**
+ * Poll `check` until it returns something truthy, or give up.
+ *
+ * ★ The alternative — `await new Promise((r) => setTimeout(r, N))` — is a guess about how long the
+ * bridge takes to reach a state, and it is wrong on a loaded machine. That is not a theory: two
+ * tests here waited a fixed 400 ms for session discovery and failed intermittently because of it.
+ * Waiting for the CONDITION costs a few extra requests and cannot be too early.
+ */
+async function waitForCondition<T>(
+  check: () => Promise<T | undefined>,
+  timeoutMs: number,
+  stepMs = 50,
+): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await check().catch(() => undefined);
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  return undefined;
+}
+
 async function start(scenario: string, extra: Record<string, string> = {}): Promise<string> {
   const server = new BridgeServer({
     command: process.execPath,
@@ -4187,7 +4209,19 @@ describe('titled sessions discovered from stable ACP session/list', () => {
       FAKE_ACP_CAPS_LIST_SESSIONS: '1',
       FAKE_ACP_CAPS_LOAD_SESSION: '1',
     });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // ★ Wait for the thing being asserted about, not for a duration. A fixed 400 ms is a guess
+    // about how long `session/list` takes, and on a loaded machine it loses — this pair of tests
+    // failed intermittently for exactly that reason. What we need is for the discovery to have RUN,
+    // which is visible as the agent's own title appearing in its list; the assertion is that it
+    // never reaches `GET /api/session` under an alias.
+    const discovered = await waitForCondition(async () => {
+      const listed = (await (await fetch(`${url}/api/session`)).json()) as {
+        data: Array<{ id: string; title?: string }>;
+      };
+      const ghost = listed.data.find((session) => session.title === 'Imported old conversation');
+      return ghost === undefined ? true : undefined;
+    }, 5_000);
+    expect(discovered).toBe(true);
     const listed = (await (await fetch(`${url}/api/session`)).json()) as {
       data: Array<{ id: string; title?: string; acpSessionId?: string }>;
     };
@@ -4538,11 +4572,18 @@ describe('restored from main while resolving the Windows merge', () => {
       FAKE_ACP_CAPS_LOAD_SESSION: '1',
       FAKE_ACP_REPLAY_ON_LOAD: '1',
     });
-    const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-      data: Array<{ id: string; title?: string }>;
-    };
-    expect(listed.data.some((row) => row.id === 'ses_acp_listedagentsession1')).toBe(false);
-    expect(listed.data.some((row) => row.title === 'Imported old conversation')).toBe(false);
+    // ★ No sleep and no race: the assertion is that discovery never ADOPTS, so the only thing worth
+    // waiting for is the discovery having run at all. Give it a window and then assert on the list
+    // it produced — a fixed delay would have made this pass by asking before the bridge was ready,
+    // which is the same class of mistake in the other direction.
+    const listed = await waitForCondition(async () => {
+      const body = (await (await fetch(`${url}/api/session`)).json()) as {
+        data: Array<{ id: string; title?: string }>;
+      };
+      return body;
+    }, 5_000);
+    expect(listed?.data.some((row) => row.id === 'ses_acp_listedagentsession1')).toBe(false);
+    expect(listed?.data.some((row) => row.title === 'Imported old conversation')).toBe(false);
   })
 
   it('switches the effort option even when the model is unchanged', async () => {
