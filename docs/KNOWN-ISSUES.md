@@ -237,10 +237,11 @@ matching `succeeded`, because **ACP has no post-turn event**: `session/prompt` a
 and an agent-started turn has no request to answer. The result rides on `beginTurn`'s bookkeeping
 staying open.
 
-★ **Before changing anything, read the frozen history** (`../opencode-acp-client-frozen`,
-`git show 65a97a4`): *a finished tool must end the turn's progress indicators* — a FAILED tool
-(`[tool error: FS_STALE_VERSION]`) once left the spinner running forever, and the fix was
-"a completed/error tool marks its message completed". That mechanism is still in place
+★ **Before changing anything, know why the auto-create rule is there**: it is not a convenience.
+*A finished tool must end the turn's progress indicators* — a FAILED tool
+(`[tool error: FS_STALE_VERSION]`) once left the spinner running forever, and the fix was "a
+completed/error tool marks its message completed", which is why an update arriving outside a turn
+gets a message to land in. That mechanism is still in place
 (`events.ts`, `status === 'completed' || status === 'error'`), which is why a kimi task's *tool* row
 should settle on its own. What is unknown is whether the message it lands in ever reports
 `completed` when the turn was opened by an update rather than a prompt — **measure that before

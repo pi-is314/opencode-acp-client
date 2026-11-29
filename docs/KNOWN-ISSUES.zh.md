@@ -211,10 +211,10 @@ active"）。
 对应的 `succeeded`，因为 **ACP 没有 turn 结束后的事件**：`session/prompt` 只回答一次，而
 agent 自发的 turn 根本没有请求可以被回答。结果就压在那套 `beginTurn` 记账一直没关着。
 
-★ **动手之前先读冻结历史**（`../opencode-acp-client-frozen`，`git show 65a97a4`）：
+★ **动手之前先知道自动建消息那条规则为什么存在**：它不是顺手为之。
 *一个结束的 tool 必须结束这一轮的进度指示* —— 一个**失败的** tool（`[tool error:
 FS_STALE_VERSION]`）曾经让 spinner 永远转下去，修法是"completed/error 的 tool 把它的消息标记为
-completed"。那个机制还在（`events.ts`，`status === 'completed' || status === 'error'`），所以 kimi
+completed"，这也是轮次外的 update 会拿到一条消息落脚的原因。那个机制还在（`events.ts`，`status === 'completed' || status === 'error'`），所以 kimi
 任务的**工具行**应该会自己停下来。未知的是：当一条消息是由 update 而不是 prompt 开启的时候，
 它的 `completed` 会不会被报出去 —— **先量这件事再设计修法**，否则"修法"会把 65a97a4 去掉的那个
 转圈重新造出来。
