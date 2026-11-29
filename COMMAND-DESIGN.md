@@ -365,9 +365,13 @@ web UI **继续用旧代码跑，会话不受影响** —— 它们连的是一�
 | `oc-acp-client upgrade` | **不碰**。它只跑包管理器；`src/upgrade.ts` 里没有 supervisor、没有 daemon、没有任何信号 |
 | **supervisor 启动时**（`Supervisor.listen()`） | **会停**：扫描桥记录表，把 `version` 不等于自己的那些停掉 |
 
-**为什么是后者**：单写入者后端只允许一个加载者。旧桥还活着时，新桥去 `session/load` 得到
-`Internal error` —— 报的是新版的一个 bug，实际是两台桥在抢同一个后端（实测：一个跑了 19 小时的
+**为什么是后者**：单写入者后端只允许一个加载者。旧 daemon 还活着时，新 daemon 去 `session/load`
+得到 `Internal error` —— 报的是新版的一个 bug，实际是两台桥在抢同一个后端（实测：一个跑了 19 小时的
 0.3.0 桥卡着 `-s`）。所以"留一个"不是清理癖好，而是**不这么做会话就接不上**。
+
+**范围只到受管的 daemon**（`DaemonRecord.supervised`）。`serve` 和 `--standalone` 起的东西也登记在
+同一张表里（`ps` 要能看到它们），但它们归启它的人拥有 —— opencode 的 `ensure` 同样只看
+`service.json` 那一条，standalone server 对它完全不可见。
 
 **升级本身仍然是安静的**：`upgrade` 跑完，磁盘换了，进程没换，已打开的客户端继续工作 —— 直到下一次
 有人起 supervisor。
@@ -511,7 +515,7 @@ opencode 的做法（实测源码）：
 | # | 内容 | 提交 | 验的是什么 |
 |---|---|---|---|
 | 0 | 统一 agent 过滤（`-- <agent>` 精确） | `ea5a341` | `acp` 不再一次命中所有 agent |
-| 1 | **supervisor 启动时**停掉别的版本的桥 | `625f6ea` | 伪造 `0.3.0-old` 记录后，下次启动它消失 |
+| 1 | **supervisor 启动时**停掉别的版本的 daemon（只停受管的） | `625f6ea` | 伪造 `0.3.0-old` 记录后，下次启动它消失 |
 | 2 | `--server <url>` | `b7f2305` | 连上在跑的桥，版本不同只警告 |
 | 3 | `serve`（`--bridge-port` 别名 + warning） | `11cce55` | 两种写法都起得来 |
 | 4 | `--standalone` | `e5aa5c4` | supervisor 目录前后都是 0 个文件 |
@@ -546,7 +550,7 @@ opencode 的做法（实测源码）：
 | 2 | `sessions` / `ps` / `pair` 的过滤写法**统一**为 `-- <agent>`，**精确匹配** |
 | 3 | `--server` / `-s` / `-c` 带 agent 时**报错** |
 | 4 | `ps -- <agent> --kill` 只杀被过滤出来的，并打印确认行 |
-| 5 | **supervisor 启动时**停掉异版本的桥（不是 `upgrade` 干的），**不保留** `OC_ACP_CLIENT_KEEP_OLD` |
+| 5 | **supervisor 启动时**停掉异版本的 **受管 daemon**（不是 `upgrade` 干的；`serve`/`--standalone` 不碰，和 opencode 一致），**不保留** `OC_ACP_CLIENT_KEEP_OLD` |
 | 6 | `--bridge-port` 保留为 `serve` 的别名，**并打印一行提示** |
 | 7 | `--standalone` **绑定 TUI 生命周期**，和 opencode 一致 |
 | 8 | **daemon 重启后复用同一个端口**，从 `agents/<slug>.json` 读回 |

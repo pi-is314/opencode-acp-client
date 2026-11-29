@@ -87,10 +87,17 @@ tree and starts a new one, saying so:
 0.0.1-old -> 0.3.0; restarting
 ```
 
-★ And on that same start, bridges recorded by a **different version** are stopped first. Not
-housekeeping: a backend allows one writer, so an old bridge still serving the agent makes the new
-one's `session/load` answer `Internal error` — measured, with a 19-hour-old bridge holding a session
-the new build was asked to resume.
+★ And on that same start, **daemons a supervisor started** and recorded under a different version
+are stopped first. Not housekeeping: a backend allows one writer, so an old daemon still serving the
+agent makes the new one's `session/load` answer `Internal error` — measured, with a 19-hour-old
+bridge holding a session the new build was asked to resume.
+
+★ **Only daemons.** A `serve` or `--standalone` bridge registers in the same table (so `ps` shows
+it) but is not the supervisor's to stop: whoever started it owns its lifetime. opencode draws the
+same line — its `ensure` only looks at the one record in `service.json`, so a standalone server, a
+private child of one TUI, is invisible to it and is never replaced by an upgrade. The record carries
+`supervised: true` for the ones a supervisor may stop; anything older, or anything without the flag,
+is left alone.
 
 ★ The stop is the ordinary shutdown, awaited: SIGTERM, the children get it. Killing it outright
 would leave daemons — and their agents — behind.

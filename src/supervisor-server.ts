@@ -577,8 +577,19 @@ export async function stopBridgesFromOtherVersions(
   onLog?: (line: string) => void,
 ): Promise<void> {
   const { listDaemons, isAlive } = await import('./daemons.js');
+  // ★ Only bridges a SUPERVISOR started. `serve` and `--standalone` register in the same table —
+  // `ps` should show them — but their lifetime belongs to whoever started them. opencode draws the
+  // same line: its `ensure` looks at one record in `service.json`, so a standalone server (a private
+  // child of one TUI) is invisible to it and is never replaced by an upgrade.
+  //
+  // A record written before `supervised` existed reads as `undefined`, which is not `true`, so it is
+  // left alone — stopping somebody else's bridge is the mistake that cannot be undone.
   const stale = listDaemons().filter(
-    (entry) => entry.alive && typeof entry.record.version === 'string' && entry.record.version !== version,
+    (entry) =>
+      entry.alive &&
+      entry.record.supervised === true &&
+      typeof entry.record.version === 'string' &&
+      entry.record.version !== version,
   );
   if (stale.length === 0) return;
   onLog?.(

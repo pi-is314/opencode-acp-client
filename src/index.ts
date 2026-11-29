@@ -2899,6 +2899,10 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     agentArgs: args.agentArgs ?? [],
     url,
     version: productVersion(),
+    // ★ `--supervisor-port` is present exactly when a supervisor started us (the supervisor passes
+    // it down). That is what makes this bridge the supervisor's to stop — a `serve` or
+    // `--standalone` run must not be stopped by a supervisor that starts later.
+    ...(args.supervisorPort !== undefined && !args.noSupervisor ? { supervised: true } : {}),
   });
 
   // Shutdown discipline. Installed before anything that can take real time:

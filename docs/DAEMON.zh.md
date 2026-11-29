@@ -81,9 +81,15 @@ daemon 都继承那个版本，所以版本不一致时会停掉整棵树再起�
 0.0.1-old -> 0.3.0; restarting
 ```
 
-★ 同一次启动里，**记录的版本与本进程不同的桥会先被停掉**。这不是洁癖：后端只允许一个写入者，一个还
-在服务该 agent 的旧桥会让新桥的 `session/load` 得到 `Internal error` —— 实测过，一个跑了 19 小时的
-旧桥卡着新版要接续的那个会话。
+★ 同一次启动里，**由 supervisor 启动、且记录的版本与本进程不同的 daemon 会先被停掉**。这不是洁癖：
+后端只允许一个写入者，一个还在服务该 agent 的旧 daemon 会让新 daemon 的 `session/load` 得到
+`Internal error` —— 实测过，一个跑了 19 小时的旧桥卡着新版要接续的那个会话。
+
+★ **只停 daemon。** `serve` 或 `--standalone` 起的桥也登记在同一张表里（所以 `ps` 看得到），但它
+的生死归启它的那个人，不归 supervisor。opencode 划的是同一条线 —— 它的 `ensure` 只看
+`service.json` 里那一条记录，所以 standalone server（某个 TUI 的私有子进程）对它完全不可见，升级
+也永远不会替换它。记录里用 `supervised: true` 标出 supervisor 可以停的那些；更早的记录、或者没有
+这个标记的，一律不碰。
 
 ★ 这个"停"是普通的关闭流程，而且是**等待完成**的：SIGTERM、子进程收到。直接 kill 会把 daemon
 —— 以及它们的 agent —— 留在那里。
