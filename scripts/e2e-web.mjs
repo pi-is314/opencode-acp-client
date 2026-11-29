@@ -195,12 +195,24 @@ async function attach(port) {
   });
   let id = 0;
   const pending = new Map();
+  // ★ CDP events (no `id`) used to be dropped on the floor. That is why nothing could ever be said
+  // about what a page did when it failed to paint: the one channel carrying its own words was
+  // discarded here.
+  const listeners = new Map();
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (message.id === undefined) {
+      for (const listener of listeners.get(message.method) ?? []) listener(message.params ?? {});
+      return;
+    }
     const handler = pending.get(message.id);
     if (!handler) return;
     pending.delete(message.id);
     handler(message);
+  };
+  const on = (method, listener) => {
+    if (!listeners.has(method)) listeners.set(method, []);
+    listeners.get(method).push(listener);
   };
   const send = (method, params = {}) =>
     new Promise((done) => {
@@ -219,7 +231,7 @@ async function attach(port) {
     }
     return answer?.result?.result?.value;
   };
-  return { send, evaluate, close: () => ws.close() };
+  return { send, evaluate, on, close: () => ws.close() };
 }
 
 async function main() {
