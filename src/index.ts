@@ -159,6 +159,12 @@ interface ParsedArgs {
   supervisorPort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
   opencodeBin?: string;
+  /**
+   * `--resume-agent-session <id>`: the AGENT's own session id, set by the supervisor when a client
+   * asked for `-s`/`-c`. Not a user flag: `--session` means the visible `ses_…` id and is refused
+   * alongside `-- <agent>`, which a daemon always has.
+   */
+  resumeAgentSession?: string;
   /** `--web-proxy <url>`: serve the opencode web UI, borrowed from that server. */
   webProxy?: string;
   /** `--web-password <pass>`: what the web UI must present. */
@@ -447,6 +453,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let supervisorPort: number | undefined;
   /** `--opencode-bin`: the binary the web-UI helper is started from. */
   let opencodeBin: string | undefined;
+  /** `--resume-agent-session`: the agent's own id, from the supervisor. */
+  let resumeAgentSession: string | undefined;
   // The bridge's workspace: the FIRST bare positional (opencode's own
   // `opencode [flags] [<directory>]` spelling), defaulting to the cwd.
   let directory: string | undefined;
@@ -685,6 +693,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       );
       continue;
     }
+    if (arg === '--resume-agent-session' || arg.startsWith('--resume-agent-session=')) {
+      resumeAgentSession =
+        arg === '--resume-agent-session' ? String(argv[++index]) : arg.slice('--resume-agent-session='.length);
+      continue;
+    }
     if (arg === '--opencode-bin' || arg.startsWith('--opencode-bin=')) {
       opencodeBin = arg === '--opencode-bin' ? String(argv[++index]) : arg.slice('--opencode-bin='.length);
       continue;
@@ -860,6 +873,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     stdinLease,
     supervisorPort,
     opencodeBin,
+    resumeAgentSession,
     stopPid,
     stopAll,
     agentCommand,
@@ -2292,7 +2306,13 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
  * the TUI we spawn, which is the injection point that matters. Moving the bridge out of this
  * process does not move that.
  */
-async function attachThroughSupervisor(args: ParsedArgs): Promise<void> {
+async function attachThroughSupervisor(
+  args: ParsedArgs,
+  resume: {
+    resume?: { agentSessionId?: string; visibleSessionId?: string };
+    agent?: { command: string; args: string[] };
+  } = {},
+): Promise<void> {
   const { ensureSupervisor, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
     './supervisor-server.js'
   );
@@ -2311,7 +2331,12 @@ async function attachThroughSupervisor(args: ParsedArgs): Promise<void> {
     ...(password ? { webPassword: password } : {}),
     ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
   });
-  const identity = agentIdentity(args.agentCommand!, args.agentArgs, {
+  // ★ A resume names no agent on the command line (that is forbidden); the binding was read from
+  // the session map instead, and it is what the daemon must be keyed on.
+  const command = args.agentCommand ?? resume.agent?.command;
+  const commandArgs = args.agentCommand ? (args.agentArgs ?? []) : (resume.agent?.args ?? []);
+  if (!command) throw new Error('cannot tell which agent this session belongs to');
+  const identity = agentIdentity(command, commandArgs, {
     ...(args.agentName ? { name: args.agentName } : {}),
   });
   const endpoint = await requestAgent(
@@ -2321,6 +2346,7 @@ async function attachThroughSupervisor(args: ParsedArgs): Promise<void> {
       args: identity.args,
       directory: args.directory,
       ...(args.agentName ? { name: args.agentName } : {}),
+      ...(resume.resume ? { resume: resume.resume } : {}),
     },
     AGENT_REQUEST_TIMEOUT_MS,
   );
@@ -2489,8 +2515,19 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   // ★ `attachedUrl` is the re-entry guard: `main()` calls itself with the daemon's URL, and the
   //   argv it re-parses still looks exactly like "start a TUI for this agent". Without this the
   //   second pass asked the supervisor again — measured as the same daemon announced three times.
+  // ★ `-s` / `-c` reach the supervisor like any other launch, and the reason is simple: the
+  // launcher has ALREADY backfilled `agentCommand` from the session map by this point (see the
+  // `-s`/`-c` block above). Nothing extra is needed to know the agent — only the SESSION it should
+  // attach, which used to travel nowhere and left `-c` starting an empty bridge in this process.
+  const resumeIntent =
+    args.agentCommand && (args.session || args.continueSession) && resolvedSession
+      ? {
+          ...(resolvedSession ? { agentSessionId: resolvedSession } : {}),
+          ...(args.session ? { visibleSessionId: args.session } : {}),
+        }
+      : undefined;
   if (args.launch && args.agentCommand && !args.noSupervisor && !alreadyAttached && !attachedUrl) {
-    await attachThroughSupervisor(args);
+    await attachThroughSupervisor(args, { ...(resumeIntent ? { resume: resumeIntent } : {}) });
     return;
   }
 
@@ -2501,7 +2538,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     host: args.host,
     port: args.port,
     clientVersion: clientVersionLabel,
-    resumeSession: resolvedSession,
+    resumeSession: resolvedSession ?? args.resumeAgentSession,
     resumeVisibleSessionId: args.session,
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
     webProxy: args.webProxy,

@@ -147,8 +147,20 @@ export class Supervisor {
       const args = Array.isArray(input['args']) ? (input['args'] as string[]) : [];
       const directory = typeof input['directory'] === 'string' ? input['directory'] : process.cwd();
       const name = typeof input['name'] === 'string' ? input['name'] : undefined;
+      const resume =
+        typeof input['resume'] === 'object' && input['resume'] !== null
+          ? (input['resume'] as { agentSessionId?: string; visibleSessionId?: string })
+          : undefined;
       try {
-        answer(await this.#ensureAgent({ command, args, directory, ...(name ? { name } : {}) }));
+        answer(
+          await this.#ensureAgent({
+            command,
+            args,
+            directory,
+            ...(name ? { name } : {}),
+            ...(resume ? { resume } : {}),
+          }),
+        );
       } catch (error) {
         answer({ error: String(error) }, 500);
       }
@@ -177,6 +189,7 @@ export class Supervisor {
     args: string[];
     directory: string;
     name?: string;
+    resume?: { agentSessionId?: string; visibleSessionId?: string };
   }): Promise<AgentEndpoint> {
     const identity = agentIdentity(request.command, request.args, {
       ...(request.name ? { name: request.name } : {}),
@@ -213,6 +226,15 @@ export class Supervisor {
         ...(this.options.opencodeBinary ? ['--opencode-bin', this.options.opencodeBinary] : []),
         '--agent-name', identity.name,
         '--supervisor-port', String(this.options.port),
+        // ★ NOT `--session`: that flag means "the user-visible `ses_…` id" and is refused alongside
+        // `-- <agent>`, which this argv always carries — the daemon exited on that error and the
+        // supervisor timed out waiting for a port (measured: "never started answering").
+        //
+        // The daemon gets the AGENT's own id through a flag of its own instead. It is internal,
+        // never typed by a user, and carries exactly what `BridgeServer.resumeSession` wants.
+        ...(request.resume?.agentSessionId
+          ? ['--resume-agent-session', request.resume.agentSessionId]
+          : []),
         // The daemon needs to know stdin is a lease rather than a terminal it should leave alone.
         // An env var is the channel because argv is already crowded and this is not user-facing.
         '--stdin-lease',

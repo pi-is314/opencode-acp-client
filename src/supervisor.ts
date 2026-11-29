@@ -179,7 +179,21 @@ export function readAgentEndpoint(
  */
 export async function requestAgent(
   supervisor: SupervisorRecord,
-  request: { command: string; args: string[]; directory: string; name?: string },
+  request: {
+    command: string;
+    args: string[];
+    directory: string;
+    name?: string;
+    /**
+     * ★ The session to attach when this daemon starts.
+     *
+     * `-s` / `-c` used to reach nothing but `BridgeServer`, which only exists when THIS process is
+     * the bridge. Once the bridge moved to a daemon those two flags silently started an empty one —
+     * measured: `oc-acp-client -c` answered with the directory title instead of the conversation.
+     * The intent therefore has to travel with the request.
+     */
+    resume?: { agentSessionId?: string; visibleSessionId?: string };
+  },
   timeoutMs = 30_000,
 ): Promise<AgentEndpoint> {
   const url = `http://${supervisor.host}:${supervisor.port}/agents`;
