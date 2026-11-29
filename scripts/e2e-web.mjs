@@ -59,10 +59,15 @@ function findBrowser() {
   for (const root of [process.env['PLAYWRIGHT_BROWSERS_PATH'], join(homedir(), '.cache', 'ms-playwright')]) {
     if (!root || !existsSync(root)) continue;
     for (const entry of readdirSync(root)) {
-      if (!entry.startsWith('chromium-')) continue;
+      // ★ `chromium_headless_shell` too, and the layout changed under us once already: Playwright
+      // used to unpack `chrome-linux/`, now `chrome-linux64/`. Matching on the DIRECTORY prefix and
+      // then trying both layouts costs nothing and survives the next rename.
+      if (!entry.startsWith('chromium-') && !entry.startsWith('chromium_headless_shell-')) continue;
       for (const relative of [
+        'chrome-linux64/chrome',
         'chrome-linux/chrome',
         'chrome-linux/headless_shell',
+        'chrome-headless-shell-linux64/chrome-headless-shell',
         'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
         'chrome-win/chrome.exe',
       ]) {
