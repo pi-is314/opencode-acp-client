@@ -1,0 +1,111 @@
+# The daemon: a bridge that outlives its terminal
+
+> [中文版](DAEMON.zh.md)
+
+`oc-acp-client -- <agent>` used to run the bridge inside the TUI's own process. That was fine while
+the TUI was the only client and wrong the moment it was not: closing the terminal killed the desktop
+connection and the browser page with it.
+
+Now the bridge is a **daemon**, and the TUI connects to it. This page covers what changed, how the
+processes relate, and what to use when.
+
+---
+
+## What runs
+
+```
+supervisor                     one per machine
+ ├── daemon  (qwen --acp)      one per agent, its own port
+ ├── daemon  (claude)          …
+ └── helper  (opencode serve)  started only when someone asks for the web UI
+```
+
+`oc-acp-client ps` shows the supervisor and the agents it drives above the bridge table.
+
+**The supervisor owns the children.** That is the whole reason it exists: "who stops everything",
+"who starts the web-UI helper", and "what happens to an agent when its daemon dies" each become a
+process-table scan with a different answer on every platform when nothing owns the children.
+
+### The daemon does not outlive its supervisor
+
+A supervisor that is SIGKILLed would otherwise leave its daemons running — and an orphan holds the
+workspace lock that makes the next `session/load` fail with "Internal error" while every log looks
+healthy. Each daemon therefore watches its parent (`kill(ppid, 0)` every 500 ms) and shuts itself
+down through the normal signal path, which disposes the agent.
+
+Verified: `kill -9` on the supervisor, daemons gone within a second; SIGTERM, all three gone
+together.
+
+---
+
+## How you use it
+
+| Command | What it does |
+|---|---|
+| `oc-acp-client -- <agent>` | gets a daemon for that agent (starting a supervisor if there is none) and starts the TUI against it. **The daemon keeps running when the TUI exits.** |
+| `oc-acp-client daemon -- <agent>` | runs one bridge in the foreground — what the supervisor starts, useful for debugging |
+| `oc-acp-client supervisor` | runs the supervisor in the foreground |
+| `oc-acp-client ps` | the supervisor, its agents, and every bridge record |
+| `oc-acp-client stop` / `stop <pid>` / `stop --all` | with a supervisor running, **`stop` takes the whole tree** |
+
+★ **`--bridge-port` is unchanged.** It still runs a server in the foreground, in this process:
+every e2e script, every systemd unit and every "point the desktop at this URL" workflow depends on
+it. Turning it into a daemon would have changed their meaning for nobody's benefit.
+
+### What "the same agent" means
+
+The daemon is keyed on the agent, so a second launch for the same agent attaches to the running one
+instead of starting another (~150 MB each, measured).
+
+The identity is the command as you typed it, **resolved** first: a bare name is looked up on `PATH`
+and the result is `realpath`ed, so `qwen --acp` and `/opt/homebrew/bin/qwen --acp` are one agent and
+a symlink and its target agree. Args are left exactly as typed.
+
+Some cases no string rule can settle — a wrapper script and the program it wraps. Those get a name:
+
+```bash
+oc-acp-client --name qwen -- ./scripts/qwen-wrapper
+```
+
+---
+
+## Upgrading
+
+A supervisor that is already running is still the old build, and every daemon it starts inherits
+that. So a version mismatch stops the tree and starts a new one, saying so:
+
+```
+0.0.1-old -> 0.3.0; restarting
+```
+
+★ The stop is the ordinary shutdown, awaited: SIGTERM, the children get it, their endpoint files are
+removed. Killing it outright would leave daemons — and their agents — behind.
+
+---
+
+## The web UI's helper
+
+`--web-password` (or `OPENCODE_WEB_PASSWORD`) turns the page on, and **nothing else changes until
+somebody asks for it**: the first `GET /` asks the supervisor to start one `opencode serve` and
+re-serves the page from it. One helper serves every daemon, because what it serves — a compiled
+bundle — has nothing to do with which agent is driving the session.
+
+The marker for "a supervisor started this" is `--cors oc-acp-client-helper://<supervisor-pid>`,
+which appears on the helper's command line. `serve` rejects unknown flags, so a purpose-made one was
+not an option, and **environment variables cannot be read back on Windows** (measured: `ps eww`
+works on macOS and Linux; nothing does on Windows), which leaves the command line as the only place
+that works on all three.
+
+See [WEB-UI.md](WEB-UI.md) for the page itself.
+
+---
+
+## What is not here yet
+
+- **One supervisor per machine, one daemon per agent.** Merging the daemons into one process that
+  listens on several ports would change nothing for a desktop user (it already points at a URL per
+  agent) and would turn every agent's crash into everyone's. It would also require a multi-tenant
+  `BridgeServer`; today's shape reuses the single-tenant one unchanged.
+- **Windows is unverified.** The spawn is `detached` + `unref`, which is `CREATE_NEW_PROCESS_GROUP`
+  there, and stopping a tree uses `taskkill /T` — both are the standard approach with no `fork`, and
+  neither has been run on a real Windows box yet.

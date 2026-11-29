@@ -146,6 +146,26 @@ also how the desktop shows them as two servers.
 ★ `--bridge-host 0.0.0.0` accepts connections from other machines and **has no authentication**;
 keep the default `127.0.0.1` unless you know the network is trusted.
 
+### The bridge runs in the background
+
+`oc-acp-client -- <agent>` starts the bridge as a **daemon** and points the TUI at it, so closing the
+terminal no longer drops a desktop or a browser that was connected to the same agent:
+
+```bash
+oc-acp-client -- qwen --acp          # TUI + a daemon that outlives it
+oc-acp-client ps                     # what is running: supervisor, agents, URLs
+oc-acp-client stop                   # stop that agent's daemon
+oc-acp-client stop --all             # stop everything this machine runs
+```
+
+**`--bridge-port` is unchanged** — it still runs a server in the foreground, which is what scripts
+and systemd units expect. Use it when you want the bridge tied to one process.
+
+A second launch for the same agent attaches to the running daemon instead of starting another
+(~150 MB each). The agent is identified by the command you typed, resolved first, so `qwen --acp`
+and `/opt/homebrew/bin/qwen --acp` are one agent; `--name` settles the cases no rule can (a wrapper
+script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
+
 ## Common options
 
 | Option | Meaning |

@@ -135,6 +135,25 @@ oc-acp-client stop          # 停掉它（有多个时加 <pid> 或 --all）
 ★ `--bridge-host 0.0.0.0` 会接受其它机器的连接，**而且没有鉴权**；除非你确定网络可信，否则保持
 默认的 `127.0.0.1`。
 
+### 桥在后台运行
+
+`oc-acp-client -- <agent>` 会把桥起成一个 **daemon**，再让 TUI 连上去，所以关掉终端不会再断掉连
+着同一个 agent 的 desktop 或浏览器：
+
+```bash
+oc-acp-client -- qwen --acp          # TUI + 一个比它活得久的 daemon
+oc-acp-client ps                     # 在跑什么：supervisor、agent、URL
+oc-acp-client stop                   # 停掉那个 agent 的 daemon
+oc-acp-client stop --all             # 停掉这台机器上跑的一切
+```
+
+**`--bridge-port` 没变** —— 它仍然在前台跑一个 server，这是脚本和 systemd 单元期待的。想要桥与某个
+进程同生共死时用它。
+
+同一个 agent 的第二次启动会接上已在跑的 daemon，而不是再起一个（每个约 150 MB）。agent 由你敲的命
+令识别，但先做解析，所以 `qwen --acp` 和 `/opt/homebrew/bin/qwen --acp` 是同一个 agent；任何规则都
+判不了的情况（一个 wrapper 和它包住的程序）用 `--name`。详见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md)。
+
 ## 常用参数
 
 | 参数 | 含义 |
