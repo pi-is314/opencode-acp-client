@@ -82,9 +82,12 @@ oc-acp-client -c                          # 继续最近会话
 oc-acp-client -s <ses_id>                 # 继续指定会话
 
 # ── 起/管 server ─────────────────────────────────────────
-# ★ `serve` 没有自己的 --port：端口仍走 --bridge-port（`--port` 是 opencode TUI 自己的参数，
-#   抢过来会改掉我们要启动的那个客户端的语义 —— 测试当场拦住了这件事）。
-oc-acp-client serve [--bridge-port N] [--bridge-host H] -- <agent>
+# ★ `serve` 用的是 opencode 的拼法：--port / --hostname / --cors。
+#   opencode 顶层**没有** --port（`opencode --help` 实测），所以 `--port` 是 serve 子命令的参数，
+#   不存在"抢 TUI 参数"的问题 —— 早期的判断只对顶层成立。`--bridge-port` / `--bridge-host` 保留为
+#   旧名字。
+oc-acp-client serve [--port N] [--hostname H] [--cors ORIGIN]… -- <agent>
+oc-acp-client serve [--bridge-port N] [--bridge-host H] -- <agent>   # 旧名字，仍然可用
 oc-acp-client service start|stop|status
 oc-acp-client pair [-- <agent>]
 oc-acp-client ps [-- <agent>]

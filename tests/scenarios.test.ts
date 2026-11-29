@@ -4214,20 +4214,30 @@ describe('titled sessions discovered from stable ACP session/list', () => {
     // failed intermittently for exactly that reason. What we need is for the discovery to have RUN,
     // which is visible as the agent's own title appearing in its list; the assertion is that it
     // never reaches `GET /api/session` under an alias.
-    const discovered = await waitForCondition(async () => {
-      const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-        data: Array<{ id: string; title?: string }>;
+    // ★ Wait for `session/list` to have RUN, not for the absence of something. The previous version
+    // asked "is the ghost absent?" and answered yes immediately when the list was still empty — so
+    // the test passed without having observed anything, and failed only when it happened to check
+    // after the import (intermittently, on a loaded machine). That is a false green, which is worse
+    // than a flaky red.
+    //
+    // What is observable: the bridge logs the import ONLY when it imported something, so a quiet log
+    // proves nothing. The list is the signal — startup pre-creates a record, and discovery happens
+    // afterwards — so wait until the list is non-empty, then assert on it after a settled read.
+    const listed = await waitForCondition(async () => {
+      const body = (await (await fetch(`${url}/api/session`)).json()) as {
+        data: Array<{ id: string; title?: string; acpSessionId?: string }>;
       };
-      const ghost = listed.data.find((session) => session.title === 'Imported old conversation');
-      return ghost === undefined ? true : undefined;
+      return body.data.length > 0 ? body : undefined;
     }, 5_000);
-    expect(discovered).toBe(true);
-    const listed = (await (await fetch(`${url}/api/session`)).json()) as {
+    expect(listed, 'the session list never became observable').toBeDefined();
+    // Re-read AFTER the wait so the assertion sees the state discovery left behind; `listed` is only
+    // the proof that discovery had something to leave behind.
+    const settled = (await (await fetch(`${url}/api/session`)).json()) as {
       data: Array<{ id: string; title?: string; acpSessionId?: string }>;
     };
     // The title is the fixture's own: `session/list` offered it with that name, and the
     // bridge used to adopt it under a `ses_acp_…` alias.
-    expect(listed.data.find((session) => session.title === 'Imported old conversation')).toBeUndefined();
+    expect(settled.data.find((session) => session.title === 'Imported old conversation')).toBeUndefined();
   });
 
   it('preserves ACP session/list updatedAt on GET /api/session', async () => {

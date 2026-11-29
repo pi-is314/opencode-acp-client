@@ -158,6 +158,8 @@ interface ParsedArgs {
   serverUrl?: string;
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
+  /** `serve --cors`: allowed origins; empty means `*` (the bridge's long-standing answer). */
+  corsOrigins: string[];
   /** `--standalone`: a private bridge owned by this process. */
   standalone: boolean;
   /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
@@ -458,6 +460,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
   let serveCommand = false;
+  /** `serve --cors <origin>`: repeatable, and an empty list means the permissive default. */
+  const corsOrigins: string[] = [];
   /** `--bridge-port` was used: still works, and the run says what it is now called. */
   let bridgePortAliasUsed = false;
   /** `--standalone`: a private bridge that dies with this process, not the supervisor's. */
@@ -730,6 +734,28 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     // Bridge-only concerns, named so they cannot be confused with opencode's.
+    // ★ `serve` takes opencode's three flags, spelled the same way. `--port` is NOT a passthrough
+    // on `serve` — opencode's own top level has no `--port`, so the brief is unambiguous once the
+    // word `serve` has been seen; the top-level passthrough rule still applies everywhere else.
+    if (serveCommand && (arg === '--port' || arg.startsWith('--port='))) {
+      port = arg === '--port' ? Number(argv[++index]) : Number(arg.slice('--port='.length));
+      portSpecified = true;
+      continue;
+    }
+    // ★ `--cors`, spelled and repeated as opencode spells it: "Additional allowed CORS origin
+    // (repeat for multiple origins)". The default stays `*` because the desktop's renderer is
+    // `oc://renderer` — a real cross-origin page — and the bridge is loopback-only unless somebody
+    // widens it. Passing the flag narrows the answer instead of widening it, which is what makes it
+    // worth having: an operator who exposed the bridge can say who may talk to it.
+    if (serveCommand && (arg === '--cors' || arg.startsWith('--cors='))) {
+      corsOrigins.push(arg === '--cors' ? String(argv[++index]) : arg.slice('--cors='.length));
+      continue;
+    }
+    if (serveCommand && (arg === '--hostname' || arg.startsWith('--hostname='))) {
+      host = arg === '--hostname' ? String(argv[++index]) : arg.slice('--hostname='.length);
+      hostSpecified = true;
+      continue;
+    }
     if (arg === '--bridge-port' || arg.startsWith('--bridge-port=')) {
       port = arg === '--bridge-port' ? Number(argv[++index]) : Number(arg.slice('--bridge-port='.length));
       portSpecified = true;
@@ -970,6 +996,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     serverUrl,
     serveCommand,
     standalone,
+    corsOrigins,
     serviceAction,
     supervisorPort,
     opencodeBin,
@@ -1139,7 +1166,7 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['serve', 'Be the bridge in the foreground (no TUI); the port comes from `--bridge-port`'],
+        ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI (the old name for `serve`)'],
         ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
         ['--web-proxy <url>', 'Serve the opencode web UI, borrowing the page from a running `opencode serve` at <url>; /api/* is always answered here'],
@@ -2865,6 +2892,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
         }
       : {}),
     webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],
+    ...(args.corsOrigins.length > 0 ? { corsOrigins: args.corsOrigins } : {}),
     continueMode: false,
     onLog: log,
   });

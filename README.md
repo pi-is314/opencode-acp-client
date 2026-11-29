@@ -174,7 +174,7 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `-s <id>` / `--session <id>` | resume that session |
 | `-c` / `--continue` | resume the most recent session in this directory |
 | `--no-tui` | serve the HTTP/SSE surface only, without the TUI |
-| `serve` | be the bridge in the foreground (no TUI); the port comes from `--bridge-port` |
+| `serve` | be the bridge in the foreground (no TUI). Takes opencode's `--port` / `--hostname` / `--cors`; `--bridge-port` / `--bridge-host` still work as its old spellings |
 | `--bridge-port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
 | `--server <url>` | attach the TUI to a bridge that is already running |
 | `--standalone` | run a private bridge in this process, instead of the supervisor's |

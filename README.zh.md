@@ -162,7 +162,7 @@ oc-acp-client stop --all             # 停掉这台机器上跑的一切
 | `-s <id>` / `--session <id>` | 恢复指定会话 |
 | `-c` / `--continue` | 恢复当前目录最近的会话 |
 | `--no-tui` | 只提供 HTTP/SSE 面，不起 TUI |
-| `serve` | 在前台当那个桥（无 TUI）；端口来自 `--bridge-port` |
+| `serve` | 在前台当那个桥（无 TUI）。接受 opencode 的 `--port` / `--hostname` / `--cors`；`--bridge-port` / `--bridge-host` 仍是它的旧名字 |
 | `--bridge-port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
 | `--server <url>` | 让 TUI 连一个已经在跑的桥 |
 | `--standalone` | 在本进程里跑私有桥，而不是 supervisor 的那个 |

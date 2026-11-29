@@ -247,6 +247,8 @@ export interface BridgeServerOptions {
    * person bookmarks, and everything reachable through it can drive the agent.
    */
   webPassword?: string;
+  /** `serve --cors`: allowed origins; empty means `*`. */
+  corsOrigins?: string[];
   onLog?: (line: string) => void;
 }
 
@@ -494,7 +496,18 @@ export class BridgeServer {
     // it before it reaches us. The exported debug log shows exactly that:
     // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
     // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
-    res.setHeader('access-control-allow-origin', '*');
+    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
+    // `oc://renderer` needs and what every existing caller sees.
+    const allowed = this.options.corsOrigins;
+    const requestOrigin = req.headers['origin'];
+    res.setHeader(
+      'access-control-allow-origin',
+      allowed && allowed.length > 0
+        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
+          ? String(requestOrigin)
+          : allowed[0]!
+        : '*',
+    );
     res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
     res.setHeader(
       'access-control-allow-headers',
