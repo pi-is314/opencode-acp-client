@@ -109,6 +109,32 @@ oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 \
 能驱动 agent，而且它是一个会被收藏的 URL。只有其它机器发来的请求会被要求，本机的 TUI 和 desktop 走
 loopback，不受影响。也可以用 `OPENCODE_WEB_PASSWORD`，免得留在 shell 历史里。
 
+### 使用 opencode desktop
+
+desktop 说的是和 TUI 同一套 HTTP 接口，所以它也可以连这个桥。起一个桥，然后把 desktop 指过来：
+
+```bash
+oc-acp-client --bridge-port 8765 . -- qwen --acp
+```
+
+它会打印一行带地址的输出 —— `http://127.0.0.1:8765` —— 那就是要在 desktop 里添加的 server。
+之后就是 desktop 的正常用法：加项目、开会话。
+
+**桥会一直跑着，直到你把它停掉。** 它没有任何办法知道 desktop 已经关了，所以用完要收尾：
+
+```bash
+oc-acp-client ps            # 当前有哪些：pid、agent、目录、URL
+oc-acp-client stop          # 停掉它（有多个时加 <pid> 或 --all）
+```
+
+`stop` 会把 agent 和桥一起关掉，不留残余进程。
+
+**一个桥一个 agent**，和 TUI 一样 —— 两个 agent 就是两个端口上的两个桥，这也正是 desktop 里
+它们显示成两个 server 的原因。
+
+★ `--bridge-host 0.0.0.0` 会接受其它机器的连接，**而且没有鉴权**；除非你确定网络可信，否则保持
+默认的 `127.0.0.1`。
+
 ## 常用参数
 
 | 参数 | 含义 |
