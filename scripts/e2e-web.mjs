@@ -126,10 +126,14 @@ function opencodeBinary() {
   // accept what a package manager actually installs.
   if (process.platform === 'win32') {
     try {
-      const found = execFileSync('where', ['opencode'], { encoding: 'utf8' })
+      // ★ `where` lists the extensionless shim first (a bash script npm also drops beside the
+      // launcher) — spawning that fails the same way. Prefer the `.cmd`, which is the one cmd.exe
+      // and Node both understand when given a shell.
+      const hits = execFileSync('where', ['opencode'], { encoding: 'utf8' })
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .find((line) => line.length > 0);
+        .filter((line) => line.length > 0);
+      const found = hits.find((line) => /\.(cmd|bat|exe)$/i.test(line)) ?? hits[0];
       if (found && existsSync(found)) return found;
     } catch {
       /* fall through */
