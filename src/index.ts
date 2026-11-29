@@ -155,6 +155,8 @@ interface ParsedArgs {
   noSupervisor: boolean;
   /** `--stdin-lease`: this daemon dies when its stdin pipe closes (its supervisor's death). */
   stdinLease: boolean;
+  /** `--server <url>`: attach to a bridge that is already running. */
+  serverUrl?: string;
   /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
   supervisorPort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
@@ -449,6 +451,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let noSupervisor = false;
   /** `--stdin-lease`: the supervisor holds our stdin open; EOF on it means it is gone. */
   let stdinLease = false;
+  /** `--server <url>`: attach the TUI to a bridge that is already running. */
+  let serverUrl: string | undefined;
   /** `--supervisor-port`: where the supervisor itself listens. */
   let supervisorPort: number | undefined;
   /** `--opencode-bin`: the binary the web-UI helper is started from. */
@@ -537,9 +541,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // IS the server — silently ignoring them is how a flag the user typed stops mattering.
     // The value is consumed first: without that, `--server <url>` left the URL to be
     // claimed as the workspace directory (measured: `chdir '/repo' -> 'http://example.com'`).
+    // ★ Accepted now, and it means what it means in opencode: the bridge is somewhere else, start
+    // the TUI against it. It was refused while this tool WAS the server for every client; with
+    // daemons that is no longer true, and refusing the flag would be refusing its own design.
     if (arg === '--server' || arg.startsWith('--server=')) {
-      if (arg === '--server') index += 1;
-      replacedFlags.push('--server');
+      serverUrl = arg === '--server' ? String(argv[++index]) : arg.slice('--server='.length);
       lastWasForwardedFlag = false;
       continue;
     }
@@ -840,7 +846,16 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // A native subcommand IS opencode: no agent, no bridge, no `--`. The only
   // syntactic difference from the bridge usage, so the check must not demand
   // what that mode never has.
-  if (!agentCommand && !nativeCommand && !bridgeCommand && !session && !continueSession) {
+  // `--server <url>` names the bridge, so there is no agent to name — the same reason `-s` / `-c`
+  // are exempt.
+  if (
+    !agentCommand &&
+    !nativeCommand &&
+    !bridgeCommand &&
+    !session &&
+    !continueSession &&
+    !serverUrl
+  ) {
     printHelp();
     throw new Error('missing agent command (put it after --)');
   }
@@ -871,6 +886,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     agentName,
     noSupervisor,
     stdinLease,
+    serverUrl,
     supervisorPort,
     opencodeBin,
     resumeAgentSession,
@@ -2364,6 +2380,46 @@ async function attachThroughSupervisor(
   await main({ attachTo: url });
 }
 
+/**
+ * Check that a `--server` URL really is a bridge before the TUI is pointed at it.
+ *
+ * ★ Same shape as opencode's: one `/api/health` request, five seconds, and a message for each way it
+ * can fail. Pointing a TUI at a typo otherwise produces a screen full of failed requests and no clue
+ * which URL is wrong.
+ *
+ * The password comes from the environment, as it does there (`OPENCODE_PASSWORD`), so a bridge with
+ * `--web-password` on another machine can be reached without putting a secret in the argv.
+ */
+async function probeExistingBridge(url: string): Promise<{ version?: string }> {
+  const password = process.env['OPENCODE_PASSWORD'] ?? process.env['OPENCODE_SERVER_PASSWORD'];
+  const headers: Record<string, string> = {};
+  if (password) headers['authorization'] = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  let response: Response;
+  try {
+    response = await fetch(`${url.replace(/\/+$/, '')}/api/health`, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new Error(`could not reach a bridge at ${url}`);
+  }
+  if (response.status === 401) {
+    throw new Error(
+      password === undefined
+        ? `the bridge at ${url} requires a password; set OPENCODE_PASSWORD`
+        : `the bridge at ${url} rejected the password in OPENCODE_PASSWORD`,
+    );
+  }
+  if (!response.ok) {
+    throw new Error(`the server at ${url} did not answer like a bridge (HTTP ${response.status})`);
+  }
+  const body = (await response.json().catch(() => undefined)) as { healthy?: unknown; version?: unknown } | undefined;
+  if (body?.healthy !== true) {
+    throw new Error(`the server at ${url} did not answer like a bridge`);
+  }
+  return typeof body.version === 'string' ? { version: body.version } : {};
+}
+
 async function main(options: { attachTo?: string } = {}): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   // Set when a supervisor already owns the bridge for this agent: skip starting one here, and
@@ -2466,13 +2522,46 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       log(`[bridge] -c -> ${entry.visibleId} (${agentBindingLabel(entry.agent)})`);
     }
   }
-  // Fail fast on an agent command that cannot run (see findExecutable). Fatal
-  // when we are about to start the TUI — there is a human waiting for one — and
-  // advice-only when serving, where the operator may be wiring things up.
-  if (args.agentCommand === undefined) {
+  // ★ `--server <url>`: attach to a bridge that is already running.
+  //
+  // The probe order and the messages follow opencode's (`server-connection.ts`): a health request
+  // with a 5 s timeout BEFORE anything else, then one of three answers — unreachable, password
+  // needed/rejected, or a version that differs (which is a warning, not a refusal: the operator may
+  // know exactly what they are connecting to).
+  // ★ `attachedUrl` guards the re-entry: `main({ attachTo })` re-parses the same argv, so the
+  // second pass would probe and warn again — measured, the warning printed twice.
+  // ★ Only the FIRST pass probes and hands over. `attachedUrl` means this call IS the handover, so
+  // the branch must not run again — the re-entry re-parses the same argv and would call `main`
+  // forever (measured: four nested runs and no TUI).
+  if (args.serverUrl && !attachedUrl) {
+    const target = args.serverUrl;
+    const probe = attachedUrl ? { version: undefined } : await probeExistingBridge(target);
+    if (probe.version) {
+      // The bridge reports the OPENCODE version it satisfies; ours comes from the binary this
+      // launcher would have used. Read it here rather than from `clientVersionLabel`, which is
+      // computed further down and would be a use-before-declaration.
+      const mine = await readOpenCodeVersion(resolveOpenCodeBinary()).then((found) =>
+        found ? `${found.major}.${found.minor}.${found.patch}` : undefined,
+      );
+      if (mine && probe.version !== mine) {
+        process.stderr.write(
+          `  warning: the bridge at ${target} runs opencode ${probe.version}; this client is ${mine}. Continuing anyway.\n`,
+        );
+      }
+    }
+    await main({ attachTo: target });
+    return;
+  }
+
+  // ★ A handover has its bridge: `--server` and the daemon path both call `main({ attachTo })` with
+  // an argv that names no agent, and the requirement below would reject it. `attachedUrl` is that
+  // promise, so it answers before the question is asked.
+  if (args.agentCommand === undefined && !attachedUrl) {
     throw new Error('missing agent command (put it after --)');
   }
-  if (!findExecutable(args.agentCommand, process.env, args.directory)) {
+  // A handover has no agent to check: it is not starting one, only a TUI against a bridge that
+  // already did.
+  if (args.agentCommand !== undefined && !findExecutable(args.agentCommand, process.env, args.directory)) {
     const problem = `agent command not found: ${args.agentCommand}`;
     if (args.launch) {
       throw new Error(`${problem} (put a runnable command after --, or pass --no-tui to serve without one)`);

@@ -937,32 +937,30 @@ describe('the help output', () => {
 });
 
 describe('the flags the bridge refuses', () => {
-  it('refuses --server and --standalone instead of dropping them', () => {
-    // ★ Dropping a flag the user typed, silently, is how they believe the TUI talks to a
-    // server they chose. These two choose a SERVER and this tool is one, so the only honest
-    // answer is "no".
-    expect(() => parseArgs(['--server', 'http://x.test', '--', 'a'])).toThrow(/--server.*not accepted/);
+  it('accepts --server, which now means what it means in opencode', () => {
+    // ★ This used to be refused: "this tool IS the server the TUI talks to". With daemons that is
+    // no longer true — a bridge runs on its own — so refusing the flag would be refusing the
+    // design. `--standalone` keeps its refusal until it is implemented.
+    const args = parseArgs(['--server', 'http://x.test']);
+    expect(args.serverUrl).toBe('http://x.test');
+    expect(parseArgs(['--server=http://x.test']).serverUrl).toBe('http://x.test');
     expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/--standalone.*not accepted/);
-    // The refusal points at the command that WOULD honour it.
     expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/opencode --standalone/);
   });
 
   it('does not let --server\'s URL become the workspace', () => {
-    // Measured bug: `--server http://example.com` was dropped from the forwarded argv but its
-    // VALUE fell through to the directory rule — `chdir '/repo' -> 'http://example.com'`.
-    // The fix went further than consuming the value: the flag is refused now. What this
-    // still pins is that the URL is never mistaken for the workspace on the way out.
-    expect(() => parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi'])).toThrow(
-      /--server.*not accepted/,
-    );
-    expect(() => parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi'])).not.toThrow(
-      /chdir|directory/,
-    );
+    // Measured bug: the value fell through to the directory rule — `chdir '/repo' -> 'http://
+    // example.com'`. The flag is accepted now, so this pins the part that never changed: the URL
+    // is consumed as the server, and the directory still comes from its own argument.
+    const args = parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi']);
+    expect(args.serverUrl).toBe('http://example.com');
+    expect(args.directory).toBe('/work');
   });
 
-  it('refuses the joined form too', () => {
-    // `--server=<url>` never reached the directory rule, but it must be refused all the same.
-    expect(() => parseArgs(['--server=http://x.test', '/work', '--', 'a'])).toThrow(/--server/);
+  it('takes the joined form too', () => {
+    const args = parseArgs(['--server=http://x.test', '/work', '--', 'a']);
+    expect(args.serverUrl).toBe('http://x.test');
+    expect(args.directory).toBe('/work');
   });
 
   it('leaves a run that names neither untouched', () => {
