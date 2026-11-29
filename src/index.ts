@@ -680,6 +680,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         // keeping both silently would leave two names for one thing in the docs forever.
         if (arg === 'serve') {
           serveCommand = true;
+          // ★ This IS the first bare word, and saying so is what lets the directory argument
+          // through: without it the next bare word re-entered this branch and was forwarded as an
+          // opencode argument, so `serve /work -- agent` built a bridge for the PROCESS'S cwd.
+          // Measured on all three platforms — every web/e2e run was serving the wrong directory.
+          sawFirstBare = true;
           lastWasForwardedFlag = false;
           continue;
         }
@@ -762,6 +767,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     if (serveCommand && (arg === '--port' || arg.startsWith('--port='))) {
       port = arg === '--port' ? Number(argv[++index]) : Number(arg.slice('--port='.length));
       portSpecified = true;
+      // ★ Cleared, because this flag is OURS now. The marker means "the previous word was a flag
+      // opencode owns, so the next bare word is its VALUE — never a directory"; leaving it set made
+      // `serve --port 8080 /work -- agent` drop `/work` and serve the process's own cwd. Measured:
+      // every e2e run was pointing at the wrong directory while all the HTTP checks still passed.
+      lastWasForwardedFlag = false;
       continue;
     }
     // ★ `--cors`, spelled and repeated as opencode spells it: "Additional allowed CORS origin
@@ -771,11 +781,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // worth having: an operator who exposed the bridge can say who may talk to it.
     if (serveCommand && (arg === '--cors' || arg.startsWith('--cors='))) {
       corsOrigins.push(arg === '--cors' ? String(argv[++index]) : arg.slice('--cors='.length));
+      lastWasForwardedFlag = false;
       continue;
     }
     if (serveCommand && (arg === '--hostname' || arg.startsWith('--hostname='))) {
       host = arg === '--hostname' ? String(argv[++index]) : arg.slice('--hostname='.length);
       hostSpecified = true;
+      lastWasForwardedFlag = false;
       continue;
     }
     if (arg === '--bridge-port' || arg.startsWith('--bridge-port=')) {
