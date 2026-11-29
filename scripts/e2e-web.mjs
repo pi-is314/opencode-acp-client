@@ -339,7 +339,14 @@ async function main() {
 
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
-    await cdp.send('Page.navigate', { url: `${bridgeUrl}/` });
+    // ★ On Windows the web UI's `/` renders the "add a project" empty state while the bridge
+    // lists the project fine (measured: rows were only 添加项目/设置/帮助). `/project/<dir>` names
+    // it explicitly, which is what a person would click through anyway.
+    const pageUrl =
+      process.platform === 'win32'
+        ? `${bridgeUrl}/project/${encodeURIComponent(workDir)}`
+        : `${bridgeUrl}/`;
+    await cdp.send('Page.navigate', { url: pageUrl });
     const painted = await waitFor(async () => {
       const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
       // The shell paints its project list; a blank page with no text means the bundle did not run.
