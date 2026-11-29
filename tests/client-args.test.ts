@@ -18,10 +18,17 @@ describe('launched client arguments', () => {
     expect(clientArgs(parsed([]), 'http://127.0.0.1:4096')).not.toContain('--session');
   });
 
-  it('refuses --standalone before it could contradict --server', () => {
-    // It asks the TUI to start a server of its own, which is exactly what the bridge
-    // replaces — so parsing stops rather than filtering it out downstream.
-    expect(() => parsed(['--standalone'])).toThrow(/--standalone/);
+  it('accepts --standalone, which now means "this process owns the bridge"', () => {
+    // ★ It used to be refused: it asked the TUI to start a server of its own, which was exactly
+    // what the bridge replaced. With daemons that is a normal thing to want — a private bridge that
+    // ends with this process, without disturbing the supervisor's.
+    expect(parsed(['--standalone', '--', 'agent']).standalone).toBe(true);
+    // Its two contradictions are still refused, with opencode's own wording for the first.
+    // `parsed` appends `-- some-agent`, so the no-agent case needs the raw parser.
+    expect(() => parseArgs(['--standalone'])).toThrow(/--standalone needs an agent/);
+    expect(() => parsed(['--standalone', '--server', 'http://x.test'])).toThrow(
+      /cannot be combined/,
+    );
   });
 
   it('keeps the server url and the directory', () => {
@@ -950,8 +957,9 @@ describe('the flags the bridge refuses', () => {
     const args = parseArgs(['--server', 'http://x.test']);
     expect(args.serverUrl).toBe('http://x.test');
     expect(parseArgs(['--server=http://x.test']).serverUrl).toBe('http://x.test');
-    expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/--standalone.*not accepted/);
-    expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/opencode --standalone/);
+    // `--standalone` is accepted now as well — a private bridge is a real thing to want once more
+    // than one bridge can exist.
+    expect(parseArgs(['--standalone', '--', 'a']).standalone).toBe(true);
   });
 
   it('does not let --server\'s URL become the workspace', () => {
@@ -973,8 +981,12 @@ describe('the flags the bridge refuses', () => {
     expect(parseArgs(['--', 'a']).replacedFlags).toEqual([]);
   });
 
-  it('never forwards either flag to the TUI', () => {
-    // They never get that far — parsing stops — which is stronger than filtering them out.
-    expect(() => parseArgs(['--standalone', '/work', '--', 'a'])).toThrow();
+  it('never forwards --standalone to the TUI', () => {
+    // It is OUR flag now: the bridge it asks for is the one this process already is. It must not
+    // reach the opencode binary, which would try to start a second server of its own.
+    const args = parseArgs(['--standalone', '/work', '--', 'a']);
+    expect(args.standalone).toBe(true);
+    expect(args.passThrough ?? []).not.toContain('--standalone');
+    expect(args.directory).toBe('/work');
   });
 });

@@ -48,10 +48,10 @@ opencode api / models / session / debug / auth / mcp / plugin / run / mini / sta
 |---|---|---|
 | `opencode` | `oc-acp-client -- <agent>` | 已有，行为改为 daemon |
 | `opencode --server <url>` | `oc-acp-client --server <url>` | **新增** ✅ 已实现 |
-| `opencode --standalone` | `oc-acp-client --standalone -- <agent>` | **新增** |
+| `opencode --standalone` | `oc-acp-client --standalone -- <agent>` | **新增** ✅ 已实现 |
 | `opencode serve` | `oc-acp-client serve -- <agent>` | **改名的 `--bridge-port`** ✅ 已实现（别名保留并警告）|
-| `opencode service start/stop/status` | `oc-acp-client service start/stop/status` | **新增** |
-| `opencode pair` | `oc-acp-client pair` | **新增** |
+| `opencode service start/stop/status` | `oc-acp-client service start/stop/status` | **新增** ✅ 已实现 |
+| `opencode pair` | `oc-acp-client pair` | **新增** ✅ 已实现 |
 | `opencode -c` / `-s <id>` | `oc-acp-client -c` / `-s <id>` | 已有，**不变** |
 | `opencode models` | `oc-acp-client models -- <agent>` | 已有 |
 | `opencode upgrade` | `oc-acp-client upgrade` | 已有 |
