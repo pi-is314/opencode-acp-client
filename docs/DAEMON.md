@@ -75,15 +75,25 @@ oc-acp-client --name qwen -- ./scripts/qwen-wrapper
 
 ## Upgrading
 
-A supervisor that is already running is still the old build, and every daemon it starts inherits
-that. So a version mismatch stops the tree and starts a new one, saying so:
+`oc-acp-client upgrade` **does not touch anything that is running** — it runs the package manager and
+stops there. The files on disk change; the processes do not. Every open TUI, desktop and browser keeps
+working, on the old build.
+
+The switch happens the next time something needs a supervisor. A supervisor that is already running
+is still the old build, and every daemon it starts inherits that, so a version mismatch stops the
+tree and starts a new one, saying so:
 
 ```
 0.0.1-old -> 0.3.0; restarting
 ```
 
-★ The stop is the ordinary shutdown, awaited: SIGTERM, the children get it, their endpoint files are
-removed. Killing it outright would leave daemons — and their agents — behind.
+★ And on that same start, bridges recorded by a **different version** are stopped first. Not
+housekeeping: a backend allows one writer, so an old bridge still serving the agent makes the new
+one's `session/load` answer `Internal error` — measured, with a 19-hour-old bridge holding a session
+the new build was asked to resume.
+
+★ The stop is the ordinary shutdown, awaited: SIGTERM, the children get it. Killing it outright
+would leave daemons — and their agents — behind.
 
 ---
 
