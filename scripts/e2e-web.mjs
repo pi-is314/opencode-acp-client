@@ -415,6 +415,35 @@ async function main() {
         return description;
       `);
       console.log(`    [debug] dom = ${String(dom)}`);
+      // ★ The whole tree, not the first 160 characters: the question is whether the text EXISTS in
+      // the DOM (and is merely styled away) or was never rendered at all. Those need different
+      // answers, and a truncated fragment cannot tell them apart.
+      const full = await cdp.evaluate(`
+        const body = document.body;
+        const root = document.getElementById('root');
+        const walk = (node, depth) => {
+          if (depth > 6 || !node) return '';
+          const style = getComputedStyle(node);
+          const rect = node.getBoundingClientRect();
+          const own = [...node.childNodes]
+            .filter((child) => child.nodeType === 3)
+            .map((child) => child.textContent.trim())
+            .filter(Boolean)
+            .join(' ');
+          const pad = '  '.repeat(depth);
+          let line = pad + '<' + node.tagName.toLowerCase() +
+            '> [' + Math.round(rect.width) + 'x' + Math.round(rect.height) + ']' +
+            (style.display === 'none' ? ' display:none' : '') +
+            (style.visibility === 'hidden' ? ' visibility:hidden' : '') +
+            (style.opacity === '0' ? ' opacity:0' : '') +
+            (own ? ' text=' + JSON.stringify(own.slice(0, 60)) : '');
+          const lines = [line];
+          for (const child of node.children ?? []) lines.push(walk(child, depth + 1));
+          return lines.filter(Boolean).join('\\n');
+        };
+        return (body ? walk(body, 0) : 'NO BODY').slice(0, 2500);
+      `);
+      console.log(`    [debug] tree:\n${String(full)}`);
     }
     const title = await cdp.evaluate('return document.title;');
     title === 'OpenCode' ? ok('the document title is the app’s') : bad(`title was ${JSON.stringify(title)}`);
