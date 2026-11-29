@@ -861,11 +861,13 @@ describe('the help output', () => {
     const forwardedAt = flags.indexOf('Auto-approve permissions');
     expect(ours).toBeGreaterThan(-1);
     expect(forwardedAt).toBeGreaterThan(ours);
-    // …and the two the bridge replaces are not advertised at all: the help lists what the
-    // command ACCEPTS, and it ignores both of them.
-    expect(flags).not.toMatch(/^ {2}--server/m);
-    expect(flags).not.toMatch(/^ {2}--standalone/m);
-    expect(flags).not.toMatch(/^ {2}--standalone {2,}Run with a private/m);
+    // ★ `--server` and `--standalone` are ADVERTISED now: both are ours. That inverts what this
+    // test used to assert — they were listed here as "the bridge replaces them, so it ignores
+    // them", which stopped being true the moment a bridge could live somewhere else.
+    expect(flags).toMatch(/^ {2}--server <url>/m);
+    expect(flags).toMatch(/^ {2}--standalone/m);
+    // opencode's `--session, -s string` spelling is still not ours: `-s` takes the bridge's own
+    // `ses_…` id, so advertising opencode's description would describe the wrong thing.
     expect(flags).not.toMatch(/^ {2}--session, -s string/m);
   });
 
