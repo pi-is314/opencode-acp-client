@@ -2324,7 +2324,9 @@ async function attachThroughSupervisor(
     // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
     // the TUI starts, everything works, and nobody knows the previous supervisor was replaced.
     onLog: (line) => {
-      if (line.includes('restarting') || line.includes('->')) {
+      // Only what the user needs to see: a restart they did not ask for, and an upgrade that stopped
+      // bridges from an older build. Everything else is the supervisor's own log.
+      if (line.includes('restarting') || line.includes('->') || line.startsWith('[upgrade]')) {
         process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`);
       }
     },

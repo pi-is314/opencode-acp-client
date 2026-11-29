@@ -117,6 +117,17 @@ export class Supervisor {
   }
 
   async listen(): Promise<{ host: string; port: number }> {
+    // ★ Every supervisor start passes through here — the client's `ensureSupervisor` and a hand-run
+    // `oc-acp-client supervisor` alike — so the cleanup belongs here, not in the spawn path.
+    //
+    // Bridges left by an OLDER build hold their agent's backend, and a backend has one writer: a new
+    // bridge asking for the same session gets `Internal error`, which reads as a bug in the new
+    // version. Measured after an upgrade: `-s <session>` failed exactly that way while a 19-hour-old
+    // bridge from 0.3.0 was still serving the same agent.
+    //
+    // Stopped rather than reported, because a version difference cannot be reconciled: the old
+    // bridge does not know this codebase's fixes and will not learn them by waiting.
+    await stopBridgesFromOtherVersions(this.options.version, this.options.onLog);
     mkdirSync(supervisorDir(), { recursive: true });
     this.#server = http.createServer((request, response) => {
       void this.#handle(request, response).catch((error: unknown) => {
@@ -547,6 +558,48 @@ export async function stopSupervisor(
     await new Promise((done) => setTimeout(done, 150));
   }
   throw new Error(`the supervisor (pid ${record.pid}) did not stop for "${reason}"`);
+}
+
+/**
+ * Stop bridges recorded by a DIFFERENT version of this package.
+ *
+ * ★ Their records are the only evidence: a bridge from 0.3.0 registered itself, and a plain
+ * `--bridge-port` run is indistinguishable from a supervisor's daemon in the process table. The
+ * registry already carries the version for exactly this question — it was written down as "for
+ * spotting entries from an older install" and nothing had used it yet.
+ *
+ * The stop is the ordinary one (SIGTERM, then wait, then SIGKILL), so the bridge disposes its agent
+ * on the way out. A bridge that will not stop is reported and left alone: killing it would orphan
+ * an agent, which is the failure the whole registry exists to detect.
+ */
+export async function stopBridgesFromOtherVersions(
+  version: string,
+  onLog?: (line: string) => void,
+): Promise<void> {
+  const { listDaemons, isAlive } = await import('./daemons.js');
+  const stale = listDaemons().filter(
+    (entry) => entry.alive && typeof entry.record.version === 'string' && entry.record.version !== version,
+  );
+  if (stale.length === 0) return;
+  onLog?.(
+    `[upgrade] ${stale.length} bridge(s) from another version are still running; stopping them so this one can serve the same agents`,
+  );
+  for (const entry of stale) {
+    const { pid, version: recorded, agent } = entry.record;
+    onLog?.(`[upgrade]   ${pid}  ${agent}  (${recorded})`);
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      continue;
+    }
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline && isAlive(pid)) {
+      await new Promise((done) => setTimeout(done, 150));
+    }
+    if (isAlive(pid)) {
+      onLog?.(`[upgrade]   ${pid} did not stop; leaving it alone rather than orphaning its agent`);
+    }
+  }
 }
 
 /** A bound on how long a client waits for the supervisor to hand back an agent endpoint. */
