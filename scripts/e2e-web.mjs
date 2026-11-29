@@ -121,11 +121,37 @@ function freePort() {
 function opencodeBinary() {
   const fromEnv = process.env.OPENCODE_BIN;
   if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  // ★ `which` is not a Windows command, and there the launcher is `opencode.cmd` — a wrapper Node
+  // cannot spawn without a shell (ENOENT, measured). So ask the platform with a tool it has, and
+  // accept what a package manager actually installs.
+  if (process.platform === 'win32') {
+    try {
+      const found = execFileSync('where', ['opencode'], { encoding: 'utf8' })
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      if (found && existsSync(found)) return found;
+    } catch {
+      /* fall through */
+    }
+    const local = join(homedir(), '.opencode', 'bin', 'opencode.exe');
+    return existsSync(local) ? local : undefined;
+  }
   try {
     return execFileSync('which', ['opencode'], { encoding: 'utf8' }).trim() || undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Does this launcher need a shell to start?
+ *
+ * A `.cmd`/`.bat` is a script for cmd.exe, not an executable image; `spawn` without `shell` answers
+ * ENOENT on it even though the file is right there. npm/pnpm installs on Windows are exactly that.
+ */
+function needsShell(binary) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
 }
 
 function killPids(pattern) {
@@ -223,6 +249,8 @@ async function main() {
     helper = spawn(binary, ['serve', '--hostname', '127.0.0.1', '--port', String(helperPort)], {
       cwd: workDir,
       stdio: 'ignore',
+      // A `.cmd` launcher needs cmd.exe to run it (see `needsShell`).
+      ...(needsShell(binary) ? { shell: true } : {}),
       env: { ...process.env, OPENCODE_PASSWORD: 'helper-pw-not-used' },
     });
     const helperUrl = `http://127.0.0.1:${helperPort}`;
