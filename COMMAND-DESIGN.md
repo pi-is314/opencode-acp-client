@@ -256,8 +256,15 @@ $ oc-acp-client ~/PycharmProjects/charon -- kimi acp
   (it outlives this terminal; `oc-acp-client ps` lists it, `oc-acp-client stop` stops it)
 ```
 
-**为什么必须停旧桥**：同一个 agent 后端**只能有一个写入者**。旧桥在跑时，新桥去 `session/load`
-会得到 `Internal error`（`AGENTS.md` 里记过的孤儿占锁问题）。
+**为什么必须停旧 daemon**：同一个 agent 后端**只能有一个写入者**。旧 daemon 在跑时，新 daemon 去
+`session/load` 会得到 `Internal error`（`AGENTS.md` 里记过的孤儿占锁问题）。
+
+★ **范围只到 `supervised: true` 的那些** —— 也就是 supervisor 自己起的。`serve` 和 `--standalone`
+起的桥也登记在同一张表里（`ps` 要看得到），但它们的生死归启它的那个人。opencode 划的是同一条线：
+它的 `ensure` 只看 `service.json` 里那一条，standalone server 对它完全不可见。
+
+★ 上面那段示例输出只会出现在**受管的 daemon** 上。如果你用 `serve` 起过一个旧版本的桥，升级后
+**它不会被停** —— 那正是你让它独立的方式。
 
 **没有逃生口**（原先设想的 `OC_ACP_CLIENT_KEEP_OLD` 已删除）：版本不同就必然接不上，留一个开关只会让
 人以为"保留旧桥还能用"，实际是接了也白接。
