@@ -169,7 +169,6 @@ interface ParsedArgs {
   sessionsLimit: number;
   sessionsOffset: number;
   sessionsDirectory?: string;
-  sessionsAgent?: string;
   sessionsUnknown: string[];
   refusedWord?: string;
   replacedFlags: string[];
@@ -486,7 +485,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let sessionsLimit = DEFAULT_PAGE;
   let sessionsOffset = 0;
   let sessionsDirectory: string | undefined;
-  let sessionsAgent: string | undefined;
   /** Explicit table width; `stdout.columns` is undefined when piped. */
   let sessionsWidth: number | undefined;
   /**
@@ -717,8 +715,17 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       else if (arg.startsWith('--offset=')) sessionsOffset = Math.max(0, Number(arg.slice('--offset='.length)) || 0);
       else if (arg === '--directory' || arg === '-C') sessionsDirectory = String(argv[++index] ?? '');
       else if (arg.startsWith('--directory=')) sessionsDirectory = arg.slice('--directory='.length);
-      else if (arg === '--agent' || arg === '-A') sessionsAgent = String(argv[++index] ?? '');
-      else if (arg.startsWith('--agent=')) sessionsAgent = arg.slice('--agent='.length);
+      // ★ Removed on purpose, and refused LOUDLY rather than ignored. It used to accept a
+      // fragment (`--agent kimi` matching `kimi acp`), which was ambiguous; every filter that
+      // names an agent now takes `-- <agent>` and compares exactly. Swallowing the flag would
+      // turn "my filter stopped working" into "this command lists too much".
+      else if (arg === '--agent' || arg === '-A' || arg.startsWith('--agent=')) {
+        throw new Error(
+          '--agent is gone: name the agent after `--`, exactly as you launch it ' +
+            "(e.g. `oc-acp-client sessions -- kimi acp`). For a partial match, pipe through grep: " +
+            '`oc-acp-client sessions | grep kimi`',
+        );
+      }
       else if (arg === '--width') sessionsWidth = Number(argv[++index]) || undefined;
       else if (arg.startsWith('--width=')) sessionsWidth = Number(arg.slice('--width='.length)) || undefined;
       else if (arg === '--next') sessionsOffset = -1;
@@ -836,7 +843,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     sessionsLimit,
     sessionsOffset,
     ...(sessionsDirectory ? { sessionsDirectory } : {}),
-    ...(sessionsAgent ? { sessionsAgent } : {}),
     sessionsUnknown,
     ...(refusedWord ? { refusedWord } : {}),
     replacedFlags,
@@ -1664,7 +1670,9 @@ function runSessionsCommand(args: ParsedArgs): void {
   const map = new SessionMap(() => {});
   const filter: SessionListOptions = {
     ...(args.sessionsDirectory ? { directory: args.sessionsDirectory } : {}),
-    ...(args.sessionsAgent ? { agent: args.sessionsAgent } : {}),
+    // ★ `sessions -- <agent>` is the one spelling every command uses now. The agent is compared
+    // exactly against what the session map recorded for the session that created it.
+    ...(args.agentCommand ? { agent: [args.agentCommand, ...(args.agentArgs ?? [])].join(' ') } : {}),
   };
   const total = countSessions(map, filter);
   const limit = args.sessionsLimit === 0 ? Math.max(total, 1) : args.sessionsLimit;
@@ -1960,7 +1968,14 @@ function readSupervisedAgents(): string[] {
 }
 
 function runPsCommand(args: ParsedArgs): void {
-  const entries = listDaemons();
+  // ★ `ps -- <agent>` narrows the list to one agent, compared exactly — the same spelling every
+  // other command uses. A partial match is `| grep`, which shows what it matched.
+  const wanted = args.agentCommand
+    ? [args.agentCommand, ...(args.agentArgs ?? [])].join(' ')
+    : undefined;
+  const entries = wanted
+    ? listDaemons().filter((entry) => `${entry.record.agent} ${(entry.record.agentArgs ?? []).join(' ')}`.trim() === wanted)
+    : listDaemons();
   const alive = entries.filter((entry) => entry.alive);
   const stale = entries.filter((entry) => !entry.alive);
 
@@ -1980,6 +1995,12 @@ function runPsCommand(args: ParsedArgs): void {
   }
 
   if (args.psKill) {
+    // ★ `--kill` acts on what `ps` SELECTED, so `ps -- kimi acp --kill` stops only that agent.
+    // That is the useful reading (and the only one where the filter is not a trap); the warning
+    // below exists because "I filtered and then killed" is easy to do by accident.
+    if (wanted) {
+      process.stdout.write(`  --kill limited to: ${wanted} (${alive.length} process(es))\n`);
+    }
     for (const entry of alive) {
       try {
         process.kill(entry.record.pid, 'SIGTERM');

@@ -141,11 +141,21 @@ describe('the directory and agent filters', () => {
     expect(matchesAgent('dsh --profile acp', '')).toBe(true);
   });
 
-  it('matches the agent by command or by a fragment of it', () => {
-    expect(matchesAgent('dsh --profile my-profile', 'my-profile')).toBe(true);
+  it('matches the agent exactly, not by a fragment', () => {
+    // ★ This used to accept a fragment (`my-profile` finding `dsh --profile my-profile`). It was
+    // removed because the same rule made `acp` match `kimi acp`, `qwen --acp` and
+    // `dsh --profile acp` at once, with no way to tell which rows had been asked for. `grep` does
+    // partial matching better, and says what it matched.
     expect(matchesAgent('dsh --profile my-profile', 'dsh --profile my-profile')).toBe(true);
+    expect(matchesAgent('dsh --profile my-profile', 'my-profile')).toBe(false);
+    expect(matchesAgent('kimi acp', 'acp')).toBe(false);
     expect(matchesAgent('dsh --profile my-profile', 'opencode')).toBe(false);
     // A session with no recorded agent never matches a filter.
     expect(matchesAgent(undefined, 'dsh')).toBe(false);
+  });
+
+  it('normalises whitespace, because a hand-typed filter may not match argv', () => {
+    expect(matchesAgent('kimi acp', 'kimi   acp')).toBe(true);
+    expect(matchesAgent('kimi acp', '  kimi acp  ')).toBe(true);
   });
 });
