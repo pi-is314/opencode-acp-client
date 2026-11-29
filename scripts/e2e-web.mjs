@@ -22,7 +22,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const ENTRY = join(ROOT, 'dist', 'index.js');
@@ -374,7 +374,7 @@ async function main() {
     // ---- a conversation, driven the way a person drives it.
     const openProject = `
       const row = [...document.querySelectorAll('a,button,[role=button]')]
-        .find((el) => (el.innerText || '').includes(${JSON.stringify(workDir.split('/').pop())}));
+        .find((el) => (el.innerText || '').includes(${JSON.stringify(basename(workDir))}));
       if (!row) return 'no project row';
       row.click();
       return 'clicked';
