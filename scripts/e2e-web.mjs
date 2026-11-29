@@ -395,6 +395,26 @@ async function main() {
       console.log(
         `    [debug] console/exceptions:\n${consoleLines.map((line) => `      ${line}`).join('\n') || '      (nothing)'}`,
       );
+      // ★ What the DOM actually looks like, not just its text: "innerText is empty" has several
+      // causes (nothing mounted, mounted but zero-size, mounted but display:none) and they call for
+      // different fixes. `document.title` was already right, so the document loaded fine.
+      const dom = await cdp.evaluate(`
+        const body = document.body;
+        const root = document.getElementById('root');
+        description = JSON.stringify({
+          bodyChildren: body ? body.children.length : -1,
+          bodyHTML: body ? body.innerHTML.slice(0, 160) : null,
+          rootChildren: root ? root.children.length : -1,
+          rootHTML: root ? root.innerHTML.slice(0, 160) : null,
+          scripts: document.scripts.length,
+          styleSheets: document.styleSheets.length,
+          bodySize: body ? [body.getBoundingClientRect().width, body.getBoundingClientRect().height] : null,
+          bodyDisplay: body ? getComputedStyle(body).display : null,
+          rootSize: root ? [root.getBoundingClientRect().width, root.getBoundingClientRect().height] : null,
+        });
+        return description;
+      `);
+      console.log(`    [debug] dom = ${String(dom)}`);
     }
     const title = await cdp.evaluate('return document.title;');
     title === 'OpenCode' ? ok('the document title is the app’s') : bad(`title was ${JSON.stringify(title)}`);
