@@ -157,6 +157,8 @@ interface ParsedArgs {
   stdinLease: boolean;
   /** `--server <url>`: attach to a bridge that is already running. */
   serverUrl?: string;
+  /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
+  serveCommand: boolean;
   /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
   supervisorPort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
@@ -453,6 +455,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let stdinLease = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
+  /** `serve`: the foreground bridge, spelled the way opencode spells it. */
+  let serveCommand = false;
+  /** `--bridge-port` was used: still works, and the run says what it is now called. */
+  let bridgePortAliasUsed = false;
   /** `--supervisor-port`: where the supervisor itself listens. */
   let supervisorPort: number | undefined;
   /** `--opencode-bin`: the binary the web-UI helper is started from. */
@@ -615,6 +621,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           lastWasForwardedFlag = false;
           continue;
         }
+        // ★ `serve` is the name this behaviour has in opencode ("Start the v2 API and web server"),
+        // and the flag it used to be spelled with — `--bridge-port` — keeps working as an alias with
+        // a warning. Renaming outright would break every script and systemd unit that pins a port;
+        // keeping both silently would leave two names for one thing in the docs forever.
+        if (arg === 'serve') {
+          serveCommand = true;
+          lastWasForwardedFlag = false;
+          continue;
+        }
         // `sessions` and `ls` are ours too: opencode has both words (`opencode session`),
         // so `ls` only claims the slot when nothing has been parsed as native — the
         // `OPENCODE_SUBCOMMANDS` check below still wins for the bare `opencode` words.
@@ -674,6 +689,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     if (arg === '--bridge-port' || arg.startsWith('--bridge-port=')) {
       port = arg === '--bridge-port' ? Number(argv[++index]) : Number(arg.slice('--bridge-port='.length));
       portSpecified = true;
+      bridgePortAliasUsed = true;
       continue;
     }
     if (arg === '--bridge-host' || arg.startsWith('--bridge-host=')) {
@@ -795,7 +811,21 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // ★ Specifying a port means "serve, do not start the TUI" (the other-v2
   // client use case). A host alone is not a server request: it only has meaning
   // with a port (or an explicit --no-tui for the random-port server).
+  if (serveCommand) {
+    // `serve` means "be the server"; it does not require a pinned port (a free one is fine, and the
+    // ready line names it).
+    portSpecified = true;
+  }
   if (portSpecified) launch = false;
+  if (serveCommand) {
+    process.stderr.write('  `serve` is the foreground bridge; `--bridge-port` still works as its alias\n');
+  }
+  // ★ The old spelling, said once and only when it was used. A run that never passes
+  // `--bridge-port` should not be told about a rename it does not care about — and a script that
+  // does pass it gets the line on stderr, where a warning belongs.
+  if (bridgePortAliasUsed && !serveCommand) {
+    process.stderr.write('  note: `--bridge-port` is now `serve`; this run behaves exactly the same\n');
+  }
   if (hostSpecified && !portSpecified && launch) {
     throw new Error(
       '--bridge-host needs --bridge-port (or --no-tui); pass --bridge-port <n> to serve, ' +
@@ -887,6 +917,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     noSupervisor,
     stdinLease,
     serverUrl,
+    serveCommand,
     supervisorPort,
     opencodeBin,
     resumeAgentSession,
@@ -1055,7 +1086,8 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI'],
+        ['serve', 'Be the bridge in the foreground (no TUI); the port comes from `--bridge-port`'],
+        ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI (the old name for `serve`)'],
         ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
         ['--web-proxy <url>', 'Serve the opencode web UI, borrowing the page from a running `opencode serve` at <url>; /api/* is always answered here'],
         ['--web-password <p>', 'What that page must present (or OPENCODE_WEB_PASSWORD); required with --web-proxy, and only asked of non-loopback requests'],

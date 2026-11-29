@@ -62,10 +62,14 @@ describe('launched client arguments', () => {
     // package answering about itself. They are refused now, with a pointer to opencode.
     // The refusal happens while parsing, before any bridge or TUI could start — that is
     // the point: the word must never reach opencode.
-    for (const word of ['auth', 'mcp', 'plugin', 'run', 'session', 'models', 'api', 'serve', 'acp']) {
+    // ★ `serve` left this list: it is our command now, meaning what it means in opencode (be the
+    // bridge in the foreground). The rest still belong to opencode.
+    for (const word of ['auth', 'mcp', 'plugin', 'run', 'session', 'models', 'api', 'acp']) {
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(/is opencode's command/);
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(new RegExp(`opencode ${word}`));
     }
+    // `serve` takes an agent like any other command that starts a bridge.
+    expect(parseArgs(['serve', '--', 'agent']).serveCommand).toBe(true);
   });
 
   it('owns upgrade and update itself', () => {
@@ -871,7 +875,9 @@ describe('the help output', () => {
       const match = new RegExp(`^ {2}${escaped}(?=[ ,<\n])`, 'm').exec(section);
       return match ? match.index : -1;
     };
-    const order = ['--help', '-- <cmd>', '--continue', '--session', '--bridge-port', '--bridge-host', '--bridge-log', '--no-tui', '--version'];
+    // `serve` replaces `--bridge-port` in the everyday list: it is the documented spelling now, and
+    // the flag survives as its alias one row further down.
+    const order = ['--help', '-- <cmd>', '--continue', '--session', 'serve', '--bridge-port', '--bridge-host', '--bridge-log', '--no-tui', '--version'];
     const positions = order.map(row);
     // Every one present, and strictly increasing: a flag list is read top-down and
     // abandoned early, so the everyday ones must not sit under the bridge's knobs.
