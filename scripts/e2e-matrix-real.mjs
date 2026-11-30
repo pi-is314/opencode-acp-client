@@ -263,6 +263,37 @@ function discoverAgents() {
  * directories; a process started from a shell script or a CI step sees a PATH without them, so
  * the agent dies with ENOENT at startup and the failure surfaces as "agent exited".
  */
+/**
+ * Credentials for the agents whose failures are about their own auth, not the bridge.
+ *
+ * ★ The default gateway is the LAN <provider> proxy this machine uses; `<key-env>` supplies the
+ * key and `OAC_GATEWAY` overrides the host. Anything the caller already exported wins, so a run
+ * against another gateway is a matter of exporting two variables.
+ *
+ * Measured before this: `agy`, `gemini` and `copilot` came back BLOCKED on every cell of every
+ * platform — "Authentication required", "Gemini API key is missing", "Authentication required" —
+ * which reads as three broken agents rather than three unconfigured ones.
+ */
+function agentCredentials() {
+  const key = process.env['<key-env>'];
+  if (!key) return {};
+  const gateway = process.env['OAC_GATEWAY'] ?? '<gateway>:<gateway-port>';
+  const set = (name, value) => (process.env[name] === undefined ? { [name]: value } : {});
+  return {
+    // agy + gemini: `GOOGLE_GEMINI_BASE_URL` is the /antigravity route of the same proxy. Without it
+    // gemini-cli calls Google directly and answers 400 API_KEY_INVALID.
+    ...set('GOOGLE_GEMINI_BASE_URL', `http://${gateway}/antigravity`),
+    ...set('GEMINI_API_KEY', key),
+    // copilot: the legacy `COPILOT_PROVIDER_*` environment (see `copilot help providers-env`), NOT
+    // `~/.copilot/providers.json` — the file route answers "only Copilot Fusion mode is available on
+    // your plan" on an account without individual-model access.
+    ...set('COPILOT_PROVIDER_BASE_URL', `http://${gateway}/v1`),
+    ...set('COPILOT_PROVIDER_TYPE', 'openai'),
+    ...set('COPILOT_PROVIDER_API_KEY', key),
+    ...set('COPILOT_MODEL', 'deepseek-flash'),
+  };
+}
+
 function withSystemBinaries(path) {
   // ★ The separator is the PLATFORM's, not a constant `:`. Splitting a Windows PATH on `:` turns
   // `C:\Program Files\nodejs;C:\Users\me\AppData\Roaming\npm` into fragments and rejoining
@@ -297,6 +328,11 @@ async function runCell(tui, agent) {
         // `initialize`, and the matrix reports a BLOCKED cell that looks like a dead agent.
         // Measured on macOS: `gemini --acp` works in a login shell and exits instantly here.
         PATH: withSystemBinaries(process.env.PATH),
+        // ★ The three agents that need credentials the matrix cannot invent. Without these they
+        // report BLOCKED — correctly, but it hides whether the BRIDGE works with them, which is
+        // what a matrix cell is for. Values come from the caller's environment when set, so a
+        // different gateway can be used without editing this file.
+        ...agentCredentials(),
         OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'),
         // OPENCODE_BIN is the TUI binary, NOT the agent's. Setting it here made the bridge
         // resolve a version and probe it while the agent was starting, which is work this cell
