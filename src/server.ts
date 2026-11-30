@@ -936,10 +936,13 @@ export class BridgeServer {
       json({
         directory: dir,
         project: {
+          // ★ `Location.PublicInfo.project` is its own inline object and it REQUIRES exactly
+          // `id`, `directory`, `canonical` — which is why this trio stays. `worktree` and `expanded`
+          // were added here by `90d3282` ("give the project routes what desktop needs"), the schema
+          // has neither, and the desktop ships on its own branch, so they are gone.
           id: dir === this.location.directory ? this.location.project.id : projectIdFor(dir),
           directory: dir,
           canonical: dir,
-          worktree: dir,
         },
       });
       return;
@@ -1428,16 +1431,12 @@ export class BridgeServer {
       json(
         [...directories].sort().map((directory) => ({
           id: projectIdFor(directory),
-          directory,
+          // ★ The published `Project` schema, and nothing else: `id`, `canonical`, `sandboxes`,
+          // `time`. `directory`/`worktree`/`expanded` were added here by `90d3282` for the desktop
+          // and the schema has none of them — that work ships on its own branch, so they are gone.
+          // If the desktop needs them back, they arrive together with the desktop, and the spec
+          // check's ALLOWED table gains an entry that says why.
           canonical: directory,
-          // ★ The desktop's own project type is `Partial<Project> & { worktree: string }`, and it
-          // groups sessions by `project.worktree` (`home/projects/controller.tsx`: `[project.worktree,
-          // ...(project.sandboxes ?? [])]`). Without it every session is keyed to `undefined` and the
-          // sidebar renders its empty state while the session query has already succeeded — measured:
-          // the bridge received `/api/session` AND `/api/session/<id>`, and the screen still said
-          // "这里还没有内容".
-          worktree: directory,
-          expanded: true,
           // ★ `Project` in the published spec REQUIRES `sandboxes` (`string[]`) and `time`
           // (`{created, updated, active}`); the desktop reads them without a guard. Missing
           // `sandboxes` crashed it on startup with

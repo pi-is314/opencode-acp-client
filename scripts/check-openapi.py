@@ -65,6 +65,10 @@ ALLOWED = {
     "/api/session/{}/todo": "v2 has no todo surface by design; answered empty",
     "/api/session/{}/abort": "legacy spelling of session.interrupt; both are served",
     "/api/health": "added after 2.0.27: the desktop app's Add-server probe uses it, and the published spec only has /api/info — both are served",
+    # ★ `worktree` / `expanded` / `directory` on the project object are GONE: `90d3282` added them
+    # for the desktop, the published `Project` schema has none of them, and the desktop ships on its
+    # own branch. `sandboxes` and `time` stay — `Project` requires them, and the TUI's own /open
+    # dialog spreads `project.sandboxes` without a guard (`dialog-open.tsx:213`).
 }
 
 
