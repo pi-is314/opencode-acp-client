@@ -238,6 +238,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   beside it lists every method of the protocol, which also lets us assert that we only name methods
   that exist.
 - Before committing: `pnpm typecheck && pnpm test`; if you touched the HTTP/ACP surface, run `pnpm verify` as well (or at least `bash scripts/e2e-smoke.sh`).
+- **Commit author & `.githooks/pre-commit`**: `pnpm install` runs `scripts/prepare.mjs`, which sets `core.hooksPath` to `.githooks`. That hook rejects any email other than the maintainer's (`359395502+pi-is314@users.noreply.github.com`) to prevent accidental work-email leaks. **External contributors and fork agents must NOT change `user.email` to the maintainer's address or modify `.githooks/pre-commit` in a PR** — keep your own git identity and pass `git commit --no-verify`.
 - ★ **Match the gate to the change's size — never run it mechanically**:
   - **Small changes** (copy, comments, a single assertion, minor script fixes):
     `pnpm typecheck && pnpm test` is enough — **do NOT run the full `pnpm verify`**;

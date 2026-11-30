@@ -221,6 +221,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
   `schema/v1/schema.json`），**vendored 进 `tests/fixtures/acp-schema/`**，测试不联网；
   同目录的 `meta.v1.json` 带完整方法清单，所以"我们只调用存在的方法"也能一起断言。
 - 提交前：`pnpm typecheck && pnpm test`；动了 HTTP/ACP 面再跑 `pnpm verify`（或至少 `bash scripts/e2e-smoke.sh`）。
+- **提交署名与 `.githooks/pre-commit`**：`pnpm install` 会通过 `scripts/prepare.mjs` 将 `core.hooksPath` 设为 `.githooks`。该钩子只放行维护者邮箱（`359395502+pi-is314@users.noreply.github.com`），用于防止误用工作邮箱。**外部贡献者或 fork 下的智能体切勿将 `user.email` 改为维护者邮箱，也不要在 PR 中修改 `.githooks/pre-commit`**——请保持自己的 git 身份，使用 `git commit --no-verify` 提交。
 - ★ **门控跑多全，按改动规模定，别机械全跑**：
   - **小改动**（文案、注释、个别断言、脚本小修）：`pnpm typecheck && pnpm test` 即可，**不跑完整 `pnpm verify`**——
     完整门控要十几分钟，为三行改动花这个时间是浪费。**想跑全量先问使用者**。
