@@ -1496,7 +1496,12 @@ if [ "$MODE" = "restore-turn" ]; then
   # the gate's load that took longer than half a minute. The wait is for an EVENT (the row
   # appearing), never a performance claim, so a longer ceiling only costs time when the
   # list is genuinely missing.
-  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 120 \
+  #
+  # ★ 240s, raised from 120: in a full gate — eleven modes of sustained tmux load behind this
+  # one — the row still missed a 120 s deadline while the very next assertion passed on the same
+  # screen, and the mode passed every time run alone. That is a load ceiling, not a missing row,
+  # so the ceiling moves; a genuinely absent row costs the extra two minutes once.
+  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 240 \
     || fail "the restarted bridge's session list did not offer $SID"
   tmux send-keys -t "$CLIENT" Enter
   # The restored-transcript text is a *precondition helper*, not this mode's purpose. Under a
