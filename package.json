@@ -38,6 +38,7 @@
     "watch:opencode": "bash scripts/watch-opencode-releases.sh --once",
     "e2e": "bash scripts/e2e-smoke.sh",
     "e2e:entry": "bash scripts/e2e-entry.sh",
+    "e2e:service": "node scripts/e2e-service.mjs",
     "e2e:agent": "bash scripts/e2e-real-agent.sh",
     "e2e:tui": "bash scripts/e2e-real-tui.sh",
     "e2e:epilogue": "bash scripts/e2e-epilogue.sh",

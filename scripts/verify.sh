@@ -91,6 +91,12 @@ bash scripts/e2e-smoke.sh || fail "e2e-smoke"
 step "e2e: entry (single command, exit code, no strays)"
 bash scripts/e2e-entry.sh || fail "e2e-entry"
 
+# ★ The service has its own step because nothing else in this file goes near it. Every real-TUI
+# mode below drives a `serve` or a `--standalone` bridge — one server, one process — so the whole
+# thirteen would have stayed green if the service (one process, one bridge PER AGENT) were broken.
+step "e2e: service (one process, one bridge per agent, several clients)"
+node scripts/e2e-service.mjs || fail "e2e-service"
+
 if [ "${VERIFY_SKIP_TUI:-0}" = "1" ]; then
   printf '\n! e2e: real TUI SKIPPED (VERIFY_SKIP_TUI=1)\n'
   printf '! that is the only step that renders the real client — this run proves less\n'
