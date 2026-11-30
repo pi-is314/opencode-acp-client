@@ -579,6 +579,22 @@ async function main() {
       } else {
         const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
         bad(`no reply on screen (body was ${JSON.stringify(text.slice(0, 240))})`);
+      // ★ The page has its own error screen ("错误详情"), and the detail is one click away. Reading
+      // it beats every guess: the app knows why it failed.
+      const detail = await cdp.evaluate(`
+        const button = [...document.querySelectorAll('button,a,[role=button]')]
+          .find((el) => /详情|details/i.test(el.innerText || ''));
+        if (!button) return 'no details button; body text: ' + document.body.innerText.slice(0, 400);
+        button.click();
+        return 'clicked';
+      `);
+      if (detail === 'clicked') {
+        await sleep(1500);
+        const shown = await cdp.evaluate('return document.body.innerText.slice(0, 1200)');
+        console.log(`    [debug] error details:\n${String(shown)}`);
+      } else {
+        console.log(`    [debug] ${String(detail)}`);
+      }
       }
 
       // ★ Reload, then check the conversation is still there. This is the web UI's version of the
