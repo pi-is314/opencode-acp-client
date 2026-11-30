@@ -4945,3 +4945,209 @@ describe('the project surfaces a client builds its sidebar from', () => {
     expect(canonicalPath(String(location.project?.directory))).toBe(canonicalPath(dir));
   });
 });
+
+describe('session model variant durability across create, switch, and restart', () => {
+  it('preserves model.variant on POST /api/session, session.created, and GET /api/session/:id', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-variant-create-'));
+    const mapPath = join(dir, 'sessions.json');
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: dir,
+        port: 0,
+        env: { FAKE_ACP_MODELS: '1', FAKE_ACP_EFFORT: '1', OPENCODE_ACP_CLIENT_SESSION_MAP: mapPath },
+        onLog: () => undefined,
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const url = `http://${host}:${port}`;
+      // Warm catalog on pre-created shell like the real TUI does at startup.
+      await fetch(`${url}/api/model`);
+
+      const stream = collectSse(`${url}/api/event`, 3000);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const createdRes = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'ses_client_minted_var1',
+          location: { directory: dir },
+          model: { providerID: 'fake', id: 'model-1', variant: 'max' },
+        }),
+      });
+      expect(createdRes.status).toBe(200);
+      const created = (await createdRes.json()) as {
+        data: { id: string; model?: { id?: string; providerID?: string; variant?: string } };
+      };
+      expect(created.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'max' });
+
+      const fetched = (await (await fetch(`${url}/api/session/${created.data.id}`)).json()) as {
+        data: { model?: { id?: string; providerID?: string; variant?: string } };
+      };
+      expect(fetched.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'max' });
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      stream.stop();
+      const createdEvent = stream.frames
+        .map((frame) => JSON.parse(frame) as { type: string; data?: { session?: { model?: unknown } } })
+        .find((event) => event.type === 'session.created');
+      if (createdEvent) {
+        expect(createdEvent.data?.session?.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'max' });
+      }
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      deferredRemovals.push(dir);
+    }
+  });
+
+  it('updates durable session.model.variant and emits session.model.selected on variant change', async () => {
+    const logs: string[] = [];
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: process.cwd(),
+      port: 0,
+      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_EFFORT: '1' },
+      onLog: (line) => logs.push(line),
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+    const created = (await (
+      await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ location: { directory: process.cwd() } }),
+      })
+    ).json()) as { data: { id: string } };
+    const session = created.data.id;
+    await fetch(`${url}/api/session/${session}/message`).catch(() => undefined);
+
+    const stream = collectSse(`${url}/api/event`, 3000);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const res = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1', variant: 'max' } }),
+    });
+    expect(res.status).toBe(204);
+
+    const got = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
+      data: { model?: { id?: string; providerID?: string; variant?: string } };
+    };
+    expect(got.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'max' });
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    stream.stop();
+    const selected = stream.frames
+      .map((frame) => JSON.parse(frame) as { type: string; data?: { sessionID?: string; model?: Record<string, unknown> } })
+      .filter((event) => event.type === 'session.model.selected' && event.data?.sessionID === session)
+      .pop();
+    expect(selected?.data?.model?.['variant']).toBe('max');
+
+    // Clearing back to Default (no variant) drops durable variant.
+    const cleared = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1' } }),
+    });
+    expect(cleared.status).toBe(204);
+    const afterClear = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
+      data: { model?: { id?: string; providerID?: string; variant?: string } };
+    };
+    expect(afterClear.data.model).toEqual({ id: 'model-1', providerID: 'fake' });
+  });
+
+  it('restores sticky model.variant across bridge restarts via SessionMap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-variant-restart-'));
+    const mapPath = join(dir, 'sessions.json');
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      const env = {
+        OPENCODE_ACP_CLIENT_SESSION_MAP: mapPath,
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_EFFORT: '1',
+        FAKE_ACP_CAPS_LOAD_SESSION: '1',
+        FAKE_ACP_REPLAY_ON_LOAD: '1',
+      };
+      const first = await start('rich-turn', env);
+      const session = await createSession(first);
+      await runTurn(first, session);
+      const switched = await fetch(`${first}/api/session/${session}/model`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1', variant: 'max' } }),
+      });
+      expect(switched.status).toBe(204);
+
+      const second = await startLaunched('rich-turn', env);
+      const adopted = (await (await fetch(`${second}/api/session/${session}`)).json()) as {
+        data: { model?: { id?: string; providerID?: string; variant?: string } };
+      };
+      expect(adopted.data.model?.variant).toBe('max');
+      await fetch(`${second}/api/session/${session}/message`);
+      const loaded = (await (await fetch(`${second}/api/session/${session}`)).json()) as {
+        data: { model?: { id?: string; providerID?: string; variant?: string } };
+      };
+      expect(loaded.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'max' });
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      deferredRemovals.push(dir);
+    }
+  });
+
+  it('leaves durable model.variant untouched when POST /model variant switch fails, and ignores unoffered models on POST /api/session', async () => {
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: process.cwd(),
+      port: 0,
+      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_EFFORT: '1' },
+      onLog: () => undefined,
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+    await server.waitForCatalog(5_000);
+
+    // Unoffered model on POST /api/session falls back to catalog default rather than storing bogus model.
+    const created = (await (
+      await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          location: { directory: process.cwd() },
+          model: { providerID: 'bogus', id: 'nonexistent', variant: 'max' },
+        }),
+      })
+    ).json()) as { data: { id: string; model?: { id?: string; providerID?: string; variant?: string } } };
+    expect(created.data.model).toEqual({ id: 'model-1', providerID: 'fake' });
+
+    const okSwitch = await fetch(`${url}/api/session/${created.data.id}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1', variant: 'high' } }),
+    });
+    expect(okSwitch.status).toBe(204);
+
+    // Agent refuses invalid effort 'bogus'; durable variant must stay 'high'.
+    const refused = await fetch(`${url}/api/session/${created.data.id}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1', variant: 'bogus' } }),
+    });
+    expect(refused.status).toBe(400);
+    const got = (await (await fetch(`${url}/api/session/${created.data.id}`)).json()) as {
+      data: { model?: { id?: string; providerID?: string; variant?: string } };
+    };
+    expect(got.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'high' });
+  });
+});

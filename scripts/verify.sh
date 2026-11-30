@@ -161,6 +161,11 @@ else
     bash scripts/e2e-real-tui.sh \
     || fail "e2e-real-tui (todo): the sidebar did not render the todowrite list"
 
+  step "e2e: real TUI, reasoning variant persists across Home, live Session, and restarted Session"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=variant \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (variant): reasoning variant did not persist across Session views"
+
   step "e2e: real TUI, /compact fails in a way the client accepts"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=unsupported-verb \
     bash scripts/e2e-real-tui.sh \

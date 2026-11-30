@@ -140,6 +140,9 @@ elif [ "$MODE" = "shell" ] || [ "$MODE" = "shell-history" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "mode" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_MODE_IN_REPLY=1}"
+elif [ "$MODE" = "variant" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_EFFORT=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLY=VARIANT_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
 else
   # The default history run uses the interleaved scenario on purpose: text before a tool and
   # text after it is the shape that once made the turn-end event overwrite the final text with
@@ -1697,6 +1700,63 @@ if [ "$MODE" = "mode" ]; then
   save_pane mode-resumed "$PANE_MODE2"
   if printf '%s' "$PANE_MODE2" | grep -q 'UnexpectedStatus'; then
     fail "UnexpectedStatus appeared after resume"
+  fi
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=variant` — reasoning variant picked on Home view stays visible in live & reopened Session view.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "variant" ]; then
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
+  wait_for_pane 'Fake One' 'the initial model footer' 30 || fail "the composer never showed Fake One"
+
+  # Cycle variants via Ctrl+T until 'max' is shown on the Home prompt footer.
+  for _ in $(seq 1 6); do
+    if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q '· max'; then break; fi
+    tmux send-keys -t "$CLIENT" C-t
+    sleep 0.4
+  done
+  wait_for_pane '· max' 'Home view variant · max after Ctrl+T' 15 || fail "Home view never showed · max"
+  ok "Home view shows · max"
+
+  send_prompt "variant persistence check"
+  wait_for_pane "$REPLY_TEXT" 'the variant turn reply' 60 || fail "variant turn never replied"
+  sleep 0.5
+  PANE_VAR1="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane variant-live "$PANE_VAR1"
+  if printf '%s' "$PANE_VAR1" | grep -q '· max'; then
+    ok "live Session view preserves · max"
+  else
+    fail "live Session view lost · max"
+  fi
+  if printf '%s' "$PANE_VAR1" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared during live variant turn"
+  fi
+  SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
+
+  tmux kill-session -t "$CLIENT" 2>/dev/null || true
+  tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  sleep 1
+
+  tmux new-session -d -s "$BRIDGE" -x 120 -y 36 \
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
+     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
+  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  ok "restarted the bridge"
+
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
+  wait_for_pane 'Fake One' 'the resumed session footer' 180 || fail "resumed session never became ready"
+  wait_for_pane '· max' 'sticky · max on reopened session' 30 \
+    && ok "reopened Session view preserves · max" \
+    || fail "reopened Session view lost · max"
+  PANE_VAR2="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane variant-resumed "$PANE_VAR2"
+  if printf '%s' "$PANE_VAR2" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared on reopened variant session"
   fi
   exit "$FAILED"
 fi
