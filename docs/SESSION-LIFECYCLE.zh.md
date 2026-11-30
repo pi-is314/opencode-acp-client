@@ -49,7 +49,7 @@
 | **存在哪** | TUI 自己的记忆 + 桥的映射表（作为键）| 桥的映射表（作为值）+ agent 自己的存储 |
 
 映射表是**本仓唯一的持久文件**（`~/.opencode-acp-client/sessions.json`；另有一份每进程的
-`daemons/<pid>.json` 注册表，干净退出即删除，供 `oc-acp-client ps` 使用，
+`daemons/<pid>.json` 注册表，干净退出即删除（这个分支上没有命令读它；`ps`/`stop` 随常驻桥那批走），
 可用 `OPENCODE_ACP_CLIENT_SESSION_MAP` 改名/移位）：
 
 ```json

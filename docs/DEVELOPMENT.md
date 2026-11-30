@@ -277,8 +277,8 @@ scripts and the version gate exist.
 
 `~/.opencode-acp-client/sessions.json` (relocate with `OPENCODE_ACP_CLIENT_SESSION_MAP`),
 plus a per-process `daemons/<pid>.json` record (written at startup and removed on a clean
-shutdown; `oc-acp-client ps` reads it to list live/stale bridges, `--prune` forgets the stale
-ones, `--kill` explicitly stops live ones; relocate with `OPENCODE_ACP_CLIENT_DAEMONS`).
+shutdown; nothing reads it on this branch (the `ps`/`stop` commands that listed and stopped these
+landed with the resident-bridge work and are not here); relocate with `OPENCODE_ACP_CLIENT_DAEMONS`).
 
 The map holds: the session id, the agent id behind it, the directory the session runs in, and an
 optional agent title — no message content, no credentials, at most 500 entries, and a read/write

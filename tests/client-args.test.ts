@@ -656,54 +656,6 @@ describe('agent command preflight', () => {
 });
 
 
-describe('the bridge-owned `ps` command', () => {
-  it('is a command, not a directory claim', () => {
-    const args = parseArgs(['ps']);
-    expect(args.bridgeCommand).toBe('ps');
-    expect(args.agentCommand).toBeUndefined();
-    // `daemons` is the long spelling of the same thing.
-    expect(parseArgs(['daemons']).bridgeCommand).toBe('ps');
-  });
-
-  it('takes its own flags without demanding an agent', () => {
-    const args = parseArgs(['ps', '--json', '--prune', '--kill']);
-    expect(args.psJson).toBe(true);
-    expect(args.psPrune).toBe(true);
-    expect(args.psKill).toBe(true);
-  });
-});
-
-describe('stop', () => {
-  it('is a command of its own, with no agent required', () => {
-    const args = parseArgs(['stop']);
-    expect(args.bridgeCommand).toBe('stop');
-    expect(args.agentCommand).toBeUndefined();
-    expect(args.stopPid).toBeUndefined();
-    expect(args.stopAll).toBe(false);
-  });
-
-  it('takes a bare pid', () => {
-    // ★ The pid must be claimed by the BARE-WORD rule beside `upgrade`, not by the
-    // `bridgeCommand === 'stop'` block further down: a pid is not a flag, so it never reached
-    // that block, and `stop 12345` fell through to the directory rule and refused exactly like
-    // `stop` with no argument.
-    expect(parseArgs(['stop', '4242']).stopPid).toBe(4242);
-  });
-
-  it('takes --all', () => {
-    expect(parseArgs(['stop', '--all']).stopAll).toBe(true);
-  });
-
-  it('does not turn the pid into a directory claim or an agent', () => {
-    const args = parseArgs(['stop', '4242']);
-    // `directory` defaults to the working directory, which is what `stop` should inherit — the
-    // point is that the PID did not become one.
-    expect(args.directory).not.toContain('4242');
-    expect(args.agentCommand).toBeUndefined();
-    expect(args.passThrough).toEqual([]);
-  });
-});
-
 describe('the exit wordmark', () => {
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '');
 
@@ -832,9 +784,11 @@ describe('the help output', () => {
   it('lists its own subcommands and does NOT advertise the ones it refuses', () => {
     const text = help();
     expect(text).toMatch(/sessions\s+History: conversations this tool remembers/);
-    // `ps` reads the live process table, not the session map — the two used to be described
-    // so alike that a reader could not tell which answered which question.
-    expect(text).toMatch(/ps\s+Now: bridge processes running right now/);
+    // ★ `ps` and `stop` are gone: they listed and stopped bridges started with `--bridge-port`,
+    // and neither belongs on this branch — the resident-bridge work that would give them a real
+    // purpose (`service status` / `service stop`) ships separately.
+    expect(text).not.toMatch(/^\s+ps\s+Now:/m);
+    expect(text).not.toMatch(/^\s+stop\s+Stop a bridge/m);
     expect(text).toMatch(/upgrade, update\s+Move this package/);
     for (const refused of ['manage integrations and credentials', 'Manage MCP', 'Start the v2 API and web server']) {
       expect(text, refused).not.toContain(refused);

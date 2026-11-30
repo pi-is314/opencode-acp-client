@@ -245,8 +245,8 @@ opencode v2 版本能用（那要靠 `pnpm verify:version`，以及每个 releas
 ## 桥写的**唯一**一个文件
 
 `~/.opencode-acp-client/sessions.json`（用 `OPENCODE_ACP_CLIENT_SESSION_MAP` 改名/移位 ✓）；
-另外每进程还有一份 `daemons/<pid>.json`（启动写入、干净退出删除，`oc-acp-client ps` 用它列出
-存活/僵死的桥，`--prune` 清死记录、`--kill` 显式停活的；用 `OPENCODE_ACP_CLIENT_DAEMONS` 改名）✓
+另外每进程还有一份 `daemons/<pid>.json`（启动写入、干净退出删除；这个分支上**没有**读它的命令
+—— 列/停桥的 `ps`/`stop` 随常驻桥那一批一起走，不在这里；用 `OPENCODE_ACP_CLIENT_DAEMONS` 改名）✓
 存的是：**会话 id**、它背后的 **agent id**、会话运行时的**目录**，以及可选的 **agent 标题** ✓ —— **不存消息内容、不存凭证** ✓，
 最多 500 条 ✓，读写出错**只记日志、绝不致命** ✓ —— 它是优化，不是存储 ✓。
 

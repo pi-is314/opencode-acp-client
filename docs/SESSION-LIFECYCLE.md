@@ -54,7 +54,8 @@ necessary consequence:
 
 The map is **the only persisted file in this repository** (`~/.opencode-acp-client/sessions.json`;
 besides it there is a per-process
-`daemons/<pid>.json` registry, deleted on a clean exit, used by `oc-acp-client ps`,
+`daemons/<pid>.json` registry, deleted on a clean exit (nothing on this branch reads it; `ps`/`stop`
+shipped with the resident-bridge work),
 and `OPENCODE_ACP_CLIENT_SESSION_MAP` renames/relocates it):
 
 ```json

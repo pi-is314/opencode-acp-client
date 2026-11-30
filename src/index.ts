@@ -147,8 +147,7 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'ps' | 'stop' | 'sessions' | 'upgrade';
-  psJson: boolean;
+  bridgeCommand?: 'sessions' | 'upgrade';
   sessionsJson: boolean;
   /** 0 means every row (`--all`). */
   sessionsLimit: number;
@@ -163,10 +162,6 @@ interface ParsedArgs {
   upgradeTarget?: string;
   unknownUpgrade: string[];
   sessionsWidth?: number;
-  psPrune: boolean;
-  psKill: boolean;
-  stopPid?: number;
-  stopAll: boolean;
 }
 
 /**
@@ -450,8 +445,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
-  let bridgeCommand: 'ps' | 'stop' | 'sessions' | 'upgrade' | undefined;
-  let psJson = false;
+  let bridgeCommand: 'sessions' | 'upgrade' | undefined;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
   let sessionsLimit = DEFAULT_PAGE;
@@ -467,10 +461,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
    */
   const sessionsUnknown: string[] = [];
   const unknownUpgrade: string[] = [];
-  let psPrune = false;
-  let psKill = false;
-  let stopPid: number | undefined;
-  let stopAll = false;
   const passThrough: string[] = [];
   let index = 0;
 
@@ -531,15 +521,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         upgradeTarget = arg;
         continue;
       }
-      // ★ A bare number after `stop` is the PID. It has to be claimed HERE, beside `upgrade`:
-      // the later `bridgeCommand === 'stop'` block sits AFTER the bare-word rule, so a pid
-      // (a bare word, not a flag) never reached it and `stop 12345` fell through to the
-      // directory rule — measured: the command refused with "2 bridge processes are running",
-      // the same answer as no argument at all.
-      if (bridgeCommand === 'stop' && /^\d+$/.test(arg) && stopPid === undefined) {
-        stopPid = Number(arg);
-        continue;
-      }
       // The FIRST bare word chooses the mode. A subcommand is native opencode:
       // NO bridge, NO TUI, and every later word is the subcommand's own
       // argument (`opencode session ls`, `opencode api POST …`) — never a
@@ -547,21 +528,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       // corrupt. Everything before `--` forwards untouched.
       if (!sawFirstBare) {
         sawFirstBare = true;
-        // A bridge-owned subcommand: `ps` lists the bridges this tool started.
-        // opencode has no `ps`, so claiming the word cannot shadow its CLI.
-        if (arg === 'ps' || arg === 'daemons') {
-          bridgeCommand = 'ps';
-          lastWasForwardedFlag = false;
-          continue;
-        }
-        // ★ `stop` is ours: opencode has no such word, and stopping a bridge you started by hand
-        // is the one piece of housekeeping `ps` alone left to `kill <pid>`. Accepts a pid, `--all`,
-        // and nothing at all (stop the only live bridge, refuse when there are several).
-        if (arg === 'stop') {
-          bridgeCommand = 'stop';
-          lastWasForwardedFlag = false;
-          continue;
-        }
         // `sessions` and `ls` are ours too: opencode has both words (`opencode session`),
         // so `ls` only claims the slot when nothing has been parsed as native — the
         // `OPENCODE_SUBCOMMANDS` check below still wins for the bare `opencode` words.
@@ -656,22 +622,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
       continue;
     }
-    if (bridgeCommand === 'stop') {
-      if (arg === '--all') {
-        stopAll = true;
-        continue;
-      }
-      if (/^\d+$/.test(arg) && stopPid === undefined) {
-        stopPid = Number(arg);
-        continue;
-      }
-    }
-    if (bridgeCommand === 'ps' && (arg === '--json' || arg === '--prune' || arg === '--kill')) {
-      if (arg === '--json') psJson = true;
-      if (arg === '--prune') psPrune = true;
-      if (arg === '--kill') psKill = true;
-      continue;
-    }
     if (arg === '--no-tui') {
       launch = false;
       continue;
@@ -760,7 +710,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     nativeCommand,
     nativeSubcommand,
     bridgeCommand,
-    psJson,
     sessionsJson,
     sessionsLimit,
     sessionsOffset,
@@ -774,10 +723,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(upgradeTarget ? { upgradeTarget } : {}),
     unknownUpgrade,
     ...(sessionsWidth ? { sessionsWidth } : {}),
-    psPrune,
-    psKill,
-    stopPid,
-    stopAll,
     agentCommand,
     agentArgs,
     launch,
@@ -959,8 +904,6 @@ export function printHelp(): void {
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
         ['sessions', 'History: conversations this tool remembers, newest first'],
-        ['ps', 'Now: bridge processes running right now (pid, port, age); --prune forgets dead ones'],
-        ['stop', 'Stop a bridge started with --bridge-port (SIGTERM; its agent dies with it)'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
@@ -1652,72 +1595,6 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
   process.exitCode = await runUpgrade(plan, (line) => process.stdout.write(`${line}\n`));
 }
 
-/**
- * `oc-acp-client stop [pid | --all]`
- *
- * The bridge started with `--no-tui` serves whoever connects, so it has no idea when the desktop
- * goes away — stopping it is the user's job, and before this the only way was `ps` plus `kill`. The
- * default (no argument) stops the only LIVE bridge and refuses when several are running, because
- * guessing which one somebody meant is how the wrong agent gets killed.
- *
- * ★ SIGTERM, never SIGKILL: the bridge's own shutdown closes the server, unregisters the record and
- * kills the agent it spawned. A SIGKILL leaves the agent orphaned with `ppid=1`, holding the
- * workspace lock the next `session/load` needs.
- *
- * ★ The record is a FILE, and a pid can be reused after a reboot. `isAlive` only answers whether
- * the number is in use; a pid that is alive but whose record was written before this process
- * started is still worth signalling — the alternative (never stopping anything) is worse than
- * occasionally signalling a reused pid, and `ps` prints the agent and directory so a wrong target
- * is visible before it is sent.
- */
-function runStopCommand(args: ParsedArgs): void {
-  const entries = listDaemons();
-  const alive = entries.filter((entry) => entry.alive);
-  const explicitPid = args.stopPid;
-
-  if (explicitPid !== undefined) {
-    const target = entries.find((entry) => entry.record.pid === explicitPid);
-    if (!target) {
-      process.stderr.write(`  no bridge process has pid ${explicitPid} (see \`oc-acp-client ps\`)\n`);
-      process.exitCode = 1;
-      return;
-    }
-    if (!target.alive) {
-      process.stdout.write(`  pid ${explicitPid} is not running any more; forgetting its record\n`);
-      pruneDaemons();
-      return;
-    }
-    signalOne(target.record.pid);
-    return;
-  }
-
-  if (args.stopAll) {
-    if (alive.length === 0) {
-      process.stdout.write('  no bridge processes are running\n');
-      return;
-    }
-    for (const entry of alive) signalOne(entry.record.pid);
-    return;
-  }
-
-  if (alive.length === 0) {
-    process.stdout.write('  no bridge processes are running\n');
-    return;
-  }
-  if (alive.length > 1) {
-    process.stderr.write(
-      `  ${alive.length} bridge processes are running; name one by pid or pass --all:\n`,
-    );
-    for (const entry of alive) {
-      process.stderr.write(
-        `    ${entry.record.pid}  ${entry.record.url ?? ''}  ${entry.record.directory ?? ''}\n`,
-      );
-    }
-    process.exitCode = 1;
-    return;
-  }
-  signalOne(alive[0]!.record.pid);
-}
 
 /** Send SIGTERM to one bridge and wait briefly for it to go, so the next command sees the truth. */
 function signalOne(pid: number): void {
@@ -1747,65 +1624,6 @@ function signalOne(pid: number): void {
   process.stdout.write(`  (the agent it spawned dies with it; SIGKILL would orphan the agent)\n`);
 }
 
-function runPsCommand(args: ParsedArgs): void {
-  const entries = listDaemons();
-  const alive = entries.filter((entry) => entry.alive);
-  const stale = entries.filter((entry) => !entry.alive);
-
-  if (args.psKill) {
-    for (const entry of alive) {
-      try {
-        process.kill(entry.record.pid, 'SIGTERM');
-        process.stdout.write(`  sent SIGTERM to ${entry.record.pid}\n`);
-      } catch (err) {
-        process.stdout.write(`  could not signal ${entry.record.pid}: ${String(err)}\n`);
-      }
-    }
-  }
-
-  if (args.psJson) {
-    process.stdout.write(
-      `${JSON.stringify(
-        {
-          daemons: entries.map((entry) => ({ ...entry.record, alive: entry.alive })),
-          alive: alive.length,
-          stale: stale.length,
-        },
-        undefined,
-        2,
-      )}\n`,
-    );
-  } else if (entries.length === 0) {
-    process.stdout.write('  no bridge processes recorded.\n');
-  } else {
-    const header = ['PID', 'STATE', 'AGE', 'AGENT', 'DIRECTORY', 'URL'];
-    const rows = entries.map((entry) => [
-      String(entry.record.pid),
-      entry.alive ? 'alive' : 'stale',
-      formatAge(entry.record.startedAt),
-      [entry.record.agent, ...(entry.record.agentArgs ?? [])].join(' '),
-      entry.record.directory,
-      entry.record.url,
-    ]);
-    const widths = header.map((title, index) =>
-      Math.max(title.length, ...rows.map((row) => (row[index] ?? '').length)),
-    );
-    const render = (row: string[]): string =>
-      '  ' + row.map((cell, index) => (cell ?? '').padEnd(widths[index]!)).join('  ').trimEnd();
-    process.stdout.write(`${render(header)}\n`);
-    for (const row of rows) process.stdout.write(`${render(row)}\n`);
-    process.stdout.write(
-      `\n  ${alive.length} alive, ${stale.length} stale` +
-        (stale.length > 0 ? ' (--prune forgets stale records)' : '') +
-        '\n',
-    );
-  }
-
-  if (args.psPrune) {
-    const removed = pruneDaemons();
-    process.stdout.write(`  pruned ${removed} stale record(s)\n`);
-  }
-}
 
 /**
  * Fix the TUI's exit epilogue so the `Continue` line resumes THIS product.
@@ -2043,14 +1861,6 @@ async function main(): Promise<void> {
   }
   if (args.bridgeCommand === 'sessions') {
     runSessionsCommand(args);
-    return;
-  }
-  if (args.bridgeCommand === 'ps') {
-    runPsCommand(args);
-    return;
-  }
-  if (args.bridgeCommand === 'stop') {
-    runStopCommand(args);
     return;
   }
 
