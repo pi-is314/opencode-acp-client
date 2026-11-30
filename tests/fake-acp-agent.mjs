@@ -24,6 +24,9 @@
  *   FAKE_ACP_CALLBACK=fs/read_text_file   call back into the client
  *   FAKE_ACP_MODELS=1                session/new advertises a `model` config option
  *   FAKE_ACP_MODES=1                 session/new advertises a `mode` config option (`default|accept-edits|auto|plan`)
+ *   FAKE_ACP_LEGACY_MODES=1          session/new advertises ACP v1 `modes` only (`code|architect|ask`)
+ *   FAKE_ACP_LEGACY_MODES=both       ...and ALSO a `category: "mode"` config option, which is what
+ *                                    qwen 0.26.7 really sends. The two agree on the ids.
  *   FAKE_ACP_LEGACY_MODES=1          session/new/load/resume advertise ACP `modes` (`code|architect|ask`) + `session/set_mode`
  *   FAKE_ACP_MODE_IN_REPLY=1         include `[mode=<current>]` in prompt replies
  *   FAKE_ACP_MODE_UPDATE=<mode>      emit a `config_option_update` moving mode during a prompt
@@ -240,6 +243,15 @@ function defaultModeValue() {
 }
 
 function legacyModesState(currentModeId = defaultModeValue()) {
+  // `both` mirrors qwen 0.26.7: the SAME modes appear as a `category: "mode"` config option and
+  // as ACP v1 `modes.availableModes`, with identical ids. Measured on qwen: the config-option
+  // spelling of a switch is never answered, while `session/set_mode` is.
+  if (process.env.FAKE_ACP_LEGACY_MODES === 'both') {
+    return {
+      currentModeId: currentModeId === 'code' ? 'default' : currentModeId,
+      availableModes: VALID_MODES.map((id) => ({ id, name: id })),
+    };
+  }
   return {
     currentModeId,
     availableModes: [
@@ -287,7 +299,7 @@ function configOptionsFor(sessionId, overrides = {}) {
     list.push(modelOption(model))
     if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption())
   }
-  if (process.env.FAKE_ACP_MODES === '1') {
+  if (process.env.FAKE_ACP_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both') {
     list.push(modeOption(mode))
   }
   return list
@@ -1073,7 +1085,9 @@ async function onMessage(msg) {
             }
           : undefined
       const standardModes =
-        process.env.FAKE_ACP_LEGACY_MODES === '1' ? legacyModesState(defaultModeValue()) : undefined
+        process.env.FAKE_ACP_LEGACY_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both'
+          ? legacyModesState(defaultModeValue())
+          : undefined
       respond(msg.id, {
         sessionId,
         ...(configOptions ? { configOptions } : {}),
@@ -1088,8 +1102,12 @@ async function onMessage(msg) {
         return
       }
       const value = msg.params?.modeId
-      if (typeof value !== 'string' || !VALID_LEGACY_MODES.includes(value)) {
-        respondError(msg.id, -32602, `Invalid params: modeId must be one of ${VALID_LEGACY_MODES.join(', ')}`)
+      // `both` advertises the config option's ids through `modes` as well, so those are the ones a
+      // client will send back (qwen does the same: one id space, two surfaces).
+      const accepted =
+        process.env.FAKE_ACP_LEGACY_MODES === 'both' ? VALID_MODES : VALID_LEGACY_MODES
+      if (typeof value !== 'string' || !accepted.includes(value)) {
+        respondError(msg.id, -32602, `Invalid params: modeId must be one of ${accepted.join(', ')}`)
         return
       }
       const session = sessions.get(msg.params?.sessionId)
@@ -1132,6 +1150,14 @@ async function onMessage(msg) {
         // 204 (measured with dsh: the TUI showed the picked model, the session kept the old
         // one, and the only trace was a log line).
         respondError(msg.id, -32602, 'Invalid params: model switch refused by the fixture')
+        return
+      }
+      if (process.env.FAKE_ACP_MODE_CONFIG_UNANSWERED === '1' && msg.params?.configId === 'mode') {
+        // ★ qwen 0.26.7, measured: it advertises `{category: "mode", id: "mode"}` AND `modes`, but
+        // NEVER answers `session/set_config_option` for that id — no result, no error. The request
+        // hangs, `session/prompt` is never sent, and the turn produces nothing at all. A client
+        // that offers the mode through the config option therefore looks frozen while the agent
+        // sits waiting. Answering nothing is the whole point of this switch.
         return
       }
       // ★ The effort option (`FAKE_ACP_EFFORT=1`) is a separate config id; accept only the

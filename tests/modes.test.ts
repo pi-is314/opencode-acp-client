@@ -324,6 +324,55 @@ describe('POST /api/session/:id/agent mode switching', () => {
   });
 });
 
+describe('an agent that advertises modes BOTH ways (qwen 0.26.7)', () => {
+  // ★ Measured on qwen 0.26.7: `session/new` answers
+  //     modes: { currentModeId: "auto", availableModes: [plan, default, auto-edit, auto, yolo] }
+  //   AND a config option `{ category: "mode", id: "mode" }`.
+  // The bridge used to discard `modes` the moment it saw that config option, so a switch went out
+  // as `session/set_config_option { configId: "mode" }` — which qwen NEVER answers. The request
+  // hung, `session/prompt` was never sent, and the turn produced no messages at all: on screen the
+  // user picked a mode and the session froze.
+  const both = { FAKE_ACP_MODELS: '1', FAKE_ACP_LEGACY_MODES: 'both' } as const;
+
+  it('lists the modes once, not twice', async () => {
+    const { url } = await start({ ...both });
+    const listResp = await fetch(`${url}/api/agent`);
+    expect(listResp.status).toBe(200);
+    const body = (await listResp.json()) as { data: Array<{ id: string }> };
+    // One entry per mode: the config option and `modes` describe the same five agents, and a
+    // picker with each of them twice is its own bug.
+    expect(body.data.map((entry) => entry.id)).toEqual([
+      'default',
+      'accept-edits',
+      'auto',
+      'plan',
+    ]);
+  });
+
+  it('switches through session/set_mode, so a config option the agent never answers cannot hang it', async () => {
+    // The fixture is told to swallow `set_config_option` for `mode`, exactly as qwen does. If the
+    // bridge still prefers the config option, this call never returns and the test times out —
+    // which is the failure the user reported, reproduced deterministically.
+    const { url } = await start({
+      ...both,
+      FAKE_ACP_MODE_CONFIG_UNANSWERED: '1',
+      FAKE_ACP_MODE_IN_REPLY: '1',
+    });
+    const sessionId = await createSession(url);
+
+    const switchResp = await fetch(`${url}/api/session/${sessionId}/agent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'plan' }),
+    });
+    expect(switchResp.status).toBe(204);
+
+    // The switch really reached the agent: the next turn reports the mode it is in.
+    const reply = await promptAndWaitReply(url, sessionId, 'did the mode take?');
+    expect(reply).toContain('[mode=plan]');
+  });
+});
+
 describe('agent-driven config_option_update for mode', () => {
   it('updates session.agent and emits session.agent.selected without writing sticky mode', async () => {
     const { url, mapPath } = await start({

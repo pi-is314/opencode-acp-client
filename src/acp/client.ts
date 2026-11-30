@@ -430,15 +430,26 @@ export class AcpClient extends EventEmitter<AcpEvents> {
    */
   private noteStandardModes(sessionId: string, result: SessionNewResponse): void {
     const state = this.catalog(sessionId);
-    if (state.configOptions.some(isClientModeOption)) {
-      state.standardModes = undefined;
-      return;
-    }
     const modes = result.modes as StandardModeState | undefined;
     if (!modes) return;
+    // ★ Keep `standardModes` even when `configOptions` already carries a mode entry, and do NOT
+    // add a second synthesized option in that case — one entry in the picker is the whole point.
+    //
+    // Measured with qwen 0.26.7: its `session/new` answers BOTH `modes.availableModes`
+    // (`plan`/`default`/`auto-edit`/`auto`/`yolo`) and a `configOptions` entry
+    // `{description, category: "mode", id: "mode"}`. This code used to discard `standardModes` as
+    // soon as it saw that entry, so switching to `yolo` went out as
+    // `session/set_config_option {configId: "mode", value: "yolo"}` — which qwen **never answers**:
+    // the request hung forever, `session/prompt` was never sent, and the turn produced no messages
+    // at all. `session/set_mode` is the method qwen implements (`setSessionApprovalMode`).
+    //
+    // Keeping both lets `setMode` prefer the ACP-standard call and fall back to the config option,
+    // which is the order that works on both kinds of agent.
+    const alreadyHasMode = state.configOptions.some(isClientModeOption);
+    state.standardModes = modes;
+    if (alreadyHasMode) return;
     const synthesized = this.synthesizeModeOption(modes);
     if (!synthesized) return;
-    state.standardModes = modes;
     state.configOptions = [...state.configOptions, synthesized];
   }
   /** Any session on this connection advertised a catalog (pool-aware). */
@@ -689,15 +700,28 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       if (state.standardModels) state.standardModels.currentModelId = wanted;
       return state.configOptions;
     }
-    // Agents that expose ACP v1 `SessionModeState` without a `category: "mode"` config
-    // option expect `session/set_mode` instead of `session/set_config_option`.
+    // ★ `session/set_mode` wins whenever the agent advertises `modes`, EVEN IF it also carries a
+    // `category: "mode"` config option — measured against qwen 0.26.7, which offers both and
+    // answers only the ACP-standard call. It never replies to `set_config_option` for that entry,
+    // so the old ordering hung the request and the turn never started.
+    //
+    // The config option stays as the fallback for agents that advertise a mode entry WITHOUT
+    // `modes` (or whose `set_mode` errors), which is why the code below is unchanged.
     const standardModes =
-      state.standardModes ??
-      (state.configOptions.some(isClientModeOption) ? undefined : this.anyStandardModes());
+      state.standardModes ?? (this.anyStandardModes() as StandardModeState | undefined);
     if (configId === 'mode' && standardModes) {
-      await this.request('session/set_mode', { sessionId, modeId: value });
-      this.applyCurrentMode(sessionId, value);
-      return state.configOptions;
+      try {
+        await this.request('session/set_mode', { sessionId, modeId: value });
+        this.applyCurrentMode(sessionId, value);
+        return state.configOptions;
+      } catch (err) {
+        // Fall through to the config option rather than failing the switch outright: an agent may
+        // list `modes` and still only honour the config entry (the mirror image of qwen).
+        this.emit(
+          'log',
+          `[acp] session/set_mode '${value}' refused (${err instanceof Error ? err.message : String(err)}); trying the config option`,
+        );
+      }
     }
     // `value` goes on the wire as a bare string, NOT as the `{type:"id", value}`
     // envelope the ACP SDK types declare. the backend validates the envelope away with
