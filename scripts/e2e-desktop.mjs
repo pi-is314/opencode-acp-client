@@ -70,8 +70,17 @@ const REPO = process.env.OPENCODE_REPO ?? join(process.env.HOME ?? '', 'PycharmP
 const DESKTOP_DIR = join(REPO, 'packages', 'desktop');
 const DEV_APP = join(DESKTOP_DIR, 'node_modules', '.cache', 'opencode-dev');
 const DEBUG_PORT = Number(process.env.DESKTOP_DEBUG_PORT ?? 9222);
-/** A non-loopback address of this machine; the desktop treats such a server as remote. */
-const BRIDGE_HOST = process.env.BRIDGE_HOST ?? '<gateway>';
+/**
+ * A non-loopback address of this machine; the desktop treats such a server as remote.
+ * ★ No default: this used to hold one machine's LAN address, which is not this repository's
+ * business to publish and is wrong on every other host. `BRIDGE_HOST` is required; the harness
+ * says so rather than silently pretending the bridge is reachable.
+ */
+const BRIDGE_HOST = process.env.BRIDGE_HOST;
+if (!BRIDGE_HOST) {
+  console.error('e2e-desktop: set BRIDGE_HOST to a non-loopback address of this machine.');
+  process.exit(2);
+}
 
 let failed = 0;
 let passed = 0;
