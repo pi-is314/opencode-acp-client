@@ -171,8 +171,21 @@ and left `<main>` empty while every request it made answered 200. Hours went int
 browser (Edge, then Chrome), the launcher, the path separators, the directory and the DOM before the
 page's own request list gave it away in one line.
 
-The bridge now refuses a v1 helper at startup, with the version in the message. It cannot make a v1
-page speak v2, and a page that renders nothing looks exactly like a bridge bug.
+The bridge now refuses a v1 helper at startup, with the version in the message:
+
+```
+the web UI needs opencode v2, but /path/to/opencode is v1.19.6. Its page speaks the v1 API
+(no /api prefix) and this bridge serves v2, so the page would paint its chrome and show
+nothing. Install opencode v2 and point OPENCODE_BIN at it.
+```
+
+It cannot make a v1 page speak v2, and a page that renders nothing looks exactly like a bridge bug.
+
+★ **Where the check lives, and why there.** The TUI launch already refused a v1 (`launchClient`'s
+`version.supported` gate). `serve` itself never touches opencode — it only needs one when
+`--web-proxy` asks for a page — so that is the one remaining path, and it is now guarded too. A
+`serve` run with no `--web-proxy` still starts happily on a machine with no opencode at all, which is
+correct: nothing about it needs one.
 
 ### What that means for the Windows web-UI e2e
 
