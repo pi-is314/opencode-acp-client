@@ -356,6 +356,15 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
    ```
    **必须是空的。** 历史同样要问一遍（`git log -p -S'<pattern>'`）—— 提交信息也是仓库的一部分。
 
+   ★ **清洗历史时要查 `git log --all -p`，不要只查 `git log -S`。** 实测就在做这件事时踩到：
+   七个 pattern 里有四个，`git log -S'<pattern>'` 报 **0 个提交**，而它们其实还在 ——
+   因为 `-S` 数的是**出现次数有没有变**，不是字符串在不在。诚实的查法是
+   `git log --all -p | grep -ci`。
+
+   ★ **`git-filter-repo --replace-text` 只改文件内容，不碰提交信息** —— 后者要
+   `--replace-message`（或改写 `_tweak_commit`）。有三轮时间花在一个"怎么都去不掉"的
+   pattern 上，而它一直待在 commit subject 里。作者名/邮箱又是第三条通道，只有 `--mailmap` 管它。
+
 
 1. ★ **客户端 store 不处理 `session.updated`**：以前发的标题/改名事件**全是静默无效**的 ✗。
    真正生效的是 **`session.renamed`** `{sessionID, title}`。凡是"发了个事件但 UI 没反应"，先去那个 store

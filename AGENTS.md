@@ -396,6 +396,16 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
    **It must be empty.** Ask the same question of the history (`git log -p -S'<pattern>'`), because a
    commit message is part of the repository too.
 
+   ★ **When scrubbing a history, check `git log --all -p`, not `git log -S`.** Measured while doing
+   exactly this: `git log -S'<pattern>'` reported **0 commits** for four of the seven patterns that
+   were in fact present, because `-S` counts a change in the *number of occurrences*, not the
+   presence of the string. `grep -ci` over `git log --all -p` is the honest check.
+
+   ★ **`git-filter-repo --replace-text` rewrites file contents only.** Commit messages are untouched
+   by it — they need `--replace-message` (or a patched `_tweak_commit`). Three rounds were spent on
+   a pattern that "would not go away" while it was sitting in the commit subject the whole time.
+   Author names and emails are a third channel again, and only `--mailmap` touches those.
+
 
 1. ★ **The client's store does not handle `session.updated`**: the title/rename events we used to emit were **all silently no-ops** ✗.
    What actually works is **`session.renamed`** `{sessionID, title}`. Whenever "we emitted an event but the UI did not react", go and grep the
