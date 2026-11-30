@@ -114,7 +114,6 @@ import {
   agentBindingLabel,
   normalizeVariant,
   SessionMap,
-  sessionMapPath,
   type AgentBinding,
   type SessionMapModel,
 } from './session-map.js';
@@ -1531,7 +1530,7 @@ export class BridgeServer {
         // pre-release, a clean map is cheaper than a wrong one. Say exactly what to do.
         this.log(
           `[bridge] refusing to adopt '${sessionId}': its map entry predates the agent binding, ` +
-            `so which agent owns it is unknown. Delete that entry (or the whole map at ${sessionMapPath()}) ` +
+            `so which agent owns it is unknown. Delete that entry (or the whole map at ${this.sessionMap.path}) ` +
             `or open it with the agent that created it; answering 404`,
         );
         json({ error: 'session not found', sessionID: sessionId }, 404);

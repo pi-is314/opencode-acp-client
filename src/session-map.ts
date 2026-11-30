@@ -133,6 +133,8 @@ export function sessionMapPath(): string {
 }
 
 export class SessionMap {
+  /** Backing file path, pinned at construction so later env changes cannot redirect flushes across maps. */
+  readonly path = sessionMapPath();
   private data: SessionMapData | undefined;
   private tombstones = new Map<string, number>();
   private dirty = false;
@@ -186,11 +188,11 @@ export class SessionMap {
 
   private load(): SessionMapData {
     if (this.data) return this.data;
-    const read = this.readFromDisk(sessionMapPath());
+    const read = this.readFromDisk(this.path);
     this.data = read.data;
     this.tombstones = new Map(Object.entries(read.tombstones));
     if (Object.keys(this.data).length > 0) {
-      this.log(`[bridge] session map: ${Object.keys(this.data).length} remembered id(s) from ${sessionMapPath()}`);
+      this.log(`[bridge] session map: ${Object.keys(this.data).length} remembered id(s) from ${this.path}`);
     }
     return this.data;
   }
@@ -402,7 +404,7 @@ export class SessionMap {
   flush(): void {
     if (!this.dirty || !this.data) return;
     try {
-      const path = sessionMapPath();
+      const path = this.path;
       // Merge what other bridges wrote since this one loaded. The file is shared by
       // every running client, and writing our in-memory copy outright dropped their
       // new sessions — measured: a live tab disappeared from the map when another

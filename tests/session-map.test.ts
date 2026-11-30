@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -66,6 +66,24 @@ describe('the shared session map', () => {
     const disk = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { acpSessionId: string }>;
     expect(Object.keys(disk).sort()).toEqual(['ses_a', 'ses_b', 'ses_c']);
     expect(disk['ses_b']!.acpSessionId).toBe('agent-b');
+  });
+
+  it('keeps reading and flushing the path it was constructed with even if OPENCODE_ACP_CLIENT_SESSION_MAP changes', () => {
+    const otherPath = join(dir, 'other-sessions.json');
+    try {
+      process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+      const map = new SessionMap(() => {});
+      map.remember('ses_a', 'agent-a', '/a');
+
+      process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = otherPath;
+      map.flush();
+
+      expect(existsSync(otherPath)).toBe(false);
+      const disk = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { acpSessionId: string }>;
+      expect(disk['ses_a']?.acpSessionId).toBe('agent-a');
+    } finally {
+      rmSync(otherPath, { force: true });
+    }
   });
 });
 
