@@ -31,6 +31,14 @@ import { EVENT } from '../contract.js';
 import type { BridgeState, SessionRecord } from '../state.js';
 import { UPDATE, type SessionUpdate } from '../acp/types.js';
 import {
+  PATH_KEYS,
+  resolveToolMetadata,
+  synthesizeMetadataFiles,
+  valueByKeyName,
+  type MetadataFileSource,
+  type SynthesizeDiffOptions,
+} from './diffs.js';
+import {
   applyChildEvent,
   childCaption,
   isStillRunning,
@@ -99,6 +107,7 @@ export class AcpTranslator {
   private toolNames = new Map<string, string>();
   private toolInputs = new Map<string, unknown>();
   private readonly toolParts = new Map<string, string>();
+  private readonly toolFileSources = new Map<string, MetadataFileSource>();
   /**
    * Delegated runs per root session: the child's progress and the card that reports it.
    * Fed by `opencode/session/child_update`; see `applyChildUpdate`.
@@ -946,12 +955,7 @@ export class AcpTranslator {
     // exists).
     const raw = update['rawInput'];
     const previous = this.toolInputs.get(callId);
-    const merged =
-      raw === null || raw === undefined
-        ? previous
-        : typeof raw === 'object' && !Array.isArray(raw) && previous && typeof previous === 'object' && !Array.isArray(previous)
-          ? { ...(previous as Record<string, unknown>), ...(raw as Record<string, unknown>) }
-          : raw;
+    const merged = mergeToolInput(previous, raw);
     // ACP's `rawInput` is free-form ("Any JSON value is accepted"), and the ACP `kind` is
     // what names the category — but opencode's TUI renders a tool from ITS OWN input field
     // names (`input.path` for read/edit, `input.command` for execute). An agent that says
@@ -963,18 +967,6 @@ export class AcpTranslator {
     const normalized =
       merged === undefined ? undefined : withClientInputKey(merged, update['kind'], update['title']);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
-
-    // ★ The name is decided HERE, after the input is known, because the input is the most reliable
-    // signal an adapter gives us (see `inferToolName`). It is still fixed at first sighting: a later
-    // frame's title must never rename the row (`knownName`).
-    // ★ `merged`, NOT `normalized`: `withClientInputKey` has already added a `path`/`command` key by
-    // the time `normalized` exists, so inferring from it would read our own synthesised field as if
-    // the agent had sent it (`{n: 1}` became `read` that way, because the sanitising step gave it a
-    // `path`).
-    const name =
-      knownName ??
-      (looksLikeSubagent ? 'task' : inferToolName(reportedName, update['kind'], merged));
-    if (knownName === undefined) this.toolNames.set(callId, name);
 
     const partId = this.toolParts.get(callId);
     const existing = partId ? this.state.findPart(record, partId) : undefined;
@@ -999,10 +991,20 @@ export class AcpTranslator {
 
     // A `pending` frame whose input is obviously partial (`{}` or only `cwd`) is a
     // placeholder: opencode fills in the command/query with the next update. Creating
-    // the row now would freeze that placeholder into the TUI's card. Everything else
-    // creates immediately — including a pending tool with no input at all, which has
-    // nothing more to wait for.
+    // the row now (or locking `toolNames` on it) would freeze that placeholder into the TUI's card.
     if (!existing && status === 'pending' && isPartialToolInput(merged)) return;
+
+    // ★ The name is decided HERE, after the input is known and non-partial, because the input is
+    // the most reliable signal an adapter gives us (see `inferToolName`). It is still fixed at
+    // first non-partial sighting: a later frame's title must never rename the row (`knownName`).
+    // ★ `merged`, NOT `normalized`: `withClientInputKey` has already added a `path`/`command` key by
+    // the time `normalized` exists, so inferring from it would read our own synthesised field as if
+    // the agent had sent it (`{n: 1}` became `read` that way, because the sanitising step gave it a
+    // `path`).
+    const name =
+      knownName ??
+      (looksLikeSubagent ? 'task' : inferToolName(reportedName, update['kind'], merged, update['content']));
+    if (knownName === undefined) this.toolNames.set(callId, name);
 
     let id = partId;
     if (!id) {
@@ -1010,6 +1012,18 @@ export class AcpTranslator {
       id = this.state.newId('prt');
       this.toolParts.set(callId, id);
     }
+    const prevMetadata = existing?.type === 'tool' ? (existing.state.metadata ?? {}) : {};
+    const prevSource = this.toolFileSources.get(callId) ?? 0;
+    const resolvedMeta = resolveToolMetadata(update, prevMetadata, prevSource, {
+      toolName: name,
+      input: normalized,
+      directory: record.session.directory,
+    });
+    this.toolFileSources.set(callId, resolvedMeta.fileSource);
+    const mergedMetadata = {
+      ...resolvedMeta.metadata,
+      ...(this.childMeta.get(callId) ?? {}),
+    };
     const part: Part = {
       id,
       sessionID: record.session.id,
@@ -1019,22 +1033,18 @@ export class AcpTranslator {
       tool: name,
       state: {
         status,
-        input: merged,
+        input: normalized,
         output: existing?.type === 'tool' ? existing.state.output : undefined,
         // A result frame says whether the call produced output or failed. ACP's
         // `rawOutput.error` is the failure sentence; keeping it apart from `output` is
         // what lets a reloaded failed call render as a failure (see `toolState`).
         ...(status === 'completed' ? { ...pickOutput(update) } : {}),
         ...(status === 'error' ? { error: toolError(update) ?? toolOutput(update) ?? 'tool failed' } : {}),
-        // A delegated run's state rides on the card (`metadata.status` is what the client's
-        // `Background` badge reads). Stored here so the projection and a reload keep it:
-        // `session.tool.success` rewrites the row's metadata from `toolMetadata(update)`,
-        // which is `{}` for an ACP frame, so it would otherwise be wiped on completion.
-        metadata: {
-          ...toolMetadata(update),
-          ...(this.childMeta.get(callId) ?? {}),
-          ...(existing?.type === 'tool' ? (existing.state.metadata ?? {}) : {}),
-        },
+        // A delegated run's state or synthesized edit diff rides on the card
+        // (`metadata.status` for Background, `metadata.files` for `<Edit>`). Stored here
+        // and merged before `nextMetadata` so later frames that omit `rawInput`/`content`
+        // keep earlier diffs, while newer diffs or agent metadata still update them.
+        metadata: mergedMetadata,
         // The LATEST title, not the first: dsh's early frames carry a generic one
         // ("bash all commands") and the in_progress frame carries the real command.
         // Keeping the first froze the generic caption into the card and into the
@@ -1147,7 +1157,7 @@ export class AcpTranslator {
           assistantMessageID: messageId,
           id,
           executed: true,
-          metadata: { ...toolMetadata(update), ...(this.childMeta.get(String(update['toolCallId'] ?? '')) ?? {}) },
+          metadata: mergedMetadata,
           // `content` is REQUIRED here and must be non-empty (`Schema.NonEmptyArray`), so a tool
           // that produced nothing still gets one empty text entry instead of `[]`.
           content: [{ type: 'text', text: displayText(toolResult) ?? '' }],
@@ -1174,7 +1184,7 @@ export class AcpTranslator {
           // which is what a user saw on a failed tool card. `displayText` keeps a string as it
           // is and serialises anything else; the fallback only applies when there is nothing.
           error: { type: 'tool', message: toolError(update) ?? displayText(toolResult) ?? 'tool failed' },
-          metadata: toolMetadata(update),
+          metadata: mergedMetadata,
           ...toolFailedContent(part.type === 'tool' ? part.state.error : undefined),
         },
         location: this.location,
@@ -1240,14 +1250,20 @@ export function isPartialToolInput(input: unknown): boolean {
   return false;
 }
 
-/** `rawOutput.metadata` is where the agent puts `{exit, truncated, status}`. */
-export function toolMetadata(update: SessionUpdate): Record<string, unknown> {
+/** `rawOutput.metadata` plus synthesized `metadata.files` from ACP diffs or edit inputs. */
+export function toolMetadata(
+  update: SessionUpdate,
+  options?: Omit<SynthesizeDiffOptions, 'update'>,
+): Record<string, unknown> {
   const raw = update['rawOutput'];
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const meta = (raw as { metadata?: unknown }).metadata;
-    if (meta && typeof meta === 'object' && !Array.isArray(meta)) return meta as Record<string, unknown>;
-  }
-  return {};
+  const rawMeta =
+    raw && typeof raw === 'object' && !Array.isArray(raw) && (raw as { metadata?: unknown }).metadata &&
+    typeof (raw as { metadata?: unknown }).metadata === 'object' &&
+    !Array.isArray((raw as { metadata?: unknown }).metadata)
+      ? ((raw as { metadata: Record<string, unknown> }).metadata)
+      : {};
+  const files = synthesizeMetadataFiles({ update, ...options });
+  return files ? { ...rawMeta, files } : rawMeta;
 }
 
 /** `rawOutput.error` is the agent's own reason a tool failed. */
@@ -1307,15 +1323,52 @@ export function toolError(update: SessionUpdate): string | undefined {
 }
 
 /**
- * Add the input key the opencode TUI reads, using ACP's `kind` to decide which one.
+ * Argument names that ARE the value the client reads, compared without case.
+ *
+ * ACP says `rawInput` is "any JSON value" and gives `kind` as the display category, so an
+ * agent may name its arguments anything — `file_path`, `filePath`, `Path`. Case matters to
+ * the TUI, which reads exactly `input.path` / `input.content` / `input.offset` / `input.limit`
+ * / `input.command` (`packages/tui/src/routes/session/index.tsx`). Measured on `agy acp`
+ * (2026-11-29): `write_file` sends `{Path, Content}`, `edit_file` `{Path, Target, Replacement}`,
+ * `read_file` `{Path, StartLine, EndLine}`, `run_command` `{CommandLine}` — every one of them
+ * rendered an empty card (a Write card drew a single empty line numbered `1`).
+ */
+/** The whole new body of a write. Deliberately excludes `target`/`replacement`. */
+const CONTENT_KEYS = ['content', 'file_text', 'new_content', 'text', 'newtext', 'new_str'] as const;
+/** One half of an old/new edit pair: its presence means this is an EDIT, not a write. */
+const OLD_SIDE_KEYS = ['old_string', 'oldtext', 'old_str', 'target'] as const;
+const COMMAND_KEYS = ['command', 'commandline', 'cmd', 'script', 'shell'] as const;
+const START_LINE_KEYS = ['startline', 'start_line'] as const;
+const END_LINE_KEYS = ['endline', 'end_line'] as const;
+
+function hasStringByKeyName(record: Record<string, unknown>, names: readonly string[]): boolean {
+  return typeof valueByKeyName(record, names) === 'string';
+}
+
+function numberByKeyName(record: Record<string, unknown>, names: readonly string[]): number | undefined {
+  const value = valueByKeyName(record, names);
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Add the input keys the opencode TUI reads.
  *
  * ACP declares `rawInput` as "any JSON value" and gives `kind` as the display category, so
  * an agent may name its file argument anything. The TUI, meanwhile, renders `read`/`edit`
- * rows from `input.path` and a shell row from `input.command`. Without this bridge an agent
- * that follows the spec shows up as an empty "Reading file…" / "Preparing edit…" row, which
- * is exactly what a `{file_path}`-shaped agent produced (measured on v2.2.0).
+ * rows from `input.path`, a `write` body from `input.content`, a read range from
+ * `input.offset`/`input.limit`, and a shell row from `input.command`. Without this bridge
+ * an agent that follows the spec shows up as an empty "Reading file…" / "Preparing edit…"
+ * row, which is exactly what a `{file_path}`-shaped agent produced (measured on v2.2.0).
  *
- * Only ADDS keys; never overwrites what the agent sent, and never guesses without a `kind`.
+ * Two layers, most reliable first:
+ *   1. an argument NAMED like the client's field (`Path`, `CommandLine`, `StartLine`) —
+ *      its key already says what it is, so it works for a relative path and for a `kind`
+ *      the agent left as `other`;
+ *   2. the `kind`/`title` category plus the first value that looks like a path/command.
+ *
+ * Only ADDS keys; never overwrites what the agent sent, and never deletes the agent's own
+ * keys. An edit's old/new pair is NOT copied onto `content`: that is a snippet, not the
+ * file, and it belongs in `metadata.files` (see `translate/diffs.ts`).
  */
 export function withClientInputKey(input: unknown, kind: unknown, title: unknown): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
@@ -1323,15 +1376,33 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
   const k = typeof kind === 'string' ? kind.toLowerCase() : '';
   const t = typeof title === 'string' ? title.toLowerCase() : '';
   const wantsPath = ['read', 'edit', 'delete', 'move', 'write'].includes(k) || ['read', 'edit'].includes(t);
-  if (wantsPath && typeof record['path'] !== 'string') {
-    const path = firstPathLike(record);
-    if (path) return { ...record, path };
+  const added: Record<string, unknown> = {};
+
+  if (typeof record['path'] !== 'string') {
+    const named = valueByKeyName(record, PATH_KEYS);
+    const path = typeof named === 'string' && named.length > 0 ? named : wantsPath ? firstPathLike(record) : undefined;
+    if (path) added['path'] = path;
   }
-  if ((k === 'execute' || t === 'bash' || t === 'shell') && typeof record['command'] !== 'string') {
-    const command = firstCommand(record);
-    if (command) return { ...record, command };
+  if (typeof record['content'] !== 'string' && !hasStringByKeyName(record, OLD_SIDE_KEYS)) {
+    const content = valueByKeyName(record, CONTENT_KEYS);
+    if (typeof content === 'string') added['content'] = content;
   }
-  return input;
+  if (typeof record['command'] !== 'string') {
+    const named = valueByKeyName(record, COMMAND_KEYS);
+    const fromKey =
+      typeof named === 'string' && named.trim().length > 0 && !looksLikeJsonFragment(named) ? named : undefined;
+    const command =
+      fromKey ?? (k === 'execute' || t === 'bash' || t === 'shell' ? firstCommand(record) : undefined);
+    if (command) added['command'] = command;
+  }
+  // ACP's read range is `StartLine`/`EndLine`; the TUI draws `:offset-(offset+limit-1)`.
+  const start = numberByKeyName(record, START_LINE_KEYS);
+  const end = numberByKeyName(record, END_LINE_KEYS);
+  if (typeof record['offset'] !== 'number' && start !== undefined && start > 0) added['offset'] = start;
+  if (typeof record['limit'] !== 'number' && start !== undefined && end !== undefined && start > 0 && end >= start) {
+    added['limit'] = end - start + 1;
+  }
+  return Object.keys(added).length === 0 ? input : { ...record, ...added };
 }
 
 /**
@@ -1450,10 +1521,18 @@ const NATIVE_TOOL_NAMES = new Set([
  *   4. `kind`, the ACP category — only as a last resort, because it is the least specific
  *      (`dsh` sends `other` for everything, `codex-acp` sends `read` for a shell command).
  */
-export function inferToolName(reported: string, kind: unknown, input: unknown): string {
+export function hasDiffContent(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some(
+    (block) => block !== null && typeof block === 'object' && !Array.isArray(block) && (block as { type?: unknown }).type === 'diff',
+  );
+}
+
+export function inferToolName(reported: string, kind: unknown, input: unknown, content?: unknown): string {
   if (NATIVE_TOOL_NAMES.has(reported)) return reported;
 
-  const fromShape = toolNameFromInput(input);
+  const fromShape = toolNameFromInput(input, kind);
+  if (hasDiffContent(content) && fromShape !== 'write') return 'edit';
   if (fromShape) {
     // A name that contradicts the shape is usually the agent's own alias for the same act
     // (`WriteFile` with `{path, content}`); the shape wins because it is what runs.
@@ -1510,25 +1589,23 @@ export function inferToolName(reported: string, kind: unknown, input: unknown): 
 }
 
 /** The tool's category read off its argument names — the one signal that survives every adapter. */
-function toolNameFromInput(input: unknown): string | undefined {
+function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
-  const keys = new Set(Object.keys(input as Record<string, unknown>));
+  const keys = new Set(Object.keys(input as Record<string, unknown>).map((key) => key.toLowerCase()));
   const has = (...names: string[]): boolean => names.some((name) => keys.has(name));
+  const k = typeof kind === 'string' ? kind.toLowerCase() : '';
 
   // Shell first: a command field is unambiguous, whatever else travels with it.
-  if (has('command', 'cmd', 'script', 'shell', 'arguments', 'args')) {
-    // `arguments` is dsh's shell wrapper; `args` alone is usually an argv list for a tool.
-    if (has('command', 'cmd', 'script', 'shell') || keys.has('arguments')) return 'shell';
-  }
-  if (has('pattern') || has('regex', 'query', 'search')) {
-    return has('path', 'include') && !has('glob') ? 'grep' : 'grep';
-  }
-  if (has('glob') && !has('content', 'old_string', 'oldText', 'new_string', 'newText')) return 'list';
-  if (has('path', 'file_path', 'filePath', 'filename')) {
-    if (has('content', 'file_text', 'new_content', 'text', 'newText', 'new_str')) {
-      return has('old_string', 'oldText', 'old_str') ? 'edit' : 'write';
-    }
-    if (has('old_string', 'oldText', 'old_str', 'edits', 'patch')) return 'edit';
+  if (has(...COMMAND_KEYS, 'arguments')) return 'shell';
+  if (has('pattern', 'regex', 'query', 'search')) return 'grep';
+  if (has('glob') && !has(...CONTENT_KEYS, ...OLD_SIDE_KEYS, 'new_string')) return 'list';
+  if (has(...PATH_KEYS)) {
+    if (has(...OLD_SIDE_KEYS, 'edits', 'patch')) return 'edit';
+    if (has(...CONTENT_KEYS)) return 'write';
+    if (has(...START_LINE_KEYS, ...END_LINE_KEYS, 'offset', 'limit')) return 'read';
+    // A bare `{path}` with `kind: "edit"|"delete"|"move"` belongs to that edit/patch
+    // operation (often paired with ACP `diff` blocks in `content`), not a `read`.
+    if (k === 'edit' || k === 'delete' || k === 'move') return undefined;
     return 'read';
   }
   if (has('url', 'uri')) return 'webfetch';
@@ -1538,6 +1615,25 @@ function toolNameFromInput(input: unknown): string | undefined {
 const SUBAGENT_NAME = /^(subagents?|task|agent)$/i;
 /** `codex-acp` verb-prefixes its subagent activity instead of naming the tool. */
 const SUBAGENT_VERB_TITLE = /^(start|interact with|interrupt|complete) subagent\b/i;
+
+export function isSubagentToolName(reported: string): boolean {
+  return SUBAGENT_NAME.test(reported);
+}
+
+/** Merge an incoming ACP `rawInput` update with the prior snapshot for the same call. */
+export function mergeToolInput(previous: unknown, raw: unknown): unknown {
+  if (raw === null || raw === undefined) return previous;
+  if (
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    previous &&
+    typeof previous === 'object' &&
+    !Array.isArray(previous)
+  ) {
+    return { ...(previous as Record<string, unknown>), ...(raw as Record<string, unknown>) };
+  }
+  return raw;
+}
 
 export function toolOutput(update: SessionUpdate): string | undefined {
   // ★ Order and shape follow Zed, which is what the ecosystem is actually debugged

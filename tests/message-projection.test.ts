@@ -10,6 +10,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { projectMessage, specMessageId } from '../src/project.js';
+import { toSessionMessage } from '../src/server.js';
+import type { HistoryEntry } from '../src/acp-replay.js';
 import type { Message, Part, ToolPart } from '../src/contract.js';
 
 const message = (role: 'user' | 'assistant', extra: Partial<Message> = {}): Message => ({
@@ -167,5 +169,67 @@ describe('projectMessage', () => {
       context,
     );
     expect(failed.finish).toBe('error');
+  });
+
+  it('preserves synthesized metadata.files on projected edit tool parts', () => {
+    const files = [
+      {
+        type: 'update',
+        relativePath: 'src/a.ts',
+        filePath: '/repo/src/a.ts',
+        patch: '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b',
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    const editPart: ToolPart = {
+      ...tool({ status: 'completed', input: { path: '/repo/src/a.ts' }, output: '', metadata: { files }, time: { start: 1, end: 2 } }),
+      tool: 'edit',
+    };
+    const projected = projectMessage(message('assistant'), [editPart], context);
+    expect(projected.content?.[0]).toMatchObject({
+      type: 'tool',
+      name: 'edit',
+      metadata: { files },
+      state: { status: 'completed', metadata: { files } },
+    });
+  });
+
+  it('carries replayed metadata.files through toSessionMessage into both state and tool entry', () => {
+    const files = [
+      {
+        type: 'update',
+        relativePath: 'src/a.ts',
+        filePath: '/repo/src/a.ts',
+        patch: '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,1 @@\n-a\n+b',
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    const entry: HistoryEntry = {
+      id: 'rep_a_0',
+      role: 'assistant',
+      text: '',
+      created: 1000,
+      parts: [
+        {
+          kind: 'tool',
+          callId: 'c1',
+          name: 'edit',
+          input: { path: '/repo/src/a.ts' },
+          metadata: { files },
+          completed: true,
+          created: 1000,
+        },
+      ],
+    };
+    const projected = toSessionMessage(entry, { model: { providerID: 'fake', modelID: 'm1' } } as never);
+    const content = projected['content'] as Array<Record<string, unknown>>;
+    expect(content[0]).toMatchObject({
+      type: 'tool',
+      name: 'edit',
+      metadata: { files },
+      state: { status: 'completed', input: { path: '/repo/src/a.ts' }, metadata: { files } },
+    });
   });
 });

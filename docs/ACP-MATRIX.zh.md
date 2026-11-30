@@ -245,9 +245,14 @@ opencode v2 的 TUI 却按**它自己的**输入键来渲染：read/edit 行读 
 一个 agent 用 `kind: "read"` 回 `{file_path: …}` **完全合规范**，却仍会被渲染成空的
 `Preparing edit…` / `Reading file…` 行（在 v2.2.0 上对一个用 `file_path` 的 agent 实测过）。
 
-我们用 **kind** 桥接，绝不用某个 agent 的字段名：对 `read`/`edit`/`delete`/`move`/`write`，
-第一个像路径的值复制到 `path`；对 `execute`，第一个字符串复制到 `command`。
-agent 发来的键永不被覆盖，没有 `kind` 就什么都不猜。守卫测试：`tests/translate.test.ts`。
+我们分两层桥接（最可靠的在前），不针对任何特定 agent：
+1. 大小写无关地匹配直接标明用途的参数名（`Path`/`file_path` → `path`，非 edit 对时
+   `Content`/`file_text` → `content`，`CommandLine`/`cmd` → `command`，
+   `StartLine`/`EndLine` → `offset`/`limit`）——对相对路径和 `kind: "other"` 同样有效。
+2. 未命中命名参数时，再用 `kind`（`read`/`edit`/`delete`/`move`/`write`、`execute`）回落到
+   第一个像路径（`/`、`~/`、`./`）或非 JSON 的命令字符串的值。
+
+agent 发来的键永不被覆盖或删除；`kind` 为 `other` 时绝不从未识别的键名猜测。守卫测试：`tests/translate.test.ts`。
 
 ### 6.4 工具卡片认哪个名字
 

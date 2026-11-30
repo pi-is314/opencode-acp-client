@@ -250,3 +250,149 @@ describe('historyFromReplay and ACP message ids', () => {
     expect(entries.map((e) => [e.role, e.text])).toEqual([['user', 'q'], ['assistant', 'a']]);
   });
 });
+
+describe('historyFromReplay tool normalization and diff parity', () => {
+  it('infers tool names, normalizes PascalCase inputs, and never lets prose titles overwrite them', () => {
+    const entries = historyFromReplay(
+      [
+        u('tool_call', {
+          toolCallId: 'c-write',
+          title: 'File src/new.py',
+          kind: 'edit',
+          rawInput: { Path: '/repo/src/new.py', Content: 'print(1)\n', Overwrite: true },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-write',
+          title: 'File src/new.py',
+          status: 'completed',
+          rawOutput: {},
+        }),
+        u('tool_call', {
+          toolCallId: 'c-read',
+          title: 'File src/app.ts',
+          kind: 'read',
+          rawInput: { Path: '/repo/src/app.ts', StartLine: 10, EndLine: 29 },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-read',
+          title: 'File src/app.ts',
+          status: 'completed',
+        }),
+        u('tool_call', {
+          toolCallId: 'c-shell',
+          title: 'git status --short',
+          kind: 'execute',
+          rawInput: { CommandLine: 'git status --short' },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-shell',
+          title: 'git status --short',
+          status: 'completed',
+        }),
+      ],
+      { directory: '/repo' },
+    );
+
+    expect(entries).toHaveLength(1);
+    const tools = entries[0]!.tools!;
+    expect(tools[0]).toMatchObject({
+      callId: 'c-write',
+      name: 'write',
+      input: { path: '/repo/src/new.py', content: 'print(1)\n' },
+    });
+    expect(tools[1]).toMatchObject({
+      callId: 'c-read',
+      name: 'read',
+      input: { path: '/repo/src/app.ts', offset: 10, limit: 20 },
+    });
+    expect(tools[2]).toMatchObject({
+      callId: 'c-shell',
+      name: 'shell',
+      input: { command: 'git status --short' },
+    });
+  });
+
+  it('synthesizes metadata.files on replayed edit calls from rawInput and ACP diff blocks', () => {
+    const entries = historyFromReplay(
+      [
+        u('tool_call', {
+          toolCallId: 'c-edit',
+          title: 'File src/a.ts',
+          kind: 'edit',
+          rawInput: { Path: '/repo/src/a.ts', Target: 'const x = 1;', Replacement: 'const x = 2;' },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-edit',
+          title: 'File src/a.ts',
+          status: 'completed',
+          rawOutput: {},
+        }),
+        u('tool_call', {
+          toolCallId: 'c-diff',
+          title: 'File src/b.ts',
+          kind: 'edit',
+          rawInput: { path: '/repo/src/b.ts' },
+          content: [{ type: 'diff', path: '/repo/src/b.ts', oldText: 'a\n', newText: 'b\n' }],
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-diff',
+          title: 'File src/b.ts',
+          status: 'completed',
+        }),
+      ],
+      { directory: '/repo' },
+    );
+
+    const tools = entries[0]!.tools!;
+    expect(tools[0]!.name).toBe('edit');
+    expect((tools[0]!.metadata as { files?: Array<Record<string, unknown>> })?.files?.[0]).toMatchObject({
+      type: 'update',
+      relativePath: 'src/a.ts',
+      filePath: '/repo/src/a.ts',
+      additions: 1,
+      deletions: 1,
+    });
+    expect(tools[1]!.name).toBe('edit');
+    expect((tools[1]!.metadata as { files?: Array<Record<string, unknown>> })?.files?.[0]).toMatchObject({
+      type: 'update',
+      relativePath: 'src/b.ts',
+      filePath: '/repo/src/b.ts',
+      additions: 1,
+      deletions: 1,
+    });
+
+    const toolParts = entries[0]!.parts!.filter((p) => p.kind === 'tool');
+    expect((toolParts[0] as { metadata?: { files?: unknown[] } }).metadata?.files).toHaveLength(1);
+    expect((toolParts[1] as { metadata?: { files?: unknown[] } }).metadata?.files).toHaveLength(1);
+  });
+
+  it('refines replayed tool name when a diff block arrives on tool_call_update and keeps higher-priority files', () => {
+    const entries = historyFromReplay(
+      [
+        u('tool_call', {
+          toolCallId: 'c-late-diff',
+          title: 'File src/c.ts',
+          kind: 'other',
+          rawInput: { Path: '/repo/src/c.ts', Target: 'snippetOld', Replacement: 'snippetNew' },
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-late-diff',
+          title: 'File src/c.ts',
+          content: [{ type: 'diff', path: '/repo/src/c.ts', oldText: 'fullOld\n', newText: 'fullNew\n' }],
+        }),
+        u('tool_call_update', {
+          toolCallId: 'c-late-diff',
+          status: 'completed',
+          rawOutput: {},
+        }),
+      ],
+      { directory: '/repo' },
+    );
+
+    const tool = entries[0]!.tools![0]!;
+    expect(tool.name).toBe('edit');
+    const files = (tool.metadata as { files?: Array<{ patch: string }> })?.files;
+    expect(files?.[0]?.patch).toContain('fullNew');
+    expect(files?.[0]?.patch).not.toContain('snippetNew');
+  });
+});

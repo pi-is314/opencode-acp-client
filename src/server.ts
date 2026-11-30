@@ -5227,7 +5227,7 @@ export class BridgeServer {
               collecting = false;
               loadTranslator?.unmute();
             }
-            const entries = historyFromReplay(replay);
+            const entries = historyFromReplay(replay, { directory });
             record.history = entries.map((entry) =>
               toSessionMessage(entry, record, record.backendName ?? PLACEHOLDER_BACKEND, this.defaultModel()),
             );
@@ -5639,7 +5639,7 @@ function turnOutcome(
   return {};
 }
 
-function toSessionMessage(
+export function toSessionMessage(
   entry: HistoryEntry,
   record: SessionRecord,
   backendName = PLACEHOLDER_BACKEND,
@@ -5663,6 +5663,7 @@ function toSessionMessage(
     callId: string;
     name: string;
     input: unknown;
+    metadata?: Record<string, unknown>;
     completed: boolean;
     failed?: boolean;
     error?: string;
@@ -5673,6 +5674,7 @@ function toSessionMessage(
       tool.input && typeof tool.input === 'object' && !Array.isArray(tool.input)
         ? (tool.input as Record<string, unknown>)
         : {};
+    const metadata = tool.metadata ?? {};
     let state: Record<string, unknown>;
     if (tool.failed) {
       const message = tool.error ?? tool.output ?? 'tool failed';
@@ -5683,17 +5685,17 @@ function toSessionMessage(
         ...(tool.output === undefined || tool.output === message
           ? {}
           : { content: [{ type: 'text', text: tool.output }] }),
-        metadata: {},
+        metadata,
       };
     } else if (tool.completed) {
       state = {
         status: 'completed',
         input,
         content: [{ type: 'text', text: tool.output ?? '' }],
-        metadata: {},
+        metadata,
       };
     } else {
-      state = { status: 'running', input, metadata: {} };
+      state = { status: 'running', input, metadata };
     }
     return {
       // `state` is a discriminated union: a finished call carries its output as
@@ -5701,6 +5703,7 @@ function toSessionMessage(
       type: 'tool',
       id: tool.callId,
       name: tool.name,
+      ...(tool.metadata === undefined ? {} : { metadata: tool.metadata }),
       executed: true,
       state,
       time: {
