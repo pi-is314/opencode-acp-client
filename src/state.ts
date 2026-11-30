@@ -101,7 +101,13 @@ export interface SessionRecord {
    * client's assistant row carries one — the sidebar's context meter looks it up
    * by providerID/modelID and gives up without it.
    */
-  model?: { providerID: string; modelID: string };
+  model?: { providerID: string; modelID: string; variant?: string };
+  /**
+   * Transient reasoning variant requested on `POST /api/session` before
+   * `ensureAgent` finishes starting the ACP session, so startup reconciliation
+   * applies it once.
+   */
+  pendingVariant?: string;
   /**
    * Transient mode requested via `POST /api/session/:id/agent` while `ensureAgent`
    * is still starting the ACP session, so startup reconciliation applies it once.

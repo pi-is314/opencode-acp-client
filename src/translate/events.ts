@@ -349,7 +349,11 @@ export class AcpTranslator {
         agent: this.agentName,
         started: this.turnStartedAt.get(record.session.id) ?? Date.now(),
         model: record.model
-          ? { id: record.model.modelID, providerID: record.model.providerID }
+          ? {
+              id: record.model.modelID,
+              providerID: record.model.providerID,
+              ...(record.model.variant ? { variant: record.model.variant } : {}),
+            }
           : { id: 'unknown', providerID: 'acp' },
       },
       location: this.location,

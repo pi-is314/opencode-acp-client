@@ -50,6 +50,37 @@ function parseBinding(value: unknown): AgentBinding | undefined {
   return undefined;
 }
 
+export interface SessionMapModel {
+  providerID: string;
+  modelID: string;
+  variant?: string;
+}
+
+export function normalizeVariant(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'default') return undefined;
+  return trimmed;
+}
+
+function sameSessionMapModel(a: SessionMapModel | undefined, b: SessionMapModel | undefined): boolean {
+  return a?.providerID === b?.providerID && a?.modelID === b?.modelID && a?.variant === b?.variant;
+}
+
+function normalizeMapModel(value: unknown): SessionMapModel | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as { providerID?: unknown; modelID?: unknown; variant?: unknown };
+  if (typeof raw.providerID !== 'string' || !raw.providerID || typeof raw.modelID !== 'string' || !raw.modelID) {
+    return undefined;
+  }
+  const variant = normalizeVariant(raw.variant);
+  return {
+    providerID: raw.providerID,
+    modelID: raw.modelID,
+    ...(variant ? { variant } : {}),
+  };
+}
+
 export interface SessionMapEntry {
   acpSessionId: string;
   directory?: string;
@@ -57,6 +88,8 @@ export interface SessionMapEntry {
   title?: string;
   /** Sticky ACP mode id last selected by the user for this session. */
   mode?: string;
+  /** Sticky model & reasoning variant last selected for this session. */
+  model?: SessionMapModel;
   /**
    * The agent command that created the session. ACP has no notion of "which agent owns
    * this session", so without this the bridge would hand a remembered id to whatever
@@ -135,6 +168,9 @@ export class SessionMap {
               ...(typeof entry.directory === 'string' ? { directory: entry.directory } : {}),
               ...(typeof entry.title === 'string' && entry.title.trim() ? { title: entry.title } : {}),
               ...(typeof entry.mode === 'string' && entry.mode.trim() ? { mode: entry.mode } : {}),
+              ...(normalizeMapModel((entry as { model?: unknown }).model)
+                ? { model: normalizeMapModel((entry as { model?: unknown }).model) }
+                : {}),
               ...(parseBinding((entry as { agent?: unknown }).agent) ? { agent: parseBinding((entry as { agent?: unknown }).agent) } : {}),
               updatedAt,
             };
@@ -215,6 +251,20 @@ export class SessionMap {
     this.dirty = true;
   }
 
+  modelFor(visibleId: string): SessionMapModel | undefined {
+    return normalizeMapModel(this.load()[visibleId]?.model);
+  }
+
+  /** Remember a session's sticky model/variant without touching `updatedAt` (preserves `-c` recency). */
+  rememberModel(visibleId: string, model: SessionMapModel): void {
+    const existing = this.load()[visibleId];
+    if (!existing) return;
+    const normalized = normalizeMapModel(model);
+    if (!normalized || sameSessionMapModel(existing.model, normalized)) return;
+    existing.model = normalized;
+    this.dirty = true;
+  }
+
   /**
    * The agent binding that created a remembered session, when it was recorded. `undefined`
    * for entries written before the field existed — those keep the launching agent.
@@ -262,23 +312,27 @@ export class SessionMap {
     agent?: AgentBinding,
     used = false,
     mode?: string,
+    model?: SessionMapModel,
   ): void {
     const data = this.load();
     const existing = data[visibleId];
     const nextTitle = title?.trim() || existing?.title;
     const nextMode = mode?.trim() || existing?.mode;
+    const nextModel = normalizeMapModel(model ?? existing?.model);
     const nextAgent = agent || existing?.agent;
     const sameAgent =
       existing?.agent === nextAgent ||
       (existing?.agent !== undefined &&
         nextAgent !== undefined &&
         agentBindingLabel(existing.agent) === agentBindingLabel(nextAgent));
+    const sameModel = sameSessionMapModel(existing?.model, nextModel);
     if (
       existing &&
       existing.acpSessionId === acpSessionId &&
       existing.directory === directory &&
       existing.title === nextTitle &&
       existing.mode === nextMode &&
+      sameModel &&
       sameAgent
     ) {
       // Nothing to write but recency: a prompt still means "this is the conversation I am
@@ -296,6 +350,7 @@ export class SessionMap {
       ...(directory ? { directory } : {}),
       ...(nextTitle ? { title: nextTitle } : {}),
       ...(nextMode ? { mode: nextMode } : {}),
+      ...(nextModel ? { model: nextModel } : {}),
       ...(nextAgent ? { agent: nextAgent } : {}),
       // A NEW row has no earlier stamp to keep, so it takes one even for metadata: the cap
       // (`MAX_ENTRIES`, sorted by `updatedAt`) needs every row dated.
@@ -338,8 +393,9 @@ export class SessionMap {
     agent?: AgentBinding,
     used = false,
     mode?: string,
+    model?: SessionMapModel,
   ): void {
-    this.remember(visibleId, acpSessionId, directory, title, agent, used, mode);
+    this.remember(visibleId, acpSessionId, directory, title, agent, used, mode, model);
   }
 
   /** Write if anything changed. Failures are logged, never fatal: the map is an optimisation. */
