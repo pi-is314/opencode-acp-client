@@ -350,6 +350,21 @@ async function main() {
     ok('a headless browser is attached over CDP');
 
     await cdp.send('Page.enable');
+    // ★ Capture JavaScript errors from the very first script. The React error boundary renders
+    // "出了点问题" and swallows the cause, so `Runtime.exceptionThrown` alone stays empty — the
+    // `window.onerror` hook below records what the boundary caught.
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        window.__ocErrors = [];
+        window.addEventListener('error', (event) => {
+          window.__ocErrors.push(String(event.error?.stack || event.message || 'error'));
+        });
+        window.addEventListener('unhandledrejection', (event) => {
+          const reason = event.reason;
+          window.__ocErrors.push('unhandledrejection: ' + String(reason?.stack || reason));
+        });
+      `,
+    });
     // ★ Console output and uncaught exceptions were never captured, which is why four guesses at the
     // Windows failure were guesses. `OC_ACP_CLIENT_E2E_DEBUG=1` now prints both.
     const consoleLines = [];
@@ -588,6 +603,8 @@ async function main() {
         button.click();
         return 'clicked';
       `);
+      const pageErrors = await cdp.evaluate('return JSON.stringify(window.__ocErrors ?? [])');
+      console.log(`    [debug] page errors = ${String(pageErrors).slice(0, 1500)}`);
       if (detail === 'clicked') {
         await sleep(1500);
         const shown = await cdp.evaluate('return document.body.innerText.slice(0, 1200)');
