@@ -147,7 +147,7 @@ oc-acp-client -- npx -y @agentclientprotocol/codex-acp
 一模一样。
 
 Linux 上它同样需要 `~/.gemini/antigravity-cli/settings.json`（`modelProvider: "gemini"`），以及一个
-**真的提供 `/antigravity` 的 gateway** —— 那台 Linux 上的 `<gateway>`（端口 <gateway-port>）就是
+**真的提供 `/antigravity` 的 gateway** —— 那台 Linux 上的网关（同一端口）就是
 （`/v1/models` 与 `/antigravity` 都应答）。⚠️ 探错端口时 `/antigravity` 返回 404 而 `/v1/models`
 仍返回 200，看起来像「这代理没有 antigravity」，其实只是端口不对。
 
@@ -159,7 +159,7 @@ Linux 上它同样需要 `~/.gemini/antigravity-cli/settings.json`（`modelProvi
 `~/.pi/pi-acp/session-map.json` 重挂。
 
 用 `pnpm e2e:matrix --agents pi` 实测 —— **5 个 TUI 构建 × 3 平台，15/15 全 PASS**，每个细胞都
-报出真实目录 `<provider>/deepseek-v4-flash`（走内网代理），3 轮对话、历史完整：
+报出真实目录 `<provider>/<model>`（走内网代理），3 轮对话、历史完整：
 macOS 15.8.3、Debian 12、Windows 11。
 
 **有两个设置决定这个“通过”有没有意义。** 都在 `~/.pi/agent/settings.json`：
@@ -177,10 +177,10 @@ macOS 15.8.3、Debian 12、Windows 11。
   一个只看“有没有文本”的细胞会 **PASS**，同时引用了一堆没人问的路径；矩阵是**读了答案而不是
   数了答案**之后才发现的。
 - **`defaultProvider` 和 `defaultModel` 是两个字段。** `defaultModel` 是裸模型 id，不是
-  `provider/model`。写成 `"defaultModel": "<provider>/deepseek-v4-flash"` 时，ACP 的 `model`
+  `provider/model`。写成 `"defaultModel": "<provider>/<model>"` 时，ACP 的 `model`
   configOption 仍停在内置默认值（`anthropic/claude-opus-5-5`），于是在没有 Anthropic 凭据的
   机器上每个细胞都四秒内失败、既无文本也无工具调用 —— 而同一台机器上
-  `pi -p … --model <provider>/deepseek-v4-flash` 却是通的，这会让它看起来像适配器的 bug。
+  `pi -p … --model <provider>/<model>` 却是通的，这会让它看起来像适配器的 bug。
 
 provider 本身就是 `~/.pi/agent/models.json` 里一条普通的 OpenAI 兼容项：
 

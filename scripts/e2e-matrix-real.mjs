@@ -25,11 +25,10 @@
  * platforms: with the file PASS, without it BLOCKED. The alias does apply under ACP; an
  * earlier note claiming otherwise was wrong. See docs/AGENT-CAPABILITIES.md §2.6.
  *
- * The gateway PORT is per machine and the variable is therefore not defaulted here: macOS uses
- * <gateway-port>, the Linux box runs its gateway on <gateway-port> (`<gateway>`). Same path suffix, different
- * port — and a `curl` against the wrong one answers 404 on `/antigravity` while `/v1/models`
- * still says 200, which reads like "this proxy has no antigravity" when it is simply the wrong
- * port.
+ * The gateway PORT is per machine, so no default lives here: each host's gateway listens on a
+ * different port with the same path suffix. A `curl` against the wrong one answers 404 on
+ * `/antigravity` while `/v1/models` still says 200, which reads like "this proxy has no
+ * antigravity" when it is simply the wrong port.
  *
  * Two measured traps, both recorded in LOCAL-SETUP.md and both fixed here rather than left as
  * "BLOCKED" cells that read like dead agents:
@@ -266,31 +265,40 @@ function discoverAgents() {
 /**
  * Credentials for the agents whose failures are about their own auth, not the bridge.
  *
- * ★ The default gateway is the LAN <provider> proxy this machine uses; `<key-env>` supplies the
- * key and `OAC_GATEWAY` overrides the host. Anything the caller already exported wins, so a run
- * against another gateway is a matter of exporting two variables.
+ * ★ Nothing private lives here. If the caller has already exported `GOOGLE_GEMINI_BASE_URL` /
+ * `GEMINI_API_KEY` / `COPILOT_PROVIDER_*`, those are inherited untouched and this function does
+ * nothing. The optional pair below exists so ONE export can serve all three agents on a machine
+ * that has a shared gateway:
  *
- * Measured before this: `agy`, `gemini` and `copilot` came back BLOCKED on every cell of every
- * platform — "Authentication required", "Gemini API key is missing", "Authentication required" —
- * which reads as three broken agents rather than three unconfigured ones.
+ *   ACP_E2E_GATEWAY=http://host:port        # a base URL; /antigravity and /v1 are appended
+ *   ACP_E2E_KEY=<token>                     # the token those agents authenticate with
+ *
+ * Measured before any of this existed: `agy`, `gemini` and `copilot` came back BLOCKED on every
+ * cell of every platform — "Authentication required", "Gemini API key is missing" — which reads as
+ * three broken agents rather than three unconfigured ones.
+ *
+ * ★ A green matrix therefore does NOT prove "a user who follows the docs gets this working" — it
+ * proves the BRIDGE works with these agents. To check the former, export nothing and watch those
+ * three go back to BLOCKED, which is the correct shape for an agent's own credential problem.
  */
 function agentCredentials() {
-  const key = process.env['<key-env>'];
-  if (!key) return {};
-  const gateway = process.env['OAC_GATEWAY'] ?? '<gateway>:<gateway-port>';
+  const rawGateway = process.env['ACP_E2E_GATEWAY'];
+  const key = process.env['ACP_E2E_KEY'];
+  if (!rawGateway || !key) return {};
+  const gateway = rawGateway.replace(/\/+$/, '');
   const set = (name, value) => (process.env[name] === undefined ? { [name]: value } : {});
   return {
-    // agy + gemini: `GOOGLE_GEMINI_BASE_URL` is the /antigravity route of the same proxy. Without it
-    // gemini-cli calls Google directly and answers 400 API_KEY_INVALID.
-    ...set('GOOGLE_GEMINI_BASE_URL', `http://${gateway}/antigravity`),
+    // agy + gemini: the `/antigravity` route. Without it gemini-cli calls Google directly and
+    // answers 400 API_KEY_INVALID.
+    ...set('GOOGLE_GEMINI_BASE_URL', `${gateway}/antigravity`),
     ...set('GEMINI_API_KEY', key),
     // copilot: the legacy `COPILOT_PROVIDER_*` environment (see `copilot help providers-env`), NOT
     // `~/.copilot/providers.json` — the file route answers "only Copilot Fusion mode is available on
     // your plan" on an account without individual-model access.
-    ...set('COPILOT_PROVIDER_BASE_URL', `http://${gateway}/v1`),
+    ...set('COPILOT_PROVIDER_BASE_URL', `${gateway}/v1`),
     ...set('COPILOT_PROVIDER_TYPE', 'openai'),
     ...set('COPILOT_PROVIDER_API_KEY', key),
-    ...set('COPILOT_MODEL', 'deepseek-flash'),
+    ...set('COPILOT_MODEL', process.env['ACP_E2E_MODEL'] ?? 'deepseek-flash'),
   };
 }
 

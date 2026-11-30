@@ -156,7 +156,7 @@ JSON frames into stdin at once therefore reproduces a failure that the bridge ne
 `session/new` only after the boot log appears answers `{"id":2}` exactly like macOS.
 
 On Linux it also needs `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) and a
-gateway that actually serves `/antigravity` — the Linux box's `<gateway>` on port <gateway-port> does
+gateway that actually serves `/antigravity` — the Linux box's gateway on the same port does
 (`/v1/models` and `/antigravity` both answer there; a probe against the wrong port returns 404 on
 `/antigravity` while `/v1/models` still says 200, which reads like "no antigravity here").
 
@@ -168,7 +168,7 @@ gateway that actually serves `/antigravity` — the Linux box's `<gateway>` on p
 sessions reattach through `~/.pi/pi-acp/session-map.json`.
 
 Measured with `pnpm e2e:matrix --agents pi` — **5 TUI builds × 3 platforms, 15/15 PASS**, every cell
-reporting the real catalog `<provider>/deepseek-v4-flash` through the LAN proxy, 3 turns, history
+reporting the real catalog `<provider>/<model>` through the LAN proxy, 3 turns, history
 intact: macOS 15.8.3, Debian 12, Windows 11.
 
 **Two settings decide whether a pass means anything.** Both live in `~/.pi/agent/settings.json`:
@@ -186,10 +186,10 @@ intact: macOS 15.8.3, Debian 12, Windows 11.
   `SKILL.md` paths. A cell graded on "did text arrive" therefore PASSES while quoting paths nobody
   asked for; the matrix only noticed once the answer was read rather than counted.
 - **`defaultProvider` and `defaultModel` are separate fields.** `defaultModel` is a bare model id,
-  not `provider/model`. Writing `"defaultModel": "<provider>/deepseek-v4-flash"` leaves the ACP
+  not `provider/model`. Writing `"defaultModel": "<provider>/<model>"` leaves the ACP
   `model` configOption at the bundled default (`anthropic/claude-opus-5-5`), so on a machine with
   no Anthropic credential every cell dies in four seconds with no text and no tool call — while
-  `pi -p … --model <provider>/deepseek-v4-flash` on the same box works, which makes it look like an
+  `pi -p … --model <provider>/<model>` on the same box works, which makes it look like an
   adapter bug.
 
 The provider itself is an ordinary OpenAI-compatible entry in `~/.pi/agent/models.json`:
@@ -202,7 +202,7 @@ The provider itself is an ordinary OpenAI-compatible entry in `~/.pi/agent/model
       "baseUrl": "http://<gateway>/v1",
       "api": "openai-completions",
       "apiKey": "<key>",
-      "models": [{ "id": "deepseek-v4-flash" }]
+      "models": [{ "id": "<model>" }]
     }
   }
 }
