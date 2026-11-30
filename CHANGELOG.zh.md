@@ -6,6 +6,72 @@
 [AGENTS.zh.md](AGENTS.zh.md) 与 [docs/](docs/) 里；这个文件只写给想知道「变了什么」的读者。
 
 ---
+---
+
+## v0.3.1
+
+### 重点
+
+#### 工具卡片真的显示出内容了
+
+写文件只显示一行空的 `1`；编辑只有标题没有 diff；读取丢了 `:start-end`；Shell 命令丢了
+`$ command` 那一行 —— 重启之后整段记录还会塌缩成纯文本行。这些全部修好了，针对的是会触发它们的
+agent：任何发送 PascalCase 参数键（`Path`、`Content`、`Target`、`Replacement` ……）或标准 ACP
+`diff` 块的 agent，也就是除 opencode 自己之外的大多数 agent（PR #8，[@poppyer9](https://github.com/poppyer9)）。
+
+#### 切模式不会再让会话卡死
+
+在 `qwen --acp` 上选 `yolo`（或任何模式）会让会话整个冻住。qwen 把模式**声明了两遍** —— ACP 的
+`modes` 和 opencode 形状的 `configOptions` 各一份 —— 而它对后者的
+`session/set_config_option` **从来不回应**。桥优先用了 config option，于是请求挂住，
+`session/prompt` 根本没发出去，那一轮什么也没有产生。
+
+现在只要 agent 声明了 `modes`，就走 `session/set_mode`，config option 保留为回退。对真实 agent
+实测：切到 `yolo` 后，**跑了 2 个工具调用，权限请求 0 次**。
+
+#### 开一次没用的客户端不再留下一个会话
+
+`oc-acp-client -- qwen --acp`，什么都不输入，Ctrl-C —— 然后 `oc-acp-client ls` 里躺着一条空会话。
+预热 agent（让模型列表在第一轮之前就就绪）会真的创建 ACP 会话，而它被当成了你开过的对话。
+
+现在 `ls` 会跳过**从未被输入过**的会话，判据是它本来就在记的时间戳：只有被接受的 prompt 才会推进。
+真正用过的会话照常显示。
+
+#### 推理强度变体跨重启保留
+
+`Ctrl+T` → `· max` 在 Home 界面还亮着，一发 prompt 就没了；重开会话又没了。现在这个变体跟着会话走，
+创建、切模型、重启都不丢（PR #11，[@poppyer9](https://github.com/poppyer9)）。
+
+#### 真实 agent 矩阵覆盖到 11 个
+
+`agy`、`gemini`、`copilot`、`qoder`、`kimi` 加了进来。**11 个 agent × 5 个 TUI 构建 × 3 个平台
+= 165 个细胞，0 失败。**
+
+### 其他修复
+
+- **模式列表**会把 agent 当前真正所在的模式排在第一个，并显示它的真实名称
+- **模型选择**读 agent 的 `currentModelId`，不再只看 config option
+- **工具名称**按 TUI 认识的名称渲染，从 agent 发来的内容推断（跨 7 个 agent 实测）
+- **`/api/project`** 带上 `sandboxes` —— 缺了它 TUI 自己的 `/open` 对话框会崩
+
+### 移除
+
+- **`ps` 和 `stop`** —— 它们是给常驻桥用的，那批工作在另一个分支发布
+- **`/api/project` 上的 `worktree` / `expanded` / `directory`** —— 桌面端专有的字段，已发布规范里没有
+
+### 文档
+
+- README 列出本仓**真正驱动过的 11 个 agent**，每个都带自己的主页链接
+- `docs/AGENT-CAPABILITIES.zh.md` 覆盖全部 11 个，每个都写了当初花时间才弄明白的细节
+- `docs/ROADMAP.zh.md` 记下 ACP 的 **HTTP transport** 是刻意不支持，并写清了原因
+
+### 已知限制
+
+- **`agy` 在 ACP 模式下无法指定模型。** 三条路都试过，没有一条可用，它跑在自己的默认模型上。
+- **矩阵不评判模型名** —— 一个细胞证明的是「三轮对话 + 历史完整」，不是「模型是指定的那个」。
+
+
+---
 
 ## v0.3.0
 
