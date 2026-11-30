@@ -148,20 +148,24 @@ keep the default `127.0.0.1` unless you know the network is trusted.
 
 ### The bridge runs in the background
 
-`oc-acp-client -- <agent>` starts the bridge as a **daemon** and points the TUI at it, so closing the
-terminal no longer drops a desktop or a browser that was connected to the same agent:
+`oc-acp-client -- <agent>` attaches the TUI to a **service** — one background process that serves
+each agent on its own port — so closing the terminal no longer drops a desktop or a browser that was
+connected to the same agent:
 
 ```bash
-oc-acp-client -- qwen --acp          # TUI + a daemon that outlives it
-oc-acp-client service status                     # what is running: supervisor, agents, URLs
-oc-acp-client service stop                   # stop that agent's daemon
-oc-acp-client service stop --all             # stop everything this machine runs
+oc-acp-client -- qwen --acp          # TUI + a service that outlives it
+oc-acp-client service status         # what is running: the service, each agent, their URLs
+oc-acp-client service stop           # stop the service and every agent inside it
 ```
 
-**`serve` is unchanged** — it still runs a server in the foreground, which is what scripts
-and systemd units expect. Use it when you want the bridge tied to one process.
+The shape is opencode's: one background server, `--standalone` for a private one, `serve` for a
+server in the foreground. The difference is `agents` — ACP is one connection per agent program, so
+this service answers on one port per agent instead of a single port.
 
-A second launch for the same agent attaches to the running daemon instead of starting another
+**`serve` is unchanged** — it still runs a server in the foreground, which is what scripts
+and systemd units expect. Use it, or `--standalone`, when you want the bridge tied to one process.
+
+A second launch for the same agent reuses the port it already has instead of starting another
 (~150 MB each). The agent is identified by the command you typed, resolved first, so `qwen --acp`
 and `/opt/homebrew/bin/qwen --acp` are one agent; `--name` settles the cases no rule can (a wrapper
 script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
@@ -177,7 +181,7 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | `serve` | be the bridge in the foreground (no TUI). Takes opencode's `--port` / `--hostname` / `--cors`; `serve` / `serve --hostname` still work as its old spellings |
 | `serve --port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
 | `--server <url>` | attach the TUI to a bridge that is already running |
-| `--standalone` | run a private bridge in this process, instead of the supervisor's |
+| `--standalone` | run a private bridge in this process, instead of the shared service |
 | `OPENCODE_ACP_CLIENT_LOG=<path>` | where the bridge log goes |
 | `$OPENCODE_BIN` | the opencode v2 binary |
 
@@ -197,7 +201,7 @@ script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 | Flag | What it does |
 |---|---|
 | `--server <url>` | attach the TUI to a bridge that is already running. It is probed first (one `/api/health`, 5 s) so a typo says `could not reach a bridge at …` instead of filling the screen with failures. A different opencode version is a **warning**, not a refusal — as in opencode. The password, if the bridge wants one, comes from `OPENCODE_PASSWORD`. |
-| `--standalone` | run a **private** bridge in this process instead of the supervisor's. It ends when the TUI does, and it never touches the shared one — so a machine already serving an agent is undisturbed. Refused together with `--server`. |
+| `--standalone` | run a **private** bridge in this process instead of the shared service's. It ends when the TUI does, and it never touches the shared one — so a machine already serving an agent is undisturbed. Refused together with `--server`. |
 
 Nothing else goes to the TUI: subcommands like `auth`, `plugin` and `upgrade` pass straight through
 to the opencode **binary** instead (see below).
@@ -208,15 +212,15 @@ to the opencode **binary** instead (see below).
 agent you attached); the rest (`auth`, `plugin`, `upgrade`, `debug`, …) pass straight through to
 opencode.
 
-Our own subcommands, all of them about the background supervisor:
+Our own subcommands, all of them about the background service:
 
 | Command | What it does |
 |---|---|
 | `serve` | the bridge in the foreground (what `serve` used to be) |
-| `service start` / `stop` / `status` | manage the supervisor that owns the daemons. `status` is where you see which agents are being served, and on what port |
-| `pair [-- <agent>]` | print the supervisor password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
+| `service start` / `stop` / `status` | manage the service that owns every agent's bridge. `status` is where you see which agents are being served, and on what port |
+| `pair [-- <agent>]` | print the service password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
 | `ps [-- <agent>]` | the bridges running right now |
-| `stop [<pid> \| --all]` | stop them (with a supervisor running, `stop` takes the whole tree) |
+| `stop [<pid> \| --all]` | stop them (with the service running, `stop` takes every bridge it owns) |
 | `session list [-- <agent>]` | the conversations this tool remembers (`session list` and `ls` are aliases) |
 | `upgrade` | update this package |
 

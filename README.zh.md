@@ -137,22 +137,24 @@ oc-acp-client service stop          # 停掉它（有多个时加 <pid> 或 --al
 
 ### 桥在后台运行
 
-`oc-acp-client -- <agent>` 会把桥起成一个 **daemon**，再让 TUI 连上去，所以关掉终端不会再断掉连
-着同一个 agent 的 desktop 或浏览器：
+`oc-acp-client -- <agent>` 会把 TUI 连到一个 **service** —— 一个后台进程，每个 agent 在它里面各占
+一个端口 —— 所以关掉终端不会再断掉连着同一个 agent 的 desktop 或浏览器：
 
 ```bash
-oc-acp-client -- qwen --acp          # TUI + 一个比它活得久的 daemon
-oc-acp-client service status                     # 在跑什么：supervisor、agent、URL
-oc-acp-client service stop                   # 停掉那个 agent 的 daemon
-oc-acp-client service stop --all             # 停掉这台机器上跑的一切
+oc-acp-client -- qwen --acp          # TUI + 一个比它活得久的 service
+oc-acp-client service status         # 在跑什么：service 本身、每个 agent、各自的 URL
+oc-acp-client service stop           # 停掉 service 和它里面的所有 agent
 ```
 
-**`serve` 没变** —— 它仍然在前台跑一个 server，这是脚本和 systemd 单元期待的。想要桥与某个
-进程同生共死时用它。
+形状和 opencode 一致：一个后台 server，`--standalone` 给一个私有的，`serve` 在前台跑 server。差别只
+在 `agents` —— ACP 是一个 agent 程序一条连接，所以这个 service 按 agent 各答一个端口，而不是只有一个。
 
-同一个 agent 的第二次启动会接上已在跑的 daemon，而不是再起一个（每个约 150 MB）。agent 由你敲的命
-令识别，但先做解析，所以 `qwen --acp` 和 `/opt/homebrew/bin/qwen --acp` 是同一个 agent；任何规则都
-判不了的情况（一个 wrapper 和它包住的程序）用 `--name`。详见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md)。
+**`serve` 没变** —— 它仍然在前台跑一个 server，这是脚本和 systemd 单元期待的。想让桥与某个进程同
+生共死时，用它或 `--standalone`。
+
+同一个 agent 的第二次启动会复用已有的端口，而不是再起一个（每个约 150 MB）。agent 由你敲的命令识别，
+但先做解析，所以 `qwen --acp` 和 `/opt/homebrew/bin/qwen --acp` 是同一个 agent；任何规则都判不了的
+情况（一个 wrapper 和它包住的程序）用 `--name`。详见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md)。
 
 ## 常用参数
 
@@ -165,7 +167,7 @@ oc-acp-client service stop --all             # 停掉这台机器上跑的一切
 | `serve` | 在前台当那个桥（无 TUI）。接受 opencode 的 `--port` / `--hostname` / `--cors`；`serve` / `serve --hostname` 仍是它的旧名字 |
 | `serve --port <n>` | 固定端口且不启动 TUI —— `serve` 的旧名字，仍然接受 |
 | `--server <url>` | 让 TUI 连一个已经在跑的桥 |
-| `--standalone` | 在本进程里跑私有桥，而不是 supervisor 的那个 |
+| `--standalone` | 在本进程里跑私有桥，而不是共享 service 的那个 |
 | `OPENCODE_ACP_CLIENT_LOG=<path>` | 桥日志位置 |
 | `$OPENCODE_BIN` | opencode v2 二进制路径 |
 
@@ -185,7 +187,7 @@ oc-acp-client service stop --all             # 停掉这台机器上跑的一切
 | 参数 | 做什么 |
 |---|---|
 | `--server <url>` | 让 TUI 连一个已经在跑的桥。连之前**先探测**（一次 `/api/health`，5 秒超时），所以拼错地址会说 `could not reach a bridge at …`，而不是让屏幕上全是失败请求。opencode 版本不同只**警告**、不拒绝 —— 和 opencode 一样。桥需要密码时从 `OPENCODE_PASSWORD` 取。 |
-| `--standalone` | 在**本进程**里跑一个**私有**桥，而不是 supervisor 的那个。TUI 退出它就结束，也绝不碰共享的那个 —— 所以一台机器上已经在服务的 agent 不受打扰。和 `--server` 同时给会被拒绝。 |
+| `--standalone` | 在**本进程**里跑一个**私有**桥，而不是共享 service 的那个。TUI 退出它就结束，也绝不碰共享 service —— 所以一台机器上已经在服务的 agent 不受打扰。和 `--server` 同时给会被拒绝。 |
 
 其余参数不转给 TUI：`auth`、`plugin`、`upgrade` 这类子命令是**原样直通给 opencode 可执行文件本身**（见下）。
 
@@ -194,15 +196,15 @@ oc-acp-client service stop --all             # 停掉这台机器上跑的一切
 **子命令**：`models` / `api` / `session` 走桥（答案属于你接的 agent），其余（`auth`、`plugin`、
 `upgrade`、`debug`…）原样直通给 opencode。
 
-本工具自己的子命令，全都围绕后台 supervisor：
+本工具自己的子命令，全都围绕后台 service：
 
 | 命令 | 做什么 |
 |---|---|
 | `serve` | 在前台当那个桥（就是原来的 `serve`）|
-| `service start` / `stop` / `status` | 管理拥有 daemon 的 supervisor。`status` 是唯一能看到「哪些 agent 在被服务、在哪个端口」的地方 |
-| `pair [-- <agent>]` | 打印 supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
+| `service start` / `stop` / `status` | 管理那个装着每个 agent 桥的 service。`status` 是唯一能看到「哪些 agent 在被服务、在哪个端口」的地方 |
+| `pair [-- <agent>]` | 打印 service 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
 | `ps [-- <agent>]` | 当前在跑的桥 |
-| `stop [<pid> \| --all]` | 停掉它们（有 supervisor 时，`stop` 收掉整棵树）|
+| `stop [<pid> \| --all]` | 停掉它们（有 service 时，`stop` 收掉它拥有的一切）|
 | `session list [-- <agent>]` | 本工具记得的会话（`session list`、`ls` 是别名）|
 | `upgrade` | 升级本包 |
 

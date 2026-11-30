@@ -59,13 +59,13 @@ opencode api / models / session / debug / auth / mcp / plugin / run / mini / sta
 | `opencode models` | `oc-acp-client models -- <agent>` | 已有 |
 | `opencode upgrade` | `oc-acp-client upgrade` | 已有 |
 | — | `oc-acp-client service status` / `stop` / `session list` | 我们独有（多 agent 才需要） |
-| — | `oc-acp-client daemon` / `supervisor` | 我们独有（内部命令） |
+| — | `oc-acp-client daemon` / `supervisor` | 我们独有（内部命令；`supervisor` 是 `service` 的旧拼写）|
 
 ### 2.2 三种 server 形态（对齐后）
 
 | 形态 | 命令 | 谁拥有 | 生命周期 |
 |---|---|---|---|
-| **后台 daemon**（默认） | `oc-acp-client -- <agent>` | supervisor | 常驻；supervisor 死则死（stdin 管道 EOF） |
+| **后台 service**（默认） | `oc-acp-client -- <agent>` | 全局 service（一个进程，每 agent 一个端口） | 常驻；service 死则它里面的桥一起死（没有子进程可遗留） |
 | **私有桥** | `--standalone -- <agent>` | **当前 TUI 进程** | **TUI 死则死** |
 | **前台桥** | `serve -- <agent>` | 当前进程 | Ctrl-C |
 
@@ -91,8 +91,8 @@ oc-acp-client pair [-- <agent>]
 oc-acp-client session list [-- <agent>]
 
 # ── 内部 ─────────────────────────────────────────────────
-oc-acp-client daemon -- <agent>           # supervisor 用
-oc-acp-client supervisor                  # 前台跑 supervisor
+oc-acp-client daemon -- <agent>           # service 不用它了：桥就在 service 进程里
+oc-acp-client supervisor                  # 前台跑 service（旧拼写）
 ```
 
 ---
@@ -145,9 +145,9 @@ oc-acp-client supervisor                  # 前台跑 supervisor
 |---|---|
 | `-s <id>` / `-c` | agent 由 session map 决定（**今天已经拒绝**，保持） |
 | `--server <url>` | 桥已绑定 agent |
-| `stop` | 按 pid / supervisor 操作 |
+| `stop` | 按 pid / service 操作 |
 | `upgrade` | 升级包本身 |
-| `supervisor` | 管理进程 |
+| `supervisor` | 管理进程（旧名字；实现已改名为 `service`）|
 
 ★ `session list` **不在这里** —— 它能过滤，见 §3.5。原先把它列进来是错的。
 
@@ -163,9 +163,9 @@ fixes the agent; use -- <agent> only to start a new session
 | 命令 | 不带 | 带 `-- <agent>` |
 |---|---|---|
 | **`ps`** | 列出全部 daemon | **只列那个 agent 的** |
-| **`pair`** | 打印 supervisor 的链接 + 密码 | **打印那个 agent 的 daemon 链接** |
+| **`pair`** | 打印 service 的链接 + 密码 | **打印那个 agent 的 bridge 链接** |
 
-★ `service status` **不接受** `-- <agent>`：它回答的是"supervisor 在不在、在服务谁"，那是全局
+★ `service status` **不接受** `-- <agent>`：它回答的是"service 在不在、在服务谁"，那是全局
 事实，过滤它只会藏掉刚好想看的那个。"哪个 agent 在跑"由 `ps -- <agent>` 回答。
 
 **过滤一律用 `-- <agent>`，不用裸名字参数** —— 和主命令一致，避免两套解析规则，也不会和
@@ -189,7 +189,7 @@ oc-acp-client session list -- kimi acp     # 只列 kimi 的会话
 oc-acp-client pair -- kimi acp             # 打印 kimi 那个 daemon 的链接
 ```
 
-`service status` **不接受** `-- <agent>`：它回答的是"supervisor 在不在、在服务谁"，那是全局事实，
+`service status` **不接受** `-- <agent>`：它回答的是"service 在不在、在服务谁"，那是全局事实，
 过滤它只会藏掉刚好想看的那个。
 
 ### 旧写法被删除
