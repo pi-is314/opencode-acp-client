@@ -4968,8 +4968,11 @@ describe('the project surfaces a client builds its sidebar from', () => {
     // directories the session map remembers — offering only the ones with a live session made the
     // desktop's project tree empty whenever it was remembering a different directory — so the
     // launch directory is no longer guaranteed to sort first.
+    // ★ Match on `canonical`: the published `Project` schema has no `directory`, and the list now
+    // answers exactly that schema (`id`, `canonical`, `sandboxes`, `time`). The location's inline
+    // project still REQUIRES `directory` — the two shapes differ on purpose, per the spec.
     const matching = projects.find(
-      (project) => canonicalPath(String(project['directory'])) === canonicalPath(dir),
+      (project) => canonicalPath(String(project['canonical'])) === canonicalPath(dir),
     );
     expect(matching).toBeDefined();
     expect(location.project?.id).toBe(matching!['id']);
