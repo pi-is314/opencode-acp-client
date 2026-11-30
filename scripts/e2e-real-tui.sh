@@ -1496,21 +1496,28 @@ if [ "$MODE" = "restore-turn" ]; then
   # amount of waiting brings up a dialog nobody asked for.
   #
   # So the retry is on the gesture, not on the clock: if the row is not on screen within a short
-  # window, open the list again. A genuinely absent row still fails, after `LIST_ATTEMPTS` tries.
-  local attempt row_seen=0
-  for attempt in 1 2 3 4; do
+  # window, open the list again. A genuinely absent row still fails after four gestures.
+  #
+  # ★ No `local` here: this block is at the top level of the script, not inside a function, and
+  # `local` outside one is a bash error that aborts the line — so the first version of this retry
+  # did nothing at all and the mode failed exactly as before, with the new evidence being a
+  # `local: can only be used in a function` line in the log. Plain variables, prefixed to stay out
+  # of the way of everything else the script sets.
+  retry_attempt=0
+  retry_row_seen=0
+  for retry_attempt in 1 2 3 4; do
     tmux send-keys -t "$CLIENT" C-x
     sleep 1
     tmux send-keys -t "$CLIENT" l
     if wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 25; then
-      row_seen=1
+      retry_row_seen=1
       break
     fi
     # Escape whatever half-open state this is in before trying the gesture again.
     tmux send-keys -t "$CLIENT" Escape
     sleep 1
   done
-  [ "$row_seen" = 1 ] || fail "the restarted bridge's session list did not offer $SID"
+  [ "$retry_row_seen" = 1 ] || fail "the restarted bridge's session list did not offer $SID"
   tmux send-keys -t "$CLIENT" Enter
   # The restored-transcript text is a *precondition helper*, not this mode's purpose. Under a
   # full gate (sustained tmux load from the eleven modes before this one) the client's
