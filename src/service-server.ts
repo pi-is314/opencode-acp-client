@@ -1,5 +1,6 @@
 import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { BridgeServer } from './server.js';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname } from 'node:path';
@@ -9,13 +10,13 @@ import { isAlive } from './daemons.js';
 import { resolveOpenCodeBinary } from './opencode-bin.js';
 import {
   agentEndpointFile,
-  registerSupervisor,
+  registerService,
   requestAgent,
-  supervisorDir,
-  unregisterSupervisor,
+  serviceDir,
+  unregisterService,
   type AgentEndpoint,
-  type SupervisorRecord,
-} from './supervisor.js';
+  type ServiceRecord,
+} from './service.js';
 
 /**
  * The supervisor's own loop: a small HTTP surface plus the children it owns.
@@ -29,7 +30,7 @@ import {
  * to that daemon directly. Keeping it that thin is what lets the daemons stay ordinary servers.
  */
 
-export interface SupervisorOptions {
+export interface ServiceOptions {
   readonly host: string;
   readonly port: number;
   readonly version: string;
@@ -40,9 +41,16 @@ export interface SupervisorOptions {
   readonly onLog?: (line: string) => void;
 }
 
+/**
+ * One agent's bridge, running INSIDE this service process.
+ *
+ * ★ It used to be a `spawn`ed `daemon` child with a stdin pipe as its death certificate. Now the
+ * service process is the whole tree — the same shape opencode's background server has — so the
+ * endpoint is ours to own directly: no pipe, no pid to reap, nothing to scan the process table for.
+ */
 interface ManagedAgent {
   identity: AgentIdentity;
-  child: ChildProcess;
+  bridge: BridgeServer;
   endpoint: AgentEndpoint;
 }
 
@@ -104,20 +112,24 @@ export function watchStdinLease(onClosed: () => void): () => void {
   };
 }
 
-export class Supervisor {
+export class Service {
   readonly #agents = new Map<string, ManagedAgent>();
   #server: http.Server | undefined;
   #helper: { child: ChildProcess; port: number } | undefined;
   #shuttingDown = false;
+  #guardsInstalled = false;
+  #agentForUncaught: string | undefined;
+  /** Everything `service.json` needs except `pid` and `agents`, which this fills in. */
+  #record: Omit<ServiceRecord, 'pid' | 'agents'> | undefined;
 
-  constructor(private readonly options: SupervisorOptions) {}
+  constructor(private readonly options: ServiceOptions) {}
 
   private log(line: string): void {
     this.options.onLog?.(line);
   }
 
   async listen(): Promise<{ host: string; port: number }> {
-    // ★ Every supervisor start passes through here — the client's `ensureSupervisor` and a hand-run
+    // ★ Every supervisor start passes through here — the client's `ensureService` and a hand-run
     // `oc-acp-client supervisor` alike — so the cleanup belongs here, not in the spawn path.
     //
     // Bridges left by an OLDER build hold their agent's backend, and a backend has one writer: a new
@@ -128,10 +140,10 @@ export class Supervisor {
     // Stopped rather than reported, because a version difference cannot be reconciled: the old
     // bridge does not know this codebase's fixes and will not learn them by waiting.
     await stopBridgesFromOtherVersions(this.options.version, this.options.onLog);
-    mkdirSync(supervisorDir(), { recursive: true });
+    mkdirSync(serviceDir(), { recursive: true });
     this.#server = http.createServer((request, response) => {
       void this.#handle(request, response).catch((error: unknown) => {
-        this.log(`[supervisor] request failed: ${String(error)}`);
+        this.log(`[service] request failed: ${String(error)}`);
         if (!response.headersSent) response.writeHead(500, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ error: String(error) }));
       });
@@ -140,14 +152,15 @@ export class Supervisor {
     const address = this.#server.address();
     const port = typeof address === 'object' && address ? address.port : this.options.port;
 
-    registerSupervisor({
+    this.#record = {
       host: this.options.host,
       port,
       startedAt: Date.now(),
       version: this.options.version,
       ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
-    });
-    this.log(`[supervisor] listening on http://${this.options.host}:${port}`);
+    };
+    registerService(this.#record);
+    this.log(`[service] listening on http://${this.options.host}:${port}`);
     return { host: this.options.host, port };
   }
 
@@ -261,102 +274,66 @@ export class Supervisor {
       startedAt: Date.now(),
     };
 
-    const child = spawn(
-      process.execPath,
-      [
-        process.argv[1] ?? '',
-        'daemon',
-        '--bridge-port', String(port),
-        // The daemon inherits the supervisor's password so a page and the desktop agree on one
-        // door, and so the helper it starts speaks the same one.
-        ...(this.options.webPassword ? ['--web-password', this.options.webPassword] : []),
-        ...(this.options.opencodeBinary ? ['--opencode-bin', this.options.opencodeBinary] : []),
-        '--agent-name', identity.name,
-        '--supervisor-port', String(this.options.port),
-        // ★ NOT `--session`: that flag means "the user-visible `ses_…` id" and is refused alongside
-        // `-- <agent>`, which this argv always carries — the daemon exited on that error and the
-        // supervisor timed out waiting for a port (measured: "never started answering").
-        //
-        // The daemon gets the AGENT's own id through a flag of its own instead. It is internal,
-        // never typed by a user, and carries exactly what `BridgeServer.resumeSession` wants.
-        ...(request.resume?.agentSessionId
-          ? ['--resume-agent-session', request.resume.agentSessionId]
-          : []),
-        // The daemon needs to know stdin is a lease rather than a terminal it should leave alone.
-        // An env var is the channel because argv is already crowded and this is not user-facing.
-        '--stdin-lease',
-        request.directory,
-        '--', identity.command, ...identity.args,
-      ],
-      // ★ `cwd` is the workspace, not the supervisor's own directory. Measured: without it the
-      //   daemon inherited the supervisor's cwd and `/api/info` reported the wrong workspace while
-      //   the endpoint record — written from the request — claimed the right one. Two answers that
-      //   disagree are worse than either being wrong.
-      {
-        cwd: request.directory,
-        detached: false,
-        // ★ stdin is a PIPE the supervisor holds open, and that is the child's death certificate:
-        // when this process dies — cleanly, by SIGKILL, by a closed terminal — the OS closes the
-        // write end, the daemon reads EOF, and it shuts itself down. opencode does exactly this
-        // (`--stdio`, `waitForStdinClose` in its server-process.ts), and it is the only mechanism
-        // found that works without a platform-specific service, administrator rights, or a poll.
-        //
-        // `detached: false` alone covers only a CLEAN parent exit; measured, a SIGKILLed supervisor
-        // left its daemons running, and an orphan holds the workspace lock that makes the next
-        // restore fail. The pipe closes on every kind of death, because the OS does it.
-        stdio: ['pipe', 'inherit', 'inherit'],
-      },
-    );
-    endpoint.pid = child.pid ?? 0;
-    if (!endpoint.pid) throw new Error(`could not start a daemon for ${identity.name}`);
+    // ★ In-process, not a child. The service IS the tree now (opencode's shape): one process
+    // holds one BridgeServer per agent, each on its own port, each with its own directory, state
+    // and session map.
+    //
+    // Measured before this change — two BridgeServers in one process, two ports, two directories:
+    // separate `location`, separate sessions, no reply cross-talk, and B's session list did not
+    // contain A's id until a request explicitly asked for it (the designed adoption path). So the
+    // isolation the old daemon-per-process model got from the OS is preserved by the objects
+    // themselves: `BridgeServer.state` is per instance and nothing reads `process.cwd()`.
+    const bridge = new BridgeServer({
+      command: identity.command,
+      args: identity.args,
+      directory: request.directory,
+      port,
+      host: this.options.host,
+      env: { ...process.env },
+      ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
+      ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
+      ...(request.resume?.agentSessionId
+        ? { resumeSession: request.resume.agentSessionId }
+        : {}),
+      ...(request.resume?.visibleSessionId
+        ? { resumeVisibleSessionId: request.resume.visibleSessionId }
+        : {}),
+      onLog: (line: string) => this.log(`[${identity.name}] ${line}`),
+    });
+    endpoint.pid = process.pid;
+    try {
+      await bridge.listen();
+    } catch (error) {
+      throw new Error(
+        `the bridge for ${identity.name} could not listen on port ${port}: ${String(error)}`,
+      );
+    }
 
     // ★ Advertise the endpoint so a client that knows only the agent's NAME can find it without
-    //   asking the supervisor again — `oc-acp-client ps` shows the name, and "attach to the daemon
+    //   asking the service again — `oc-acp-client ps` shows the name, and "attach to the daemon
     //   for `qwen`" is the natural next thing a person or a script wants to do.
     try {
       writeFileSync(endpointFile, `${JSON.stringify(endpoint, undefined, 2)}\n`);
     } catch (error) {
-      this.log(`[supervisor] could not write ${endpointFile}: ${String(error)}`);
+      this.log(`[service] could not write ${endpointFile}: ${String(error)}`);
     }
-    this.#agents.set(identity.name, { identity, child, endpoint });
-    child.on('exit', () => {
-      this.#agents.delete(identity.name);
-      // ★ Keep the file when WE are the ones going away. Its pid check already tells a client the
-      // daemon is gone; the port inside is what lets the next supervisor bring it back on the same
-      // port, which is what keeps an already-connected client working. A crash or a `stop <pid>`
-      // removes it, because then there is no "next run" to inform.
-      if (this.#shuttingDown) return;
-      try {
-        rmSync(endpointFile, { force: true });
-      } catch {
-        /* gone */
-      }
-    });
+    this.#agents.set(identity.name, { identity, bridge, endpoint });
+    this.#writeRecord();
 
-    // Wait for the daemon to answer before handing the URL to a client: a client that gets a port
-    // before the server is listening shows a connection error that is not its own fault.
-    const ready = await this.#waitForDaemon(endpoint);
-    if (!ready) {
-      child.kill('SIGTERM');
-      throw new Error(`the daemon for ${identity.name} never started answering on port ${port}`);
-    }
+    // ★ A bridge that throws asynchronously must not take the whole service with it.
+    //
+    // This is the price of merging the daemons into one process, and it is paid here. Before, the
+    // OS isolated them: a crash in qwen's daemon was a dead child and dsh never noticed. Now one
+    // `unhandledRejection` from any bridge would end the process and every other agent's session
+    // with it. The handler is scoped by name so the log says WHICH agent misbehaved, and it is
+    // installed once for the whole process (the guard below) because Node has no per-module hook.
+    this.#isolate(identity.name);
+
+
+    // No readiness poll: `await bridge.listen()` above only resolves once the socket is bound, so by
+    // the time we are here the port really answers. The old poll existed because the child's
+    // `listen()` happened in another process.
     return endpoint;
-  }
-
-  async #waitForDaemon(endpoint: AgentEndpoint, timeoutMs = 60_000): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const response = await fetch(`http://${endpoint.host}:${endpoint.port}/api/health`, {
-          signal: AbortSignal.timeout(2000),
-        });
-        if (response.ok) return true;
-      } catch {
-        /* not up yet */
-      }
-      await new Promise((done) => setTimeout(done, 300));
-    }
-    return false;
   }
 
   /**
@@ -394,7 +371,7 @@ export class Supervisor {
     }
 
     const port = await freePort();
-    this.log(`[supervisor] starting the web-UI helper (${binary} serve --port ${port})`);
+    this.log(`[service] starting the web-UI helper (${binary} serve --port ${port})`);
     const child = spawn(
       binary,
       [
@@ -439,30 +416,59 @@ export class Supervisor {
    * handling. A daemon gets the chance to close its agent; if it does not, the agent would linger
    * holding a workspace lock, which is the failure the daemons registry exists to report.
    */
+  /** Rewrite `service.json` with the current set of agent ports. */
+  #writeRecord(): void {
+    const base = this.#record;
+    if (base === undefined) return;
+    registerService({
+      ...base,
+      agents: Object.fromEntries(
+        [...this.#agents.entries()].map(([name, managed]) => [
+          name,
+          `http://${managed.endpoint.host}:${managed.endpoint.port}`,
+        ]),
+      ),
+    });
+  }
+
+  /** Install the process-wide guards once; remember which agent each one belongs to. */
+  #isolate(name: string): void {
+    this.#agentForUncaught ??= name;
+    if (this.#guardsInstalled) return;
+    this.#guardsInstalled = true;
+    const report = (kind: string, error: unknown): void => {
+      // Never rethrow: the point is that the remaining agents keep serving. A fatal `process.abort`
+      // (a segfault, an OOM kill) is still the OS's to decide, and that limit is written down in
+      // docs/DAEMON.md rather than papered over.
+      this.log(`[service] ${kind} from '${this.#agentForUncaught ?? name}': ${String(error)}`);
+    };
+    process.on('unhandledRejection', (error) => report('unhandled rejection', error));
+    process.on('uncaughtException', (error) => report('uncaught exception', error));
+  }
+
   async shutdown(reason: string): Promise<void> {
     if (this.#shuttingDown) return;
     this.#shuttingDown = true;
-    this.log(`[supervisor] ${reason}, stopping ${this.#agents.size} daemon(s)`);
-    const children: ChildProcess[] = [...this.#agents.values()].map((managed) => managed.child);
-    if (this.#helper) children.push(this.#helper.child);
-    for (const child of children) {
+    this.log(`[service] ${reason}, stopping ${this.#agents.size} bridge(s)`);
+    // ★ The bridges are in-process now, so shutdown is `close()`, not a signal: each one closes its
+    //   HTTP server and disposes its ACP agent the way it always has (SIGTERM → 3s → SIGKILL for
+    //   the agent itself). Nothing here can leave an orphan, because there is no child process of
+    //   ours to orphan — the agents are the only children, and the bridge owns them.
+    await Promise.all(
+      [...this.#agents.values()].map(async (managed) => {
+        try {
+          await managed.bridge.close();
+        } catch (error) {
+          this.log(`[service] ${managed.identity.name} did not close cleanly: ${String(error)}`);
+        }
+      }),
+    );
+    this.#agents.clear();
+    if (this.#helper) {
       try {
-        child.kill('SIGTERM');
+        this.#helper.child.kill('SIGTERM');
       } catch {
         /* gone */
-      }
-    }
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && children.some((child) => isAlive(child.pid ?? 0))) {
-      await new Promise((done) => setTimeout(done, 100));
-    }
-    for (const child of children) {
-      if (isAlive(child.pid ?? 0)) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          /* gone */
-        }
       }
     }
     // ★ The endpoint files are NOT removed here, and that is the whole point of keeping them.
@@ -479,7 +485,7 @@ export class Supervisor {
       if (!this.#server) return done();
       this.#server.close(() => done());
     });
-    unregisterSupervisor();
+    unregisterService();
   }
 }
 
@@ -490,15 +496,15 @@ export class Supervisor {
  * close without taking it down — that is the whole reason it exists. Its readiness is confirmed by
  * the record file appearing, not by the spawn call returning.
  */
-export async function ensureSupervisor(options: {
+export async function ensureService(options: {
   version: string;
   webPassword?: string;
   opencodeBinary?: string;
   onLog?: (line: string) => void;
   timeoutMs?: number;
-}): Promise<SupervisorRecord> {
-  const { findSupervisor } = await import('./supervisor.js');
-  const running = findSupervisor();
+}): Promise<ServiceRecord> {
+  const { findService } = await import('./service.js');
+  const running = findService();
   if (running) {
     // ★ A package upgrade replaces the code on disk; the supervisor already running is still the
     // old one, and every daemon it starts inherits that. Silently keeping it means a user upgrades,
@@ -508,8 +514,8 @@ export async function ensureSupervisor(options: {
     // and it is awaited: two supervisors fighting over the same agents is a worse failure than a
     // slow restart.
     if (running.record.version !== options.version) {
-      options.onLog?.(`[supervisor] ${running.record.version} -> ${options.version}; restarting`);
-      await stopSupervisor(running.record, 'version changed');
+      options.onLog?.(`[service] ${running.record.version} -> ${options.version}; restarting`);
+      await stopService(running.record, 'version changed');
     } else {
       return running.record;
     }
@@ -531,7 +537,7 @@ export async function ensureSupervisor(options: {
 
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   while (Date.now() < deadline) {
-    const maybe = findSupervisor();
+    const maybe = findService();
     if (maybe) return maybe.record;
     await new Promise((done) => setTimeout(done, 200));
   }
@@ -548,8 +554,8 @@ export async function ensureSupervisor(options: {
  * ★ On Windows a detached child does not receive SIGTERM; `taskkill /T` is the way to take a tree
  * down there, and it is the only branch of this function that needs a platform check.
  */
-export async function stopSupervisor(
-  record: SupervisorRecord,
+export async function stopService(
+  record: ServiceRecord,
   reason: string,
   timeoutMs = 10_000,
 ): Promise<void> {

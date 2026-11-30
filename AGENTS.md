@@ -162,6 +162,15 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ this process ──ACP stdio (
 
 **One ACP connection per agent program, spawned lazily** (spawned only on the first prompt), with sessions multiplexed over it: each session keeps its own catalog, translator and history, while the process is shared. The cost: an agent crash takes every session on that connection.
 
+★ **Above that sits ONE `service` process** (what used to be `supervisor` + a daemon per agent), holding one `BridgeServer` per agent, each on its own port, listed in `service.json`
+(`{host, port, pid, agents: {name: url}}`). `--standalone` and `serve` are the exceptions: they run a
+private server in their own process, exactly as opencode's do. Measured before merging: two
+`BridgeServer`s in one process stayed isolated (own `location`, own sessions, no reply cross-talk),
+because `BridgeServer.state` is per instance and nothing reads `process.cwd()`. The price is that an
+agent crash can now take the whole service, which is why it installs process-level
+`unhandledRejection` / `uncaughtException` guards that log and never exit — a segfault and an OOM
+kill are still the OS's. See [docs/DAEMON.md](docs/DAEMON.md).
+
 ---
 
 ## 4. Commands and verification

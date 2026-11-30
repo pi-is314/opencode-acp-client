@@ -37,7 +37,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregisterDaemon } from './daemons.js';
-import { findSupervisor, supervisorDir } from './supervisor.js';
+import { findService, serviceDir } from './service.js';
 import { agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
 import {
@@ -150,9 +150,10 @@ interface ParsedArgs {
   serviceAction?: 'start' | 'stop' | 'status';
   /** `--agent-name <name>`: the identity this daemon answers to. */
   agentName?: string;
-  /** `--no-supervisor`: run standalone (the supervisor passes it to its children). */
-  noSupervisor: boolean;
-  /** `--stdin-lease`: this daemon dies when its stdin pipe closes (its supervisor's death). */
+  /** `--no-supervisor`: run standalone, without the shared service. */
+  noService: boolean;
+  /** `--stdin-lease`: this bridge dies when its stdin pipe closes. Unused since the service merged
+   *  the daemons into one process; kept because third-party launchers may still pass it. */
   stdinLease: boolean;
   /** `--server <url>`: attach to a bridge that is already running. */
   serverUrl?: string;
@@ -162,7 +163,7 @@ interface ParsedArgs {
   corsOrigins: string[];
   /** `--standalone`: a private bridge owned by this process. */
   standalone: boolean;
-  /** `--supervisor-port <n>`: the port the supervisor itself listens on. */
+  /** `--supervisor-port <n>`: the port the service itself listens on (opencode calls it `serve --port`). */
   supervisorPort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
   opencodeBin?: string;
@@ -448,7 +449,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   /** `--agent-name`: the identity a daemon answers to, and what a client attaches by. */
   let agentName: string | undefined;
   /** `--no-supervisor`: this process is a daemon owned by a supervisor, or deliberately alone. */
-  let noSupervisor = false;
+  let noService = false;
   /** `--stdin-lease`: the supervisor holds our stdin open; EOF on it means it is gone. */
   let stdinLease = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
@@ -785,7 +786,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     if (arg === '--no-supervisor') {
-      noSupervisor = true;
+      noService = true;
       continue;
     }
     if (arg === '--stdin-lease') {
@@ -981,7 +982,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     webProxy,
     webPassword,
     agentName,
-    noSupervisor,
+    noService,
     stdinLease,
     serverUrl,
     serveCommand,
@@ -1897,14 +1898,14 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
  * see WHICH agents are being served and on what port, without reading `ps` output.
  */
 async function runServiceCommand(args: ParsedArgs): Promise<void> {
-  const { findSupervisor } = await import('./supervisor.js');
-  const { ensureSupervisor, stopSupervisor } = await import('./supervisor-server.js');
+  const { findService } = await import('./service.js');
+  const { ensureService, stopService } = await import('./service-server.js');
   const action = args.serviceAction;
   if (!action) {
     throw new Error('service needs an action: start, stop, or status');
   }
   if (action === 'start') {
-    const record = await ensureSupervisor({
+    const record = await ensureService({
       version: PACKAGE_VERSION,
       onLog: (line) => process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`),
       ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
@@ -1912,13 +1913,13 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     process.stdout.write(`  supervisor ${record.pid} listening on http://${record.host}:${record.port}\n`);
     return;
   }
-  const running = findSupervisor();
+  const running = findService();
   if (action === 'stop') {
     if (!running) {
       process.stdout.write('  no supervisor is running\n');
       return;
     }
-    await stopSupervisor(running.record, 'service stop');
+    await stopService(running.record, 'service stop');
     process.stdout.write(`  supervisor ${running.record.pid} stopped\n`);
     return;
   }
@@ -1959,7 +1960,7 @@ function readSupervisedEndpoints(): Array<{
   port: number;
   directory: string;
 }> {
-  const directory = join(supervisorDir(), 'agents');
+  const directory = join(serviceDir(), 'agents');
   if (!existsSync(directory)) return [];
   const rows: Array<{ agent: string; pid: number; host: string; port: number; directory: string }> = [];
   for (const name of readdirSync(directory)) {
@@ -1997,8 +1998,8 @@ function readSupervisedEndpoints(): Array<{
  * ★ Printed to stdout and NOT to a log. It is a credential for anything that can reach the port.
  */
 async function runPairCommand(args: ParsedArgs): Promise<void> {
-  const { findSupervisor } = await import('./supervisor.js');
-  const running = findSupervisor();
+  const { findService } = await import('./service.js');
+  const running = findService();
   if (!running) {
     throw new Error('no supervisor is running; start one with `oc-acp-client service start`');
   }
@@ -2019,7 +2020,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`  Password: ${password}\n`);
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
-    const endpointPath = join(supervisorDir(), 'agents');
+    const endpointPath = join(serviceDir(), 'agents');
     const files = readdirSync(endpointPath).filter((name) => name.endsWith('.json'));
     for (const file of files) {
       try {
@@ -2039,17 +2040,17 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write('\n');
 }
 
-async function runSupervisorCommand(args: ParsedArgs): Promise<void> {
-  const { Supervisor } = await import('./supervisor-server.js');
-  const { findSupervisor } = await import('./supervisor.js');
-  const running = findSupervisor();
+async function runServiceDaemon(args: ParsedArgs): Promise<void> {
+  const { Service } = await import('./service-server.js');
+  const { findService } = await import('./service.js');
+  const running = findService();
   if (running && running.record.pid !== process.pid) {
     process.stdout.write(`  a supervisor is already running (pid ${running.record.pid})\n`);
     return;
   }
   const password =
     args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
-  const supervisor = new Supervisor({
+  const supervisor = new Service({
     host: '127.0.0.1',
     port: args.supervisorPort ?? 0,
     version: PACKAGE_VERSION,
@@ -2096,8 +2097,8 @@ async function runDaemonCommand(args: ParsedArgs): Promise<void> {
   // `--supervisor-port` is what says "a supervisor owns me" — it is the one argument only the
   // supervisor passes. `--no-supervisor` says the opposite and wins, so a daemon started by hand
   // to debug something is never reaped from under the person watching it.
-  if (args.supervisorPort !== undefined && !args.noSupervisor) {
-    const { watchStdinLease } = await import('./supervisor-server.js');
+  if (args.supervisorPort !== undefined && !args.noService) {
+    const { watchStdinLease } = await import('./service-server.js');
     // ★ One mechanism, because it covers every case the two covered: the supervisor holds our stdin
     // open, and the OS closes it on any kind of parent death. A poll bought nothing the pipe did not
     // already give, and cost a syscall every 500 ms plus a second path to keep correct.
@@ -2150,7 +2151,7 @@ function signalOne(pid: number): void {
  */
 function readSupervisedAgents(): string[] {
   try {
-    const directory = join(supervisorDir(), 'agents');
+    const directory = join(serviceDir(), 'agents');
     return readdirSync(directory)
       .filter((name) => name.endsWith('.json'))
       .map((name) => {
@@ -2409,20 +2410,20 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
  * the TUI we spawn, which is the injection point that matters. Moving the bridge out of this
  * process does not move that.
  */
-async function attachThroughSupervisor(
+async function attachThroughService(
   args: ParsedArgs,
   resume: {
     resume?: { agentSessionId?: string; visibleSessionId?: string };
     agent?: { command: string; args: string[] };
   } = {},
 ): Promise<void> {
-  const { ensureSupervisor, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
-    './supervisor-server.js'
+  const { ensureService, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
+    './service-server.js'
   );
   const { agentIdentity } = await import('./agent-identity.js');
 
   const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
-  const supervisor = await ensureSupervisor({
+  const supervisor = await ensureService({
     version: PACKAGE_VERSION,
     // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
     // the TUI starts, everything works, and nobody knows the previous supervisor was replaced.
@@ -2531,7 +2532,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     return;
   }
   if (args.bridgeCommand === 'supervisor') {
-    await runSupervisorCommand(args);
+    await runServiceDaemon(args);
     return;
   }
   if (args.bridgeCommand === 'daemon') {
@@ -2714,14 +2715,14 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   if (
     args.launch &&
     args.agentCommand &&
-    !args.noSupervisor &&
+    !args.noService &&
     !alreadyAttached &&
     !attachedUrl &&
     // ★ `--standalone` is the explicit opposite of "use the supervisor's daemon". Routing it there
     // would silently ignore the flag — the same class of mistake as dropping it.
     !args.standalone
   ) {
-    await attachThroughSupervisor(args, { ...(resumeIntent ? { resume: resumeIntent } : {}) });
+    await attachThroughService(args, { ...(resumeIntent ? { resume: resumeIntent } : {}) });
     return;
   }
 
@@ -2741,8 +2742,8 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
       ? {
           webProxyResolver: async (): Promise<string | undefined> => {
-            const { findSupervisor, requestWebHelper } = await import('./supervisor.js');
-            const supervisor = findSupervisor();
+            const { findService, requestWebHelper } = await import('./service.js');
+            const supervisor = findService();
             if (!supervisor) return args.webProxy;
             const helper = await requestWebHelper(supervisor.record);
             return `http://${helper.host}:${helper.port}`;
@@ -2788,7 +2789,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     // ★ `--supervisor-port` is present exactly when a supervisor started us (the supervisor passes
     // it down). That is what makes this bridge the supervisor's to stop — a `serve` or
     // `--standalone` run must not be stopped by a supervisor that starts later.
-    ...(args.supervisorPort !== undefined && !args.noSupervisor ? { supervised: true } : {}),
+    ...(args.supervisorPort !== undefined && !args.noService ? { supervised: true } : {}),
   });
 
   // Shutdown discipline. Installed before anything that can take real time:

@@ -12,25 +12,39 @@
 ## 有哪些进程在跑
 
 ```
-supervisor                     一台机器一个
- ├── daemon  (qwen --acp)      一个 agent 一个，各自一个端口
- ├── daemon  (claude)          …
- └── helper  (opencode serve)  只有有人要 web UI 时才启动
+service                        一台机器一个，**所有 agent 的桥都在它里面**
+ ├── 端口 A → qwen  的 BridgeServer ──▶ qwen --acp
+ ├── 端口 B → claude 的 BridgeServer ──▶ claude-agent-acp
+ └── helper (opencode serve)    只有有人要 web UI 时才启动
 ```
 
-`oc-acp-client service status` 会把 supervisor 和它驱动的 agent 显示在桥表格上方。
+**一个进程，每 agent 一个端口。** 这和 opencode 原版是同一个形状：它的后台 server 就是一个进程、
+一个端口；我们是同一个进程、按 agent 分端口。
 
-**supervisor 拥有这些子进程。** 它存在的全部理由就是这个：当"谁关掉一切"、"谁启动 web-UI
-helper"、"daemon 死掉时 agent 怎么办"都没有所有者时，每条都退化成一次进程表扫描，而且三个平台答
-案各不相同。
+`oc-acp-client service status` 会把 service 和它服务的 agent 列在桥表格上方。
 
-### daemon 不会比 supervisor 活得久
+### 为什么是现在这个形状
 
-被 SIGKILL 的 supervisor 否则会把 daemon 留在那里跑 —— 而孤儿进程占着 workspace 锁，让下一次
-`session/load` 报 "Internal error"，同时每一份日志看起来都健康。所以每个 daemon 都盯着自己的父进
-程（每 500 ms `kill(ppid, 0)`），父没了就走正常信号路径收尾 —— 那条路会 dispose agent。
+**先是一个进程跑一个桥**（`oc-acp-client -- <agent>` 在 TUI 进程内起桥）→ 关掉 TUI 就断，desktop
+和浏览器一起死。
 
-已验证：`kill -9` supervisor，daemon 一秒内消失；SIGTERM，三者一起走。
+**然后是一 agent 一 daemon**：supervisor 管着一堆子进程。桥活得比 TUI 长了，但形态和 opencode 的
+后台 server 不一致，而且多了一层要管的东西。
+
+**现在是 service 持有所有桥。** 实测过再合并的，不是拍脑袋：一个进程里跑两个 `BridgeServer`（两个
+端口、两个目录、两份 session map）时，各自的 `location` 正确、各自的会话互相看不见、回复不会串
+—— `BridgeServer.state` 本来就是实例级的，代码里也没有一处读 `process.cwd()`。所以以前靠操作系统
+拿到的那种隔离，对象本身就提供了。
+
+★ **代价说清楚**：以前一个 agent 崩了只死它一个 daemon，现在会带着整个 service 走。为此 service
+装了进程级的兜底：`unhandledRejection` 和 `uncaughtException` 只记录、**不退出**，日志里写明是哪
+个 agent。它兜不住段错误和 OOM —— 那两个仍然由操作系统决定，这一点不打算粉饰。
+
+### service 死了，桥跟着死
+
+没有子进程可以遗留。桥在 service 进程里，service 没了它们也就没了 —— 同时 `service.json` 的 pid
+检查让下一个客户端知道该重起了。以前那条"每 500ms `kill(ppid, 0)`、父进程没了就收尾"的盯父逻辑，
+在这个形状下不再需要。
 
 ---
 
@@ -38,16 +52,16 @@ helper"、"daemon 死掉时 agent 怎么办"都没有所有者时，每条都退
 
 | 命令 | 做什么 |
 |---|---|
-| `oc-acp-client -- <agent>` | 拿到该 agent 的 daemon（没有 supervisor 就起一个），把 TUI 连上去。**TUI 退出后 daemon 继续跑。** |
+| `oc-acp-client -- <agent>` | 让 service 为该 agent 开一个端口（没有 service 就起一个），把 TUI 连上去。**TUI 退出后桥继续跑。** |
 | `oc-acp-client --server <url>` | 把 TUI 连到已经在跑的桥（先探测；版本不同是警告）|
-| `oc-acp-client --standalone -- <agent>` | 本进程里的**私有**桥：随 TUI 结束，绝不打扰 supervisor 的 |
+| `oc-acp-client --standalone -- <agent>` | 本进程里的**私有**桥：随 TUI 结束，绝不打扰 service |
 | `oc-acp-client serve -- <agent>` | 在前台当那个桥（`serve` 是它的旧名字，仍然可用）|
-| `oc-acp-client service start` / `stop` / `status` | supervisor：启动、连同它拥有的一切停掉、或看哪些 agent 在被服务 |
-| `oc-acp-client pair [-- <agent>]` | supervisor 密码，以及每个在跑 agent 的 `?auth_token=` 链接 |
-| `oc-acp-client daemon -- <agent>` | 内部命令：`service` 启动的就是它，调试时用 |
-| `oc-acp-client supervisor` | 在前台跑 supervisor |
-| `oc-acp-client service status` | supervisor、它的 agent、以及所有桥记录 |
-| `oc-acp-client service stop` | 有 supervisor 时，**`stop` 收掉整棵树** |
+| `oc-acp-client service start` / `stop` / `status` | service：启动、连同它拥有的一切停掉、或看哪些 agent 在被服务 |
+| `oc-acp-client pair [-- <agent>]` | service 密码，以及每个在跑 agent 的 `?auth_token=` 链接 |
+| `oc-acp-client daemon -- <agent>` | 内部命令：单跑一个桥（不带 service），调试时用 |
+| `oc-acp-client supervisor` | 在前台跑 service（`supervisor` 是它的旧名字）|
+| `oc-acp-client service status` | service、它的 agent、以及所有桥记录 |
+| `oc-acp-client service stop` | 有 service 时，**`stop` 收掉整棵树** |
 
 ★ **`serve` 没变。** 它仍然在本进程里前台跑一个 server：每个 e2e 脚本、每个 systemd
 单元、每个"把 desktop 指向这个 URL"的流程都依赖它。把它改成 daemon 会改变它们的语义，而对任何人都
@@ -74,35 +88,30 @@ oc-acp-client --name qwen -- ./scripts/qwen-wrapper
 `oc-acp-client upgrade` **不碰任何正在跑的东西** —— 它跑完包管理器就结束了。磁盘上的文件变了，
 进程没变。所有打开着的 TUI、desktop、浏览器都继续工作，跑的还是旧构建。
 
-切换发生在**下一次有东西需要 supervisor** 的时候。已经在跑的 supervisor 还是旧版本，而它起的每个
-daemon 都继承那个版本，所以版本不一致时会停掉整棵树再起一棵，并且说出来：
+切换发生在**下一次有东西需要 service** 的时候。已经在跑的 service 还是旧版本，于是版本不一致时会
+换掉整棵树再起一棵，并且说出来：
 
 ```
 0.0.1-old -> 0.3.0; restarting
 ```
 
-★ 同一次启动里，**由 supervisor 启动、且记录的版本与本进程不同的 daemon 会先被停掉**。这不是洁癖：
-后端只允许一个写入者，一个还在服务该 agent 的旧 daemon 会让新 daemon 的 `session/load` 得到
-`Internal error` —— 实测过，一个跑了 19 小时的旧桥卡着新版要接续的那个会话。
-
-★ **只停 daemon。** `serve` 或 `--standalone` 起的桥也登记在同一张表里（所以 `ps` 看得到），但它
-的生死归启它的那个人，不归 supervisor。opencode 划的是同一条线 —— 它的 `ensure` 只看
+★ **只停 service 起的桥。** `serve` 或 `--standalone` 起的桥也登记在同一张表里（所以 `ps` 看得到），
+但它的生死归启它的那个人，不归 service。opencode 划的是同一条线 —— 它的 `ensure` 只看
 `service.json` 里那一条记录，所以 standalone server（某个 TUI 的私有子进程）对它完全不可见，升级
-也永远不会替换它。记录里用 `supervised: true` 标出 supervisor 可以停的那些；更早的记录、或者没有
+也永远不会替换它。记录里用 `supervised: true` 标出 service 可以停的那些；更早的记录、或者没有
 这个标记的，一律不碰。
 
-★ 这个"停"是普通的关闭流程，而且是**等待完成**的：SIGTERM、子进程收到。直接 kill 会把 daemon
-—— 以及它们的 agent —— 留在那里。
+★ 合并之后这条更简单了：service 里的桥就是它自己的对象，版本不符时重启 service 就等于换掉了全部。
 
 ---
 
 ## web UI 的 helper
 
 `--web-password`（或 `OPENCODE_WEB_PASSWORD`）把页面打开，**在那之前什么都不变**：第一次
-`GET /` 才会请 supervisor 起一个 `opencode serve`，并从它那里转发页面。一个 helper 服务所有
+`GET /` 才会请 service 起一个 `opencode serve`，并从它那里转发页面。一个 helper 服务所有
 daemon，因为它提供的东西 —— 一份编译产物 —— 与哪个 agent 在驱动会话毫无关系。
 
-"这是 supervisor 起的"这个标记是 `--cors oc-acp-client-helper://<supervisor-pid>`，它出现在
+"这是 service 起的"这个标记是 `--cors oc-acp-client-helper://<supervisor-pid>`，它出现在
 helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参数不是选项；而**环境变量在 Windows 上读
 不回来**（实测：`ps eww` 在 macOS 和 Linux 可用，Windows 没有可行办法），命令行因此是唯一在三个
 平台都成立的位置。
@@ -113,9 +122,10 @@ helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参�
 
 ## 还没有的
 
-- **一台机器一个 supervisor、一个 agent 一个 daemon。** 把 daemon 合并成一个进程监听多个端口，对
-  desktop 用户毫无区别（它本来就是按 agent 一个 URL 指过去），却会把"某个 agent 崩了"变成"所有人
-  都崩了"。而且那需要一个多租户的 `BridgeServer`；今天的形状原封不动地复用了单租户那个。
+- ~~一台机器一个 supervisor、一个 agent 一个 daemon~~ —— **已做**：都合并成一个 `service` 进程，
+  每 agent 一个端口。上面那条"崩溃会带走所有人"的顾虑是真的，用进程级兜底换的，代价写在进程那节。
+- **Windows 上 service 在真实桌面会话里的存活**：合并之后不再需要那条 stdin 租约（没有子进程可
+  遗留），但 service 自己仍要从 SSH 的 session 0 之外的地方启动才验证得了。
 - **Windows：已解决，靠的是不需要 Windows 服务。**
 
   第一次失败的原因值得记下：从 SSH 会话启动的 supervisor 会随会话的 job object 一起被拆掉，

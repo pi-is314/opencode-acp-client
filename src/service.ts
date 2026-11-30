@@ -32,34 +32,44 @@ import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.j
  * with it rather than being adopted by something else.
  */
 
-export interface SupervisorRecord {
+export interface ServiceRecord {
   pid: number;
-  /** Where the supervisor answers, as seen by this machine. */
+  /** Where the service answers, as seen by this machine. */
   host: string;
-  /** The supervisor's own HTTP port (the daemons it drives have their own). */
+  /** The service's own HTTP port. Each agent's bridge has its own, listed in `agents`. */
   port: number;
   startedAt: number;
   version: string;
   /** The password the web UI and the credentialed clients use. Never logged. */
   webPassword?: string;
+  /**
+   * One URL per agent, keyed by the agent's name.
+   *
+   * ★ opencode's `service.json` holds a single `url`, because its background server is one process
+   * with one port. Ours is one process with one port PER AGENT, so the shape is extended rather
+   * than changed: `port` above still names the service, and this maps the names a user types
+   * (`qwen`, `dsh`) to the bridge that serves them. Everything that only wants "the server" keeps
+   * working off `host`/`port`.
+   */
+  agents?: Record<string, string>;
 }
 
-export interface SupervisorEntry {
-  record: SupervisorRecord;
+export interface ServiceEntry {
+  record: ServiceRecord;
   alive: boolean;
   file: string;
 }
 
 /** The supervisor's state directory; `OPENCODE_ACP_CLIENT_STATE` relocates it for tests. */
-export function supervisorDir(env: NodeJS.ProcessEnv = process.env): string {
+export function serviceDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env['OPENCODE_ACP_CLIENT_STATE'];
   return override && override.trim() !== ''
     ? override
     : join(homedir(), '.opencode-acp-client');
 }
 
-export function supervisorPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(supervisorDir(env), 'supervisor.json');
+export function servicePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(serviceDir(env), 'service.json');
 }
 
 /**
@@ -69,11 +79,11 @@ export function supervisorPath(env: NodeJS.ProcessEnv = process.env): string {
  * lived process and its file is the only trace of it, so a stale file is exactly the "it died
  * without cleaning up" signal. Anything reading this can therefore trust a non-undefined answer.
  */
-export function findSupervisor(env: NodeJS.ProcessEnv = process.env): SupervisorEntry | undefined {
-  const file = supervisorPath(env);
-  let record: SupervisorRecord;
+export function findService(env: NodeJS.ProcessEnv = process.env): ServiceEntry | undefined {
+  const file = servicePath(env);
+  let record: ServiceRecord;
   try {
-    record = JSON.parse(readFileSync(file, 'utf8')) as SupervisorRecord;
+    record = JSON.parse(readFileSync(file, 'utf8')) as ServiceRecord;
   } catch {
     return undefined;
   }
@@ -89,26 +99,26 @@ export function findSupervisor(env: NodeJS.ProcessEnv = process.env): Supervisor
 }
 
 /** Write the record for THIS process. Called once by the supervisor after it is listening. */
-export function registerSupervisor(
-  record: Omit<SupervisorRecord, 'pid'>,
+export function registerService(
+  record: Omit<ServiceRecord, 'pid'>,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  const directory = supervisorDir(env);
+  const directory = serviceDir(env);
   mkdirSync(directory, { recursive: true });
   // ★ 0600: this file carries the web password in the clear. It is a token the supervisor itself
   // minted (not the user's `--web-password`), but anyone who can read it can open the page — and
   // `~/.opencode-acp-client` may well be group- or world-readable. Windows ignores the mode, which
   // is why the docs say the protection is a Unix one.
-  writeFileSync(supervisorPath(env), `${JSON.stringify({ ...record, pid: process.pid }, undefined, 2)}\n`, {
+  writeFileSync(servicePath(env), `${JSON.stringify({ ...record, pid: process.pid }, undefined, 2)}\n`, {
     mode: 0o600,
   });
 }
 
 /** Remove the record — only if it is ours, so a second supervisor cannot delete the first. */
-export function unregisterSupervisor(env: NodeJS.ProcessEnv = process.env): void {
-  const file = supervisorPath(env);
+export function unregisterService(env: NodeJS.ProcessEnv = process.env): void {
+  const file = servicePath(env);
   try {
-    const record = JSON.parse(readFileSync(file, 'utf8')) as SupervisorRecord;
+    const record = JSON.parse(readFileSync(file, 'utf8')) as ServiceRecord;
     if (record.pid !== process.pid) return;
   } catch {
     return;
@@ -144,7 +154,7 @@ export function agentEndpointFile(
   identity: AgentIdentity,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  return join(supervisorDir(env), 'agents', `${agentSlug(identity)}.json`);
+  return join(serviceDir(env), 'agents', `${agentSlug(identity)}.json`);
 }
 
 export interface AgentEndpoint {
@@ -184,7 +194,7 @@ export function readAgentEndpoint(
  * one. Doing that in a shared file instead would mean two clients racing to start the same agent.
  */
 export async function requestAgent(
-  supervisor: SupervisorRecord,
+  supervisor: ServiceRecord,
   request: {
     command: string;
     args: string[];
@@ -227,7 +237,7 @@ export async function requestAgent(
  * version installed.
  */
 export async function requestWebHelper(
-  supervisor: SupervisorRecord,
+  supervisor: ServiceRecord,
   timeoutMs = 120_000,
 ): Promise<{ host: string; port: number }> {
   const response = await fetch(`http://${supervisor.host}:${supervisor.port}/web-helper`, {

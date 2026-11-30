@@ -146,6 +146,8 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ 本进程 ──ACP stdio (JSO
 
 **一个 agent 程序一条连接，会话在连接上多路复用，懒启动**（第一次 prompt 才 spawn）：同一 `(command, args)` 的会话共享一条 ACP 连接（各自的 config 目录、翻译器、历史互不串），不同 agent 各自一条；代价是一条连接崩了会带走它上面的所有会话。
 
+★ **它上面是一个 `service` 进程**（原来的 `supervisor` + 每 agent 一个 daemon），里面装着每个 agent 的 `BridgeServer`，各自一个端口，都记在 `service.json` 里（`{host, port, pid, agents: {name: url}}`）。例外是 `--standalone` 和 `serve`：它们在自己进程里跑一个私有 server，和 opencode 的做法一样。**合并前实测过**：同一进程里两个 `BridgeServer` 完全隔离（各自的 `location`、各自的会话、回复不串），因为 `BridgeServer.state` 是实例级、也没有一处读 `process.cwd()`。代价是一个 agent 崩了可能带走整个 service —— 所以它装了进程级的 `unhandledRejection` / `uncaughtException` 兜底：只记日志、绝不退出；段错误和 OOM 仍然归操作系统。见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md)。
+
 ---
 
 ## 4. 命令与验证

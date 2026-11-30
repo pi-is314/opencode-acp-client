@@ -14,27 +14,43 @@ processes relate, and what to use when.
 ## What runs
 
 ```
-supervisor                     one per machine
- ├── daemon  (qwen --acp)      one per agent, its own port
- ├── daemon  (claude)          …
- └── helper  (opencode serve)  started only when someone asks for the web UI
+service                        one per machine — **every agent's bridge lives inside it**
+ ├── port A -> qwen's   BridgeServer ──▶ qwen --acp
+ ├── port B -> claude's BridgeServer ──▶ claude-agent-acp
+ └── helper (opencode serve)    started only when someone wants the web UI
 ```
 
-`oc-acp-client service status` shows the supervisor and the agents it drives above the bridge table.
+**One process, one port per agent.** That is the shape opencode itself has: its background server
+is one process with one port; ours is one process with a port per agent.
 
-**The supervisor owns the children.** That is the whole reason it exists: "who stops everything",
-"who starts the web-UI helper", and "what happens to an agent when its daemon dies" each become a
-process-table scan with a different answer on every platform when nothing owns the children.
+`oc-acp-client service status` lists the service and the agents it serves above the bridge table.
 
-### The daemon does not outlive its supervisor
+### Why this shape
 
-A supervisor that is SIGKILLed would otherwise leave its daemons running — and an orphan holds the
-workspace lock that makes the next `session/load` fail with "Internal error" while every log looks
-healthy. Each daemon therefore watches its parent (`kill(ppid, 0)` every 500 ms) and shuts itself
-down through the normal signal path, which disposes the agent.
+**First it was one bridge inside the client's own process** (`oc-acp-client -- <agent>`) — close the
+terminal and the desktop's connection and the browser page died with it.
 
-Verified: `kill -9` on the supervisor, daemons gone within a second; SIGTERM, all three gone
-together.
+**Then one daemon per agent**, with a supervisor owning the children. The bridge outlived the TUI,
+but the shape did not match opencode's background server and there was a layer of process
+bookkeeping nobody wanted.
+
+**Now the service holds every bridge.** This was measured before it was built, not assumed: two
+`BridgeServer`s in one process — two ports, two directories, two session maps — each reported its
+own `location`, neither could see the other's sessions, and no reply crossed over. `BridgeServer`
+keeps its state per instance and no code reads `process.cwd()`, so the isolation the old
+daemon-per-process model got from the OS is already provided by the objects.
+
+★ **The cost, stated plainly**: an agent crash used to kill its own daemon only; now it can take the
+whole service. The service installs process-level guards for that — `unhandledRejection` and
+`uncaughtException` are logged (naming the agent) and do **not** exit. They cannot catch a segfault
+or an OOM kill; those remain the OS's to decide, and that limit is not being papered over.
+
+### When the service dies, the bridges die
+
+There is no child left behind. The bridges are in the service process, so its death takes them with
+it — and `service.json`'s pid check tells the next client to start a new one. The old per-daemon
+"poll `kill(ppid, 0)` every 500 ms and shut down when the parent is gone" logic is no longer needed
+in this shape.
 
 ---
 
@@ -75,32 +91,26 @@ oc-acp-client --name qwen -- ./scripts/qwen-wrapper
 
 ## Upgrading
 
-`oc-acp-client upgrade` **does not touch anything that is running** — it runs the package manager and
-stops there. The files on disk change; the processes do not. Every open TUI, desktop and browser keeps
-working, on the old build.
+`oc-acp-client upgrade` **touches nothing that is running** — it runs the package manager and exits.
+The files on disk changed; the processes did not. Every open TUI, desktop and browser keeps working,
+running the old build.
 
-The switch happens the next time something needs a supervisor. A supervisor that is already running
-is still the old build, and every daemon it starts inherits that, so a version mismatch stops the
-tree and starts a new one, saying so:
+The switch happens the **next time something needs the service**. A service already running is the
+old version, so a version mismatch replaces the tree and says so:
 
 ```
 0.0.1-old -> 0.3.0; restarting
 ```
 
-★ And on that same start, **daemons a supervisor started** and recorded under a different version
-are stopped first. Not housekeeping: a backend allows one writer, so an old daemon still serving the
-agent makes the new one's `session/load` answer `Internal error` — measured, with a 19-hour-old
-bridge holding a session the new build was asked to resume.
+★ **Only bridges the service started are stopped.** A bridge from `serve` or `--standalone` is
+registered in the same table (so `ps` shows it) but its lifetime belongs to whoever started it, not
+to the service. opencode draws the same line — its `ensure` only ever looks at the one record in
+`service.json`, so a standalone server (a private child of one TUI) is invisible to it and is never
+replaced by an upgrade. Records carry `supervised: true` for the ones the service may stop; anything
+older, or without the marker, is left alone.
 
-★ **Only daemons.** A `serve` or `--standalone` bridge registers in the same table (so `ps` shows
-it) but is not the supervisor's to stop: whoever started it owns its lifetime. opencode draws the
-same line — its `ensure` only looks at the one record in `service.json`, so a standalone server, a
-private child of one TUI, is invisible to it and is never replaced by an upgrade. The record carries
-`supervised: true` for the ones a supervisor may stop; anything older, or anything without the flag,
-is left alone.
-
-★ The stop is the ordinary shutdown, awaited: SIGTERM, the children get it. Killing it outright
-would leave daemons — and their agents — behind.
+★ After the merge this is simpler still: the bridges inside the service are its own objects, so a
+restart of the service replaces all of them.
 
 ---
 

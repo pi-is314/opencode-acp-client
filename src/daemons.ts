@@ -33,10 +33,10 @@ export interface DaemonRecord {
   /** This package's version, for spotting entries from an older install. */
   version: string;
   /**
-   * True when a supervisor started this bridge, so the supervisor may stop it.
+   * True when the service started this bridge, so the service may stop it.
    *
    * ★ `serve` and `--standalone` register here too — they are bridges, and `ps` should show them —
-   * but their lifetime belongs to whoever started them, not to a supervisor that happens to start
+   * but their lifetime belongs to whoever started them, not to a service that happens to start
    * later. opencode draws the same line: its `ensure` only ever looks at the one record in
    * `service.json`, and a standalone server (a private child of one TUI) is invisible to it.
    *
