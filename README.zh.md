@@ -52,29 +52,15 @@ TUI 不在 `PATH` 上时，用 `$OPENCODE_BIN` 指过去；启动时会检查版
 ## 使用
 
 ```bash
-oc-acp-client -- dsh --profile acp                              # 用 dsh 的内置 ACP profile
-oc-acp-client -- opencode acp                                   # opencode 自己的 ACP 入口
-oc-acp-client -- npx -y @agentclientprotocol/claude-agent-acp   # Claude
-oc-acp-client -- npx -y @agentclientprotocol/codex-acp          # Codex
+oc-acp-client -- dsh --profile acp
+oc-acp-client -- opencode acp
+oc-acp-client -- agy acp
+oc-acp-client -- qwen --acp
 ```
 
-`--` 后面那条命令就是 agent，说 ACP、走 stdio 的东西都能用。一条命令起 TUI + 适配层；
-退出 TUI（或 Ctrl-C）会把 agent 一起停掉，不留残余进程。
-
-**上面这四个是本仓真正验证过的**，而且深度不一 —— 每个到底测到了哪一步，
-见 [docs/AGENT-CAPABILITIES.zh.md](docs/AGENT-CAPABILITIES.zh.md)（`dsh` 有完整的端到端跑；
-`opencode acp`、`claude`、`codex` 是读过它们的 `initialize` 回复并记录在案，不是猜的）。
-
-除上面这四个，还能驱动很多实现了 ACP 的 agent，例如
-[gemini-cli](https://github.com/google-gemini/gemini-cli)（`gemini --acp`）、
-[qwen-code](https://github.com/QwenLM/qwen-code)（`qwen --acp`）、
-[Pi](https://github.com/badlogic/pi-mono)（经 [pi-acp](https://github.com/svkozak/pi-acp) 适配）、
-[GitHub Copilot](https://github.com/features/copilot)、
-[Kimi CLI](https://github.com/MoonshotAI/kimi-cli)、
-[Goose](https://block.github.io/goose/)、[Cursor](https://cursor.com/docs/cli/acp)、
-[Kiro CLI](https://kiro.dev/docs/cli/acp/)、[Cline](https://cline.bot/)、
-[OpenHands](https://docs.openhands.dev/openhands/usage/run-openhands/acp) 等。
-**更多 ACP agent 见这个列表**：<https://agentclientprotocol.com/get-started/agents>。
+除了这四个，测试脚本还跑过 `codex-acp`、`claude-acp`、`pi-acp`、`gemini --acp`、
+`copilot --acp`、`qodercli --acp`、`kimi acp`，等 7 个。理论上，其他 ACP 兼容的 agent 也能驱动，
+这里列出了所有兼容 ACP 的 agents：<https://agentclientprotocol.com/get-started/agents>
 
 **恢复会话**：
 

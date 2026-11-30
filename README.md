@@ -56,31 +56,16 @@ startup and reported rather than guessed.
 ## Use
 
 ```bash
-oc-acp-client -- dsh --profile acp                                    # dsh's built-in ACP profile
-oc-acp-client -- opencode acp                                         # opencode's own ACP entry point
-oc-acp-client -- npx -y @agentclientprotocol/claude-agent-acp         # Claude
-oc-acp-client -- npx -y @agentclientprotocol/codex-acp                # Codex
+oc-acp-client -- dsh --profile acp
+oc-acp-client -- opencode acp
+oc-acp-client -- agy acp
+oc-acp-client -- qwen --acp
 ```
 
-The command after `--` is the agent; anything that speaks ACP over stdio works. One command
-starts the TUI plus the adapter layer; quitting the TUI (or Ctrl-C) stops the agent too, leaving
-no stray processes.
-
-**These four are the ones verified here**, and the depth differs — see
-[docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md) for what was actually measured against
-each (`dsh` has a full end-to-end run; `opencode acp`, `claude` and `codex` have their `initialize`
-reply read and it is recorded, not assumed).
-
-Beyond those, plenty of other agents implement ACP — for example
-[gemini-cli](https://github.com/google-gemini/gemini-cli) (`gemini --acp`),
-[qwen-code](https://github.com/QwenLM/qwen-code) (`qwen --acp`),
-[Pi](https://github.com/badlogic/pi-mono) (through the [pi-acp](https://github.com/svkozak/pi-acp) adapter),
-[GitHub Copilot](https://github.com/features/copilot),
-[Kimi CLI](https://github.com/MoonshotAI/kimi-cli),
-[Goose](https://block.github.io/goose/), [Cursor](https://cursor.com/docs/cli/acp),
-[Kiro CLI](https://kiro.dev/docs/cli/acp/), [Cline](https://cline.bot/),
-[OpenHands](https://docs.openhands.dev/openhands/usage/run-openhands/acp), and more.
-**More ACP agents are listed here**: <https://agentclientprotocol.com/get-started/agents>.
+Beyond these four, the test scripts have also driven `codex-acp`, `claude-acp`, `pi-acp`,
+`gemini --acp`, `copilot --acp`, `qodercli --acp` and `kimi acp` — seven more. In principle any
+other ACP-compatible agent works too; every compatible agent is listed here:
+<https://agentclientprotocol.com/get-started/agents>
 
 **Resuming a session:**
 

@@ -33,6 +33,28 @@ returns**, not the profile name on the command line.
 
 ## 1. The capability table
 
+### 1.0 The eleven agents covered
+
+| agent | command | who ran it | depth |
+|---|---|---|---|
+| dsh built-in ACP | `dsh --profile acp` | `e2e:dsh-acp` + `e2e:matrix` | ✅ full flow, repeatedly |
+| opencode | `opencode acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ end to end, across TUI versions |
+| agy (Antigravity) | `agy acp` | `e2e:matrix` | ✅ macOS; Linux blocked inside the agent |
+| qwen-code | `qwen --acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ end to end, 3 platforms |
+| codex | `@agentclientprotocol/codex-acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ end to end |
+| claude | `@agentclientprotocol/claude-agent-acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ end to end |
+| pi | `pi-acp` | `e2e:matrix` | ✅ all three platforms |
+| gemini | `gemini --acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ end to end (needs a settings file) |
+| copilot | `copilot --acp` | `e2e:matrix` | ✅ end to end |
+| qoder (CN) | `qoderclicn --acp` | `e2e:matrix` | ✅ end to end |
+| kimi | `kimi acp` | `e2e:matrix` | ✅ end to end (upstream turn bug, see 2.11) |
+
+The table below covers only the **four whose `initialize` reply was read field by field**. For the
+other seven the raw reply was never recorded that way, so **their cells are left empty** rather than
+turning "it ran" into "every capability was checked".
+
+### 1.1 Capabilities
+
 | capability | dsh built-in ACP | opencode acp | claude-acp | codex-acp |
 |---|---|---|---|---|
 | `loadSession` (replay history on resume) | **✗** | ✓ | ✓ (①, e2e pending) | ✓ (①, e2e pending) |
@@ -267,6 +289,59 @@ only) said nothing.
 ★ Also needed on every platform: `NO_PROXY` for the gateway's host, `GOOGLE_GEMINI_BASE_URL`
 pointing at `<gateway>/antigravity`, a 36-character `GEMINI_API_KEY`, and — for headless runs —
 `GEMINI_CLI_TRUST_WORKSPACE=true`, without which the agent refuses an untrusted directory.
+
+### 2.8 `qwen --acp` (qwen-code)
+
+`qwen` ships its own ACP entry point; no adapter package is needed. **It prints startup noise on
+stderr** (version, config loading) before the JSON-RPC starts — the bridge reads stdout only, so this
+does not affect the protocol.
+
+**Measured** (`e2e:matrix`, 5 TUI builds × 3 platforms): every cell PASS, each reporting the real
+model `acp/qwen4-max`, 3 turns, history intact.
+
+★ A trap already hit: an earlier version of the matrix dropped `--acp` when building the agent
+command, so qwen started as a plain CLI, never spoke ACP, and every cell timed out waiting for
+`initialize` (measured: 117–119 s per cell). It read as "a slow agent"; it was **a missing flag**.
+`discoverAgents` now passes the caller's flags through explicitly.
+
+### 2.9 `copilot --acp` (GitHub Copilot CLI)
+
+BYOK goes through the **legacy `COPILOT_PROVIDER_*` environment** (`copilot help providers-env`),
+**not** `~/.copilot/providers.json`: on an account without individual-model access the file route
+answers `only Copilot Fusion mode is available on your plan`, while the variables work — and need no
+GitHub login.
+
+The four variables come from the environment the matrix is launched with, so **no credential lives
+in the script**.
+
+**Measured**: covered by `e2e:matrix`, end-to-end PASS.
+
+### 2.10 `qoderclicn --acp` (Qoder CLI, CN build)
+
+The CN `qoderclicn` and the international `qodercli` are **two products with two accounts**: a CN
+token is rejected by the international build and vice versa; the CN config lives under `~/.qoder-cn/`.
+
+★ Auth is one variable, no browser. But a **BYOK model must be declared at the TOP LEVEL of
+`~/.qoder-cn/settings.json`** (`providers` + `model`) — the `modelConfigs` block the binary's own
+schema advertises **does nothing on its own**.
+
+**Measured**: covered by `e2e:matrix`, end-to-end PASS.
+
+### 2.11 `kimi acp` (Kimi Code CLI)
+
+`kimi acp` is the documented ACP entry point. Providers live in `~/.kimi-code/config.toml`:
+`[providers.<name>]` with `type = "openai"` and `api_key_env` naming a **variable**, so the key never
+has to be written into the file.
+
+★ The installer puts the binary in `~/.kimi-code/bin` and adds it to **`.bashrc`, not PATH** — a GUI
+or a script may not inherit it, which is why the matrix calls the command directly.
+
+★ **A known upstream bug**: turns kimi starts itself (autonomous turns) send no `session/update`, and
+a prompt sent during one is answered at once with an empty `end_turn`. The upstream issues and two
+unmerged fix PRs are recorded in [docs/KNOWN-ISSUES.md](KNOWN-ISSUES.md); **this is not the bridge**,
+which forwards what it receives over ACP unchanged.
+
+**Measured**: covered by `e2e:matrix`, end-to-end PASS.
 
 ## 3. The general mapping: lose a capability, see what
 
