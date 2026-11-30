@@ -2,6 +2,7 @@ import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { BridgeServer } from './server.js';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { dirname } from 'node:path';
 
@@ -153,11 +154,10 @@ export class Service {
     const port = typeof address === 'object' && address ? address.port : this.options.port;
 
     this.#record = {
-      host: this.options.host,
-      port,
-      startedAt: Date.now(),
+      id: randomUUID(),
       version: this.options.version,
-      ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
+      url: `http://${this.options.host}:${port}`,
+      ...(this.options.webPassword ? { password: this.options.webPassword } : {}),
     };
     registerService(this.#record);
     this.log(`[service] listening on http://${this.options.host}:${port}`);

@@ -33,23 +33,33 @@ import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.j
  */
 
 export interface ServiceRecord {
-  pid: number;
-  /** Where the service answers, as seen by this machine. */
-  host: string;
-  /** The service's own HTTP port. Each agent's bridge has its own, listed in `agents`. */
-  port: number;
-  startedAt: number;
+  /**
+   * A stable id for this service instance.
+   *
+   * ★ opencode writes one (`8d31dad1-…`) and it is the only field of theirs with no obvious job;
+   * it exists so a client can tell "the same service, restarted" from "a different service" without
+   * comparing pids, which the OS reuses.
+   */
+  id: string;
+  /** This package's version. */
   version: string;
+  /**
+   * Where the service answers — `http://host:port`, the spelling opencode uses.
+   *
+   * ★ One `url` per service, not per agent: this names the service itself (the port `service
+   * start` binds), exactly as opencode's does. The per-agent bridges are in `agents`.
+   */
+  url: string;
+  pid: number;
   /** The password the web UI and the credentialed clients use. Never logged. */
-  webPassword?: string;
+  password?: string;
   /**
    * One URL per agent, keyed by the agent's name.
    *
-   * ★ opencode's `service.json` holds a single `url`, because its background server is one process
-   * with one port. Ours is one process with one port PER AGENT, so the shape is extended rather
-   * than changed: `port` above still names the service, and this maps the names a user types
-   * (`qwen`, `dsh`) to the bridge that serves them. Everything that only wants "the server" keeps
-   * working off `host`/`port`.
+   * ★ The ONE field opencode does not have, and the only reason this shape is not identical: its
+   * background server is one process with one port, while ours serves each ACP agent on its own
+   * port — a difference that comes from ACP (one connection per agent program), not from taste.
+   * Everything else above is opencode's own spelling, field for field.
    */
   agents?: Record<string, string>;
 }
@@ -212,7 +222,7 @@ export async function requestAgent(
   },
   timeoutMs = 30_000,
 ): Promise<AgentEndpoint> {
-  const url = `http://${supervisor.host}:${supervisor.port}/agents`;
+  const url = `${supervisor.url}/agents`;
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -240,7 +250,7 @@ export async function requestWebHelper(
   supervisor: ServiceRecord,
   timeoutMs = 120_000,
 ): Promise<{ host: string; port: number }> {
-  const response = await fetch(`http://${supervisor.host}:${supervisor.port}/web-helper`, {
+  const response = await fetch(`${supervisor.url}/web-helper`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: '{}',

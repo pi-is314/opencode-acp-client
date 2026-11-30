@@ -1910,7 +1910,7 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
       onLog: (line) => process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`),
       ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     });
-    process.stdout.write(`  supervisor ${record.pid} listening on http://${record.host}:${record.port}\n`);
+    process.stdout.write(`  service ${record.pid} listening on ${record.url}\n`);
     return;
   }
   const running = findService();
@@ -1933,7 +1933,7 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   // That is the whole of what `ps` used to show — with one daemon per agent, the service IS the
   // agent list — so the answer belongs here rather than in a command opencode does not have.
   const record = running.record;
-  process.stdout.write(`  supervisor ${record.pid}  http://${record.host}:${record.port}  (${record.version})\n`);
+  process.stdout.write(`  service ${record.pid}  ${record.url}  (${record.version})\n`);
   const endpoints = readSupervisedEndpoints();
   if (endpoints.length === 0) {
     process.stdout.write('  no agents yet; one starts with the first client\n');
@@ -2003,7 +2003,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   if (!running) {
     throw new Error('no supervisor is running; start one with `oc-acp-client service start`');
   }
-  const password = running.record.webPassword;
+  const password = running.record.password;
   if (!password) {
     throw new Error('the running supervisor has no web password; restart it to generate one');
   }
@@ -2016,7 +2016,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   if (wanted && shown.length === 0) {
     throw new Error(`no agent named ${wanted} is running (see \`oc-acp-client ps\`)`);
   }
-  process.stdout.write(`\n  The supervisor is at http://${running.record.host}:${running.record.port}\n`);
+  process.stdout.write(`\n  The service is at ${running.record.url}\n`);
   process.stdout.write(`  Password: ${password}\n`);
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
