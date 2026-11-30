@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SessionMap } from '../src/session-map.js';
+import { listSessions } from '../src/sessions-command.js';
 
 import { BridgeServer } from '../src/server.js';
 
@@ -792,6 +794,75 @@ describe('ACP v1 SessionModeState (modes + session/set_mode + current_mode_updat
     ).toBe(204);
     const reply = await promptAndWaitReply(url, sessionId, 'dual surface');
     expect(reply).toContain('[mode=auto]');
+  });
+});
+
+describe('an eager shell that is never used must not be remembered', () => {
+  // ★ `eagerCatalog` warms the agent at startup so `/api/agent` and `/api/model` answer before any
+  // prompt. That path creates an ACP session, and it used to write the pairing to the map
+  // unconditionally — so
+  //     oc-acp-client -- qwen --acp     (then Ctrl-C, nothing typed)
+  //     oc-acp-client ls                -> showed the empty session
+  // reported by the owner against 0.3.0. A session the user never adopted or typed into is not a
+  // conversation, and `ls` must not grow one every time the client starts.
+  const startEager = async () => {
+    const { env: mergedEnv, mapPath } = isolatedMapEnv();
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: process.cwd(),
+      port: 0,
+      env: mergedEnv,
+      eagerCatalog: true,
+      onLog: () => {},
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    await server.waitForCatalog();
+    return { url: `http://${host}:${port}`, mapPath };
+  };
+
+  // The map's shape is `{ <visibleId>: { acpSessionId, directory, … } }` — a flat object keyed by
+  // the id the client was shown, not a wrapper with a `sessions` array.
+  const mapEntries = (mapPath: string): Array<{ provisional?: boolean }> => {
+    try {
+      const parsed = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { provisional?: boolean }>;
+      return parsed && typeof parsed === 'object' ? Object.values(parsed) : [];
+    } catch {
+      return [];
+    }
+  };
+  const mapRows = (mapPath: string): unknown[] => mapEntries(mapPath);
+
+  it('omits a shell warmed at startup and then abandoned from `ls`', async () => {
+    const { url, mapPath } = await startEager();
+    // The catalog really did warm — an agent session exists and the map has a row for it …
+    const agents = await fetch(url + '/api/agent');
+    expect(((await agents.json()) as { data: unknown[] }).data.length).toBeGreaterThan(0);
+    expect(mapEntries(mapPath).length).toBeGreaterThan(0);
+    // … but the command the user actually runs does not present it as a conversation, because
+    // `updatedAt` never moved past `createdAt` (only an accepted prompt moves it).
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      expect(listSessions(new SessionMap(() => undefined))).toHaveLength(0);
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+    }
+  });
+
+  it('still remembers a session that is actually used', async () => {
+    const { url, mapPath } = await startEager();
+    const sessionId = await createSession(url);
+    await promptAndWaitReply(url, sessionId, 'this one counts');
+    // The write happens on the prompt path (`noteUsed`), and the reply can settle a beat before
+    // the flush lands — poll rather than assume ordering the bridge does not promise.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && mapRows(mapPath).length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(mapRows(mapPath).length).toBeGreaterThan(0);
   });
 });
 
