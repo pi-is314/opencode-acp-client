@@ -48,6 +48,7 @@ export OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP_DIR/sessions.json"
 # nothing would fail the assignment and silently kill the whole script.
 matching_pids() { { pgrep -f "$1" 2>/dev/null || true; } | sort | tr '\n' ' '; }
 snapshot_matching() { matching_pids "$1"; }
+SERVICE_BEFORE="$(matching_pids 'dist/index\.js supervisor')"
 no_leftovers() {  # $1 = pattern, $2 = pids that belonged to this run, $3 = label, $4 = seconds
   # Waiting *before* the assertion is not enough — that version could see nothing
   # and have the very next check see something, which is how this failed one run in
@@ -160,6 +161,24 @@ else
 fi
 
 no_leftovers 'fake-opencode-tui\.mjs' "$TUI_BEFORE" leftovers || true
+
+# ★ The DEFAULT launch attaches to the shared service, which — by design — OUTLIVES the TUI. So
+# unlike the TUI and the agent, a service still running here is not a leak: it is the feature. What
+# must be asserted is that the run's own service is then stopped cleanly, not that it died with the
+# client.
+#
+# Measured before this: the gate printed `✓ no leftover agent` while
+# `dist/index.js supervisor --supervisor-port 57065` (ppid 1, env `FAKE_TUI_EXIT=7`, set only by this
+# file) outlived the run by twenty minutes and held `service.json`. The check below closes that
+# loop: stop what this run started, and only then require nothing of ours is left.
+SERVICE_LEFT="$(new_since 'dist/index\.js supervisor' "$SERVICE_BEFORE")"
+if [ -n "$SERVICE_LEFT" ]; then
+  echo "  · this run started a service; stopping it: $SERVICE_LEFT"
+  for pid in $SERVICE_LEFT; do kill "$pid" 2>/dev/null || true; done
+  sleep 2
+  for pid in $SERVICE_LEFT; do kill -9 "$pid" 2>/dev/null || true; done
+fi
+no_leftovers 'dist/index\.js supervisor' "$SERVICE_BEFORE" service || true
 
 # ---------------------------------------------------------------------------
 echo
