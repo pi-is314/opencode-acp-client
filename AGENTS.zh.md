@@ -186,8 +186,8 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
                   #   跑完自动归档 dsh 的测试会话；不在总闸里（需要真 agent，见 e2e-real-agent 的同类约定）
 ```
 
-- **测试现状（本机实测）：29 文件 / 480 passed / ★ 0 skipped。**
-  README 的状态表是**手写的**，改动测试时记得同步它。
+- **测试不变量：完整单测套件（`pnpm test`）必须全绿且 ★ 0 skipped。**
+  当前文件数与用例总数以运行 `pnpm test` 为准，不在文档里手写精确数字（避免过期与跨 PR 合并冲突）。
 - ★ **不要引入 skip，也不要用 `fetch` 读 SSE。** vitest 下 `fetch` 会缓冲，读永远不返回；
   **用 `node:http`**（真 socket）。两个连带的事实：① 订阅是异步建立的，先 `openStream` 后立刻动作会丢掉最早的事件
   （现在 `await reader.ready`）；② 一个"事后才订阅"的读法**永远看不到更早的事件**（hub 的环形缓冲不给新订阅者重放）。
