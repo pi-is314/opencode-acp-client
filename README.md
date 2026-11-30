@@ -56,17 +56,24 @@ startup and reported rather than guessed.
 ## Use
 
 ```bash
-oc-acp-client -- dsh --profile acp     # dsh's built-in ACP profile
-oc-acp-client -- qwen --acp            # qwen-code
-oc-acp-client -- opencode acp          # our bridge turns `opencode acp` back into opencode's own http protocol :)
+oc-acp-client -- dsh --profile acp                                    # dsh's built-in ACP profile
+oc-acp-client -- opencode acp                                         # opencode's own ACP entry point
+oc-acp-client -- npx -y @agentclientprotocol/claude-agent-acp         # Claude
+oc-acp-client -- npx -y @agentclientprotocol/codex-acp                # Codex
 ```
 
 The command after `--` is the agent; anything that speaks ACP over stdio works. One command
 starts the TUI plus the adapter layer; quitting the TUI (or Ctrl-C) stops the agent too, leaving
 no stray processes.
 
+**These four are the ones verified here**, and the depth differs — see
+[docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md) for what was actually measured against
+each (`dsh` has a full end-to-end run; `opencode acp`, `claude` and `codex` have their `initialize`
+reply read and it is recorded, not assumed).
+
 Beyond those, plenty of other agents implement ACP — for example
 [gemini-cli](https://github.com/google-gemini/gemini-cli) (`gemini --acp`),
+[qwen-code](https://github.com/QwenLM/qwen-code) (`qwen --acp`),
 [Pi](https://github.com/badlogic/pi-mono) (through the [pi-acp](https://github.com/svkozak/pi-acp) adapter),
 [GitHub Copilot](https://github.com/features/copilot),
 [Kimi CLI](https://github.com/MoonshotAI/kimi-cli),
