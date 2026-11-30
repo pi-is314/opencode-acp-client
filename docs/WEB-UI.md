@@ -162,7 +162,25 @@ the TUI never asked for a web UI, and the proxy is the part that depends on anot
 
 ---
 
-## 5.5 Windows: the bridge is fine, the page's own navigation is not
+## 5.5 The one real requirement: the helper must be opencode v2
+
+★ **Measured the expensive way.** A Windows VM's `opencode` was **1.19.6**, and its web UI is a
+different program: it asks `/project`, `/session/status`, `/provider`, `/path` — **no `/api/` prefix**
+— while this bridge implements the v2 surface. The result was a page that loaded, painted its chrome,
+and left `<main>` empty while every request it made answered 200. Hours went into doubting the
+browser (Edge, then Chrome), the launcher, the path separators, the directory and the DOM before the
+page's own request list gave it away in one line.
+
+The bridge now refuses a v1 helper at startup, with the version in the message. It cannot make a v1
+page speak v2, and a page that renders nothing looks exactly like a bridge bug.
+
+### What that means for the Windows web-UI e2e
+
+The Windows VM still has v1 installed, so its web-UI run reports 8 of 11 — **the harness is correct
+and the environment is not**. The same bridge, the same page and the same assertions pass on macOS
+(15/15) and Linux (15/15), where v2 is installed. Re-run it after installing opencode v2 there.
+
+## 5.6 Windows: the bridge is fine, the page's own navigation is not
 
 Measured on Windows 11 with headless Edge. The bridge passed everything the harness asks of it —
 the helper served the page, every asset came from our origin, `/api/*` was answered here, and

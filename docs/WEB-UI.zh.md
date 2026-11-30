@@ -157,6 +157,23 @@ desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由
 真人手动操作 Edge 时能不能看到那一行是**未验证**的 —— 那需要真实桌面会话，和 daemon 在 Windows 上的缺口
 是同一个（见 [DAEMON.zh.md](DAEMON.zh.md)）。
 
+## 5.5 唯一真正的要求：helper 必须是 opencode v2
+
+★ **这个教训是付出很大代价才换来的。** 一台 Windows 虚拟机上装的是 **opencode 1.19.6**，它的
+web UI 是另一个程序：它请求 `/project`、`/session/status`、`/provider`、`/path` —— **没有 `/api/`
+前缀** —— 而本桥实现的是 v2 接口面。结果是页面加载了、画出了它的框架，`<main>` 却是空的，而它
+发出的每个请求都返回 200。花了好几个小时去怀疑浏览器（先 Edge 后 Chrome）、launcher、路径分隔符、
+目录和 DOM，最后是页面自己的请求列表一行就给出了答案。
+
+桥现在在启动时拒绝 v1 的 helper，并把版本写进错误信息。它没法让 v1 的页面说 v2 的话，而一个什么都
+不渲染的页面看起来和桥的 bug 一模一样。
+
+### 这对 Windows 的 web UI e2e 意味着什么
+
+那台 Windows 虚拟机上装的还是 v1，所以它的 web UI 运行报 11 项里的 8 项 —— **harness 是对的，
+环境不对**。同一个桥、同一个页面、同一组断言在装了 v2 的 macOS（15/15）和 Linux（15/15）上全部
+通过。在那边装上 opencode v2 之后重跑即可。
+
 ## 6. 测了什么，用什么测
 
 `scripts/e2e-web.mjs` —— 一个真实的 `opencode serve` 当 helper，桥挡在前面，无头浏览器驱动页面：需要登录

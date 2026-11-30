@@ -377,6 +377,22 @@ export class Supervisor {
     const binary = this.options.opencodeBinary ?? resolveOpenCodeBinary().path;
     if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
 
+    // ★ The page is borrowed, so the version matters twice over: opencode v1 serves a DIFFERENT web
+    // UI (it asks `/project`, `/session/status`, `/provider` — no `/api/` prefix) and this bridge
+    // implements the v2 surface. Handing a v1 page to a v2 bridge produces a page that loads, paints
+    // its chrome, and leaves `<main>` empty while every request it does make succeeds — measured on
+    // a Windows VM whose `opencode` was 1.19.6, after hours spent doubting everything else.
+    //
+    // Failing here is the honest answer: the bridge cannot make a v1 page speak v2.
+    const helperVersion = await readHelperVersion(binary);
+    if (helperVersion !== undefined && helperVersion.major < 2) {
+      throw new Error(
+        `the web UI needs opencode v2, but ${binary} is v${helperVersion.major}.${helperVersion.minor}.${helperVersion.patch}. ` +
+          `Its page speaks the v1 API (no /api prefix) and this bridge serves v2, so the page would paint its chrome and show nothing. ` +
+          `Install opencode v2 and point OPENCODE_BIN at it.`,
+      );
+    }
+
     const port = await freePort();
     this.log(`[supervisor] starting the web-UI helper (${binary} serve --port ${port})`);
     const child = spawn(
@@ -610,6 +626,30 @@ export async function stopBridgesFromOtherVersions(
     if (isAlive(pid)) {
       onLog?.(`[upgrade]   ${pid} did not stop; leaving it alone rather than orphaning its agent`);
     }
+  }
+}
+
+/**
+ * Read `opencode --version`, or `undefined` when it cannot be read.
+ *
+ * ★ Undefined rather than a failure: a binary that will not answer `--version` is a problem the
+ * helper will report for itself in a moment, and refusing here would turn an unrelated quirk into a
+ * "web UI unavailable". The guard exists for the case that is silent — a v1 page that loads fine.
+ */
+async function readHelperVersion(
+  binary: string,
+): Promise<{ major: number; minor: number; patch: number } | undefined> {
+  const { execFileSync } = await import('node:child_process');
+  try {
+    const run =
+      process.platform === 'win32'
+        ? execFileSync('cmd.exe', ['/d', '/s', '/c', `""${binary}" --version"`], { encoding: 'utf8' })
+        : execFileSync(binary, ['--version'], { encoding: 'utf8' });
+    const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(run);
+    if (!match) return undefined;
+    return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+  } catch {
+    return undefined;
   }
 }
 
