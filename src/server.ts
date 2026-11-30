@@ -355,7 +355,18 @@ export class BridgeServer {
    */
   private resolvedWebProxy: string | null | undefined;
 
-  constructor(private readonly options: BridgeServerOptions) {
+  constructor(readonly options: BridgeServerOptions) {
+    // ★ Normalise the workspace once, at the boundary. On Windows a caller can pass
+    // `C:/Users/...` (Git Bash's `mktemp`, a config file, a hand-typed path) while Node's own APIs
+    // and the opencode web page speak `C:\\Users\\...`; the page keys its project list by exact
+    // string, so the two spellings never match and it renders an EMPTY main area while every request
+    // succeeds. Measured: `/api/location` answered `C:/Users/poet/...`, the page asked
+    // `/api/session` and never `/api/project`, and `<main>` stayed empty.
+    //
+    // `realpathSync` both canonicalises separators and resolves symlinks; a path it cannot resolve
+    // (an agent workspace that does not exist yet) keeps its own spelling, which is the honest
+    // fallback — inventing a normalisation for a path we cannot verify would be worse.
+    this.options = { ...options, directory: normaliseSeparators(options.directory) };
     this.clientVersion = options.clientVersion ?? CLIENT_VERSION_HINT;
     this.sessionMap = new SessionMap((line) => this.log(line));
     this.hub = new SseHub();
@@ -6341,6 +6352,24 @@ function guessImageMime(name: string): string {
  * same directory spelled two ways, and comparing or hashing the raw strings split one
  * workspace into two identities.
  */
+/**
+ * Make a workspace path use the platform's own separator.
+ *
+ * ★ NOT `realpathSync`, deliberately. On macOS `/var/...` and `/private/var/...` are the same place,
+ * and a client that named one must be answered with that one — a session it is showing stays its
+ * session. Resolving links here rewrote `/var/...` into `/private/var/...` and made the client lose
+ * its own tab (a regression this test caught immediately).
+ *
+ * Windows is the case that needs the other half: `C:/Users/x` and `C:\Users\x` are one directory but
+ * two keys, and the web page matches its project list by exact string — so `/api/location` answering
+ * the first spelling while the page built keys from the second left `<main>` empty with every request
+ * succeeding. Separators are all this may change; the shape of the path stays the caller's.
+ */
+export function normaliseSeparators(directory: string): string {
+  if (process.platform !== 'win32') return directory;
+  return directory.replace(/\//g, '\\');
+}
+
 export function canonicalPath(directory: string): string {
   try {
     return realpathSync(directory);
