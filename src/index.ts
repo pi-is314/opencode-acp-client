@@ -913,7 +913,16 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // One client = one agent: a resumed session (or -c) carries its agent in the map,
   // so an agent command alongside it is either redundant or the old ambiguity —
   // refuse it. `--` is for STARTING a new session only.
-  if (standalone && !agentCommand) {
+  // ★ `--standalone` needs an agent, but a RESUMED session already names one: the map stores the
+  // command that created it (`agent: {command, args}`), and that is exactly what the private bridge
+  // reattaches. Refusing here made `--standalone -s <id>` impossible — which is the form every
+  // epilogue case uses, so `scripts/e2e-epilogue.sh` launched a client that exited on its first
+  // line (0-byte log, `Pane is dead (status 1)`).
+  //
+  // So the requirement is "an agent is known", not "an agent was typed": the resume path resolves
+  // it from the map, and only a bare `--standalone` with neither shapes an error — refused below,
+  // where the agent command is finally resolved, because only there can the map be consulted.
+  if (standalone && !agentCommand && session === undefined && !continueSession) {
     throw new Error('--standalone needs an agent: the private bridge must know whom to drive');
   }
   if ((session || continueSession) && agentCommand) {
