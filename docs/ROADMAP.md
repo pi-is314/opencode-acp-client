@@ -1,4 +1,4 @@
-# Roadmap — two things we know we owe, and deliberately do **not** do in this version
+# Roadmap — three things we know we owe, and deliberately do **not** do in this version
 
 > 中文版：[ROADMAP.zh.md](ROADMAP.zh.md)
 
@@ -201,9 +201,38 @@ architecture.
 
 ---
 
+## 4. Support ACP's HTTP transport
+
+**What.** Today `oc-acp-client -- <command>` can only drive an agent that **starts as a command and
+speaks ACP over stdio** — the bridge treats that process's stdin/stdout as the ACP channel. ACP
+defines a second transport (HTTP) which is not implemented here, so an agent that offers only HTTP
+cannot be driven.
+
+**Why not now:**
+
+1. **Nearly every ACP agent offers stdio.** ACP's reference client is Zed, which uses stdio, so stdio
+   support is the norm on the agent side; all eleven agents listed in
+   [AGENT-CAPABILITIES.md](AGENT-CAPABILITIES.md) are stdio.
+2. **A session has ONE transport.** Adding HTTP is not "another pipe" — it is a different connection
+   lifecycle (who listens, who reconnects, whether a disconnect ends the session). It does not fit the
+   stdio model where "the process is the channel: it lives, the channel lives; it dies, we know at
+   once", and the whole error path would have to be rethought.
+3. **There is no real HTTP-only agent to verify against.** This repository does not claim a
+   capability it has not exercised (`AGENTS.md`, non-negotiable #1).
+
+**Questions to answer first:**
+
+1. Who serves the endpoint — the user (we only connect) or us?
+2. The session map behind `-s`/`-c` pairs "the id we showed" with "the id the agent answers to". Does
+   HTTP have the same notion?
+3. Does a reconnect continue a session, or start another? Does the HTTP transport define resume?
+4. When an agent offers both transports, how is one chosen — automatically, or by the user?
+
+**Reference**: <https://agentclientprotocol.com/protocol/v1/overview> (the transport section).
+
 ## Outside the list
 
-These two are **independent of each other** and can be taken on separately as needed. If more
+These three are **independent of each other** and can be taken on separately as needed. If more
 items appear later, add them here rather than scattering them across documents —
 `KNOWN-ISSUES.zh.md` records **things that happened and are not fixed yet**; this page records
 **features not started**.

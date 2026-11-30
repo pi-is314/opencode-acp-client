@@ -1,4 +1,4 @@
-# Roadmap — 已知要做、但**当前版本不做**的两件事
+# Roadmap — 已知要做、但**当前版本不做**的三件事
 
 > English: [ROADMAP.md](ROADMAP.md)
 
@@ -171,7 +171,32 @@ desktop 都撞端口。任何 desktop 实验之后，
 
 ---
 
+## 4. 支持 ACP 的 HTTP transport
+
+**做什么**：现在 `oc-acp-client -- <命令>` **只能接能以命令启动、说 ACP stdio 的 agent** ——
+桥把那条命令进程的 stdin/stdout 当作 ACP 通道。ACP 规范里还有第二种 transport（HTTP），我们没有实现，
+所以**只提供 HTTP 的 ACP agent 接不了**。
+
+**为什么不做（现在）**：
+
+1. **几乎所有 ACP agent 都提供 stdio**：ACP 的主要客户端是 Zed，它走 stdio，所以 agent 侧的 stdio
+   支持是常态；我们列出的 11 个全是 stdio。
+2. **一个 session 只有一种 transport**：接 HTTP 不是"多一条管道"，而是另一套连接生命周期（谁监听、
+   谁重连、断开算不算结束）—— 和 stdio 那条"进程在，通道就在；进程死，立刻知道"的模型完全不同，
+   要重新想清楚整条错误处理链。
+3. **没有真实的 HTTP-only agent 可以用来验证**。按本仓的规矩，没验证过的能力不写进宣称
+   （`AGENTS.md` 非协商条款 1）。
+
+**动手前要先答的问题**：
+
+1. 谁起这个 HTTP 端点？用户自己起（我们只连），还是我们也负责起？
+2. `-s`/`-c` 用的 session map 是"我们记得的 id → agent 的 id"，HTTP 那边有没有同样的概念？
+3. 断线重连算不算新会话？ACP 的 HTTP transport 有没有 resume 语义？
+4. 一个 agent 同时提供两种 transport 时，怎么选、要不要让用户选？
+
+**参考**：<https://agentclientprotocol.com/protocol/v1/overview>（transport 一节）。
+
 ## 记录之外
 
-这两件事**互不依赖**，可以按需要单独做。若以后有了更多待办，加在这一页而不是散落在各文档里
+这三件事**互不依赖**，可以按需要单独做。若以后有了更多待办，加在这一页而不是散落在各文档里
 ——`KNOWN-ISSUES.zh.md` 记的是**已经发生、还没修好**的问题，这一页记的是**还没开始**的功能。

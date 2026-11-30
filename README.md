@@ -62,10 +62,15 @@ oc-acp-client -- agy acp
 oc-acp-client -- qwen --acp
 ```
 
-Beyond these four, the test scripts have also driven `codex-acp`, `claude-acp`, `pi-acp`,
-`gemini --acp`, `copilot --acp`, `qodercli --acp` and `kimi acp` — seven more. In principle any
-other ACP-compatible agent works too; every compatible agent is listed here:
-<https://agentclientprotocol.com/get-started/agents>
+Beyond these four, the test scripts have also driven
+[codex-acp](https://github.com/agentclientprotocol/codex-acp),
+[claude-acp](https://github.com/agentclientprotocol/claude-agent-acp),
+[pi-acp](https://github.com/svkozak/pi-acp),
+[gemini --acp](https://geminicli.com/),
+[copilot --acp](https://docs.github.com/en/copilot/how-tos/copilot-cli),
+[qodercli --acp](https://qoder.com/cli) (plus the CN build, [qoder.cn/cli](https://qoder.cn/cli)) and
+[kimi acp](https://www.kimi.com/code) — seven more. In principle any other ACP-compatible agent works
+too; every compatible agent is listed here: <https://agentclientprotocol.com/get-started/agents>
 
 **Resuming a session:**
 
