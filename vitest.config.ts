@@ -11,6 +11,17 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     testTimeout: 20_000,
+    // ★ The HOOKS need the same headroom, and they did not have it.
+    //
+    // `testTimeout` covers the body only: vitest keeps its own 10 s default for `beforeEach` /
+    // `afterEach`. Teardown here closes real HTTP servers one at a time (`servers.pop()?.close()`),
+    // and with 33 files in parallel one close took longer than 10 s — measured as
+    // `Error: Hook timed out in 10000ms` in `tests/scenarios.test.ts`, on the test that spawns a
+    // deliberately non-existent agent binary, so teardown was walking a path the rest of the block
+    // never reached. It never failed when that file ran alone.
+    //
+    // Same reasoning as the line above: this is headroom for a real socket, not a licence to hang.
+    hookTimeout: 20_000,
     // The bridge writes its session-id map from inside the test process; this points it at a
     // scratch file so the suite can never touch the user's real state directory.
     setupFiles: ['tests/setup-env.ts'],
