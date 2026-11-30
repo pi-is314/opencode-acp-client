@@ -1487,22 +1487,30 @@ if [ "$MODE" = "restore-turn" ]; then
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer after restart' 180 \
     || fail "the TUI never became ready after the restart"
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 1
-  tmux send-keys -t "$CLIENT" l
-  # 120s, not 30. A full gate measured this list arriving just AFTER a 30s deadline and
-  # the very next assertion passing on the same screen — the bridge has just restarted, so
-  # the TUI re-opens SSE, re-reads `/api/session` and only then paints the rows, and under
-  # the gate's load that took longer than half a minute. The wait is for an EVENT (the row
-  # appearing), never a performance claim, so a longer ceiling only costs time when the
-  # list is genuinely missing.
+  # ★ The gesture can be DROPPED, so it is retried rather than given a bigger ceiling.
   #
-  # ★ 240s, raised from 120: in a full gate — eleven modes of sustained tmux load behind this
-  # one — the row still missed a 120 s deadline while the very next assertion passed on the same
-  # screen, and the mode passed every time run alone. That is a load ceiling, not a missing row,
-  # so the ceiling moves; a genuinely absent row costs the extra two minutes once.
-  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 240 \
-    || fail "the restarted bridge's session list did not offer $SID"
+  # This block used to send `C-x`, `l` once and then wait up to 240 s. Measured: it timed out at
+  # 240 s with a quiet machine, and the assertion two lines later — same regex, 30 s — passed
+  # immediately. The difference between them was one `Enter`, which means the LIST HAD NEVER
+  # OPENED: `l` had been swallowed while the TUI was still settling after its restart, and no
+  # amount of waiting brings up a dialog nobody asked for.
+  #
+  # So the retry is on the gesture, not on the clock: if the row is not on screen within a short
+  # window, open the list again. A genuinely absent row still fails, after `LIST_ATTEMPTS` tries.
+  local attempt row_seen=0
+  for attempt in 1 2 3 4; do
+    tmux send-keys -t "$CLIENT" C-x
+    sleep 1
+    tmux send-keys -t "$CLIENT" l
+    if wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 25; then
+      row_seen=1
+      break
+    fi
+    # Escape whatever half-open state this is in before trying the gesture again.
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 1
+  done
+  [ "$row_seen" = 1 ] || fail "the restarted bridge's session list did not offer $SID"
   tmux send-keys -t "$CLIENT" Enter
   # The restored-transcript text is a *precondition helper*, not this mode's purpose. Under a
   # full gate (sustained tmux load from the eleven modes before this one) the client's
