@@ -107,9 +107,13 @@ oc-acp-client --name qwen -- ./scripts/qwen-wrapper
 
 ## web UI 的 helper
 
-`--web-password`（或 `OPENCODE_WEB_PASSWORD`）把页面打开，**在那之前什么都不变**：第一次
-`GET /` 才会请 service 起一个 `opencode serve`，并从它那里转发页面。一个 helper 服务所有
+**`serve` 发页面**（`oc-acp-client serve`，和 opencode 的 `serve` 一样），在那之前什么都不变：
+第一次 `GET /` 才会请 service 起一个 `opencode serve`，并从它那里转发页面。一个 helper 服务所有
 daemon，因为它提供的东西 —— 一份编译产物 —— 与哪个 agent 在驱动会话毫无关系。
+
+★ **以前是用户自己起那个 `opencode serve`**（`--web-proxy` + `--web-password`）。两个 flag 现在
+是内部参数：service 用它们告诉每个 bridge 页面从哪来，`scripts/e2e-web.mjs` 用它们注入一个 v1
+helper 去验证版本门控。**help 里不再出现**，用户也不需要知道。
 
 "这是 service 起的"这个标记是 `--cors oc-acp-client-helper://<supervisor-pid>`，它出现在
 helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参数不是选项；而**环境变量在 Windows 上读

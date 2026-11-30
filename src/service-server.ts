@@ -113,6 +113,81 @@ export function watchStdinLease(onClosed: () => void): () => void {
   };
 }
 
+/**
+ * Start an `opencode serve` and answer where it is.
+ *
+ * The page bytes live in that binary — opencode compiles its web UI — so every route that wants to
+ * show it needs a running one. The service keeps a single shared instance for every bridge it
+ * owns; a standalone `serve` has no service to ask, so it starts one of its own and lets its
+ * shutdown take it away.
+ *
+ * ★ The version gate is not paranoia: opencode v1 serves a DIFFERENT page (it asks `/project`,
+ * `/session/status`, `/provider` — no `/api/` prefix) and this bridge implements v2, so a v1 page
+ * paints its chrome and leaves `<main>` empty while every request it makes succeeds. Measured on a
+ * Windows VM whose `opencode` was 1.19.6.
+ */
+export async function startLocalWebHelper(explicitBinary?: string): Promise<string> {
+  const binary = explicitBinary ?? resolveOpenCodeBinary().path;
+  if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
+  const helperVersion = await readHelperVersion(binary);
+  if (helperVersion !== undefined && helperVersion.major < 2) {
+    throw new Error(
+      `the web UI needs opencode v2, but ${binary} is v${helperVersion.major}.${helperVersion.minor}.${helperVersion.patch}. ` +
+        `Its page speaks the v1 API (no /api prefix) and this bridge serves v2, so the page would paint its chrome and show nothing. ` +
+        `Install opencode v2 and point OPENCODE_BIN at it.`,
+    );
+  }
+  const port = await freePort();
+  const child = spawn(
+    binary,
+    ['serve', '--hostname', '127.0.0.1', '--port', String(port), '--cors', 'oc-acp-client-helper://standalone'],
+    { detached: false, stdio: 'ignore' },
+  );
+  // ★ A missing or unrunnable binary emits `error` on the child, and an unhandled `error` event on a
+  // ChildProcess is a throw — measured with `OPENCODE_BIN=/nonexistent/opencode`: the whole `serve`
+  // died on `spawn … ENOENT`, taking `/api/*` with it, because the failure surfaced as an exception
+  // rather than as the promise this function returns. The bridge's own work does not depend on the
+  // page, so this must reject the page request and leave everything else answering.
+  const spawnFailure = new Promise<never>((_, reject) => {
+    child.once('error', (error: Error) => {
+      reject(new Error(`could not start the web-UI helper (${binary}): ${error.message}`));
+    });
+  });
+  spawnFailure.catch(() => undefined);
+  // One-shot: the caller is a `serve` that owns its own lifetime, so the page lives exactly as long
+  // as the bridge that borrowed it.
+  process.once('exit', () => {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* gone */
+    }
+  });
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    // The spawn error (if any) wins immediately: waiting the full minute for a binary that was
+    // never there is a minute of a blank page.
+    await Promise.race([
+      new Promise((done) => setTimeout(done, 250)),
+      spawnFailure,
+    ]).catch((error: unknown) => {
+      throw error;
+    });
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
+      if (response.ok) return `http://127.0.0.1:${port}`;
+    } catch {
+      /* not up yet */
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    /* gone */
+  }
+  throw new Error(`the web-UI helper (${binary}) never started answering on port ${port}`);
+}
+
 export class Service {
   readonly #agents = new Map<string, ManagedAgent>();
   #server: http.Server | undefined;

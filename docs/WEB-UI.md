@@ -57,26 +57,39 @@ browser ──GET /──────────▶ bridge ──plain GET─�
   no caching by the bridge beyond what the helper's own `cache-control` says: the filenames are
   content-hashed, so re-fetching costs one round trip per asset per page load and never serves a
   stale build after an upgrade.
-- **Off by default.** Without `--web-proxy <url>` the bridge behaves exactly as before and serves no
-  page. A person running the TUI should not have an HTTP server with a browser UI on it that they
-  did not ask for.
+- **`serve` is what serves it.** A TUI launch serves no page: a person running the TUI should not have
+  an HTTP server with a browser UI on it that they did not ask for. `serve` does, because that is the
+  command opencode describes as "Start the v2 API **and web server**".
 
 ---
 
-## 3. How the helper is started, and why the bridge does not start it
-
-`--web-proxy <url>` names a **running** `opencode serve`:
+## 3. How the helper is started
 
 ```bash
-opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
-★ **The bridge does not spawn the helper.** Spawning it would mean managing a second process's
-lifecycle, its port, and its password — and the `opencode` binary the bridge already resolves is the
-one it runs the TUI from, whose `serve` may be a different version from the bundle someone wants.
-Naming a URL keeps the decision with the person, and keeps one obvious failure ("nothing is
-listening there") instead of two ("it did not start" / "it started but the bundle is wrong").
+**That is the whole invocation.** No address, no password, no second terminal: `serve` starts an
+`opencode serve` the first time somebody asks for the page, borrows its bytes, and re-serves them on
+its own address.
+
+★ **It used to be the user's job.** The original design handed the helper to whoever wanted the page
+(`--web-proxy <url>` + `--web-password`), on two grounds: spawning it means managing a second
+process's lifecycle, port and password, and the `opencode` binary the bridge resolves may not be the
+bundle someone wanted. **Both grounds are real, but the price was wrong** — it made the user learn
+our plumbing, and it put two flags in the help that opencode does not have at all, while opencode's
+own `serve` carries the page and needs neither. Once the service was unified, the "one more process
+to manage" was already its job, so:
+
+- **Who starts it**: the service starts one and every bridge shares it; a standalone `serve` starts
+  its own, which goes away with it.
+- **The port**: `freePort()` picks it, nothing exposes it.
+- **The password**: generated per run and recorded beside opencode's own in `service.json`'s
+  `password`; loopback never presents it.
+- **The version**: `readHelperVersion` still gates it, and a v1 helper is refused with the version it
+  found — that concern was not removed by starting it here, it is caught by the check.
+- **`--web-proxy` is still parsed**, but as an internal parameter the service uses to tell each
+  bridge where the page comes from. **It no longer appears in the help**, and no user needs it.
 
 ★ **The helper needs no password, and gets none.** It listens on loopback and is reachable only from
 this machine; the browser never talks to it. The bridge's own port is the one that faces the
@@ -102,9 +115,10 @@ situation, because the desktop at least is not a URL a person bookmarks.
 
 So this feature brings a password with it:
 
-- `--web-password <pass>`, or `OPENCODE_WEB_PASSWORD`, is required **when the page is served**.
-  Without one, `--web-proxy` is refused at startup with one sentence saying so, because a browser UI
-  with no password is the one combination this must not ship.
+- **A password is generated per run** (unless `OPENCODE_WEB_PASSWORD` is set) and recorded in
+  `service.json`'s `password` — the same field, in the same place, as opencode's own. It is asked
+  only of **non-loopback** requests, which is `opencode serve`'s rule: the TUI, the desktop and a
+  browser on this machine all come over loopback and never present it.
 - The bridge answers `401` with `WWW-Authenticate: Basic realm="Secure Area"` for `/api/*` unless
   the request carries the password — as Basic, or as `?auth_token=<base64("opencode:<pass>")>`, the
   two forms the page and the pair link already use. Implemented to the same rule as the helper, so
@@ -151,8 +165,8 @@ serves files and nothing else is asked of it.
 
 | Situation | What happens |
 |---|---|
-| `--web-proxy` unset | no page; every path behaves exactly as before |
-| `--web-proxy` set, no password | **refused at startup**, one sentence |
+| a TUI launch (no `serve`) | no page; every path behaves exactly as before |
+| the helper is opencode v1 | **refused at startup**, naming the version it found (a v1 page speaks the v1 API) |
 | helper not reachable | `GET /` answers `502` with one line of text; `/api/*` is unaffected — the TUI and the desktop on that bridge keep working |
 | helper answers 404 for an asset | that asset is a `404`; the page shows its own broken state |
 | helper is a different opencode version | the page loads and talks to **our** API; anything the bundle expects from `/api/*` that we do not answer is the ordinary compatibility question, not this feature's |
@@ -182,10 +196,24 @@ nothing. Install opencode v2 and point OPENCODE_BIN at it.
 It cannot make a v1 page speak v2, and a page that renders nothing looks exactly like a bridge bug.
 
 ★ **Where the check lives, and why there.** The TUI launch already refused a v1 (`launchClient`'s
-`version.supported` gate). `serve` itself never touches opencode — it only needs one when
-`--web-proxy` asks for a page — so that is the one remaining path, and it is now guarded too. A
-`serve` run with no `--web-proxy` still starts happily on a machine with no opencode at all, which is
-correct: nothing about it needs one.
+`version.supported` gate). `serve` now needs opencode on EVERY run, because it serves the page by
+default — so the same gate applies there too, in `startLocalWebHelper` and in the service's helper.
+
+★ **A machine with no opencode at all** is the one case worth naming, and it was measured with
+`OPENCODE_BIN=/nonexistent/opencode`:
+
+```
+GET /api/health  -> 200                                  (the bridge's own work is unaffected)
+GET /            -> 404 "not implemented: GET /"
+log: [web] could not start the web-UI helper: … spawn /nonexistent/opencode ENOENT
+```
+
+The first attempt at this was worse than a 404: the failed `spawn` emits `error` on the child, an
+unhandled `error` event on a ChildProcess is a throw, and `serve` died on it — taking `/api/*` with
+it. The page's failure must never be the bridge's failure, so the spawn error now rejects the page
+request and leaves everything else answering. The reason is in the log rather than on the page,
+which is the noisier of the two truths and the one an operator can act on: point `OPENCODE_BIN` at
+a v2 install to get the page.
 
 ### What that means for the Windows web-UI e2e
 

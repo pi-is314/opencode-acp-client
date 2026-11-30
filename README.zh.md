@@ -96,18 +96,20 @@ agent 隔离（`~/.opencode-acp-client/opencode/<agent-slug>/`），属于其它
 
 ### 使用 opencode web UI
 
-同一套界面也是一个网页。桥从自己的 origin 发它，页面借自一个运行中的 `opencode serve` —— API 仍然是
-桥的，所以页面是在和你的 agent 对话，而不是和 opencode 自己的会话。所以两个进程都要有：
+同一套界面也是一个网页，由 `serve` 从自己的 origin 发出来：
 
 ```bash
-opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 \
-  --web-password "$(openssl rand -hex 16)" . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
-打开 `http://127.0.0.1:8765/`，用起来和 desktop 一样。带 `--web-proxy` 时**必须给密码** —— 这个页面
-能驱动 agent，而且它是一个会被收藏的 URL。只有其它机器发来的请求会被要求，本机的 TUI 和 desktop 走
-loopback，不受影响。也可以用 `OPENCODE_WEB_PASSWORD`，免得留在 shell 历史里。
+打开 `http://127.0.0.1:8765/`，用起来和 desktop 一样。**别的什么都不用起** —— 页面的字节就是 opencode
+编译好的 web UI，所以 `serve` 会在第一次用到时自己起一个 `opencode serve` 去取它（有 service 时全机共用
+一个，没有时自己起一个），再在自己的地址上转发。API 仍然是桥的，所以页面是在和你的 agent 对话，而不是
+和 opencode 自己的会话。
+
+密码每次运行生成一次，和 opencode 自己那个一起记在 `service.json` 里。只有其它机器发来的请求会被要求，
+本机的 TUI、desktop、浏览器走 loopback，从不带它 —— 这和真实的 `opencode serve` 是同一条规则。想自己
+定密码就设 `OPENCODE_WEB_PASSWORD`。
 
 ### 使用 opencode desktop
 

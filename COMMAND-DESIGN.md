@@ -113,8 +113,9 @@ oc-acp-client supervisor                  # 前台跑 service（旧拼写）
 
 ★ 一个例外，有理由：
 
-- **`--web-proxy` / `--web-password`**：opencode 的 server **自己提供**页面；我们借用
-  `opencode serve` 的页面，所以必须告诉桥去哪儿拿。
+- ~~**`--web-proxy` / `--web-password`**~~ —— **已降级为内部参数**：`serve` 现在自己起那个 helper
+  并自己生成密码，所以这两个 flag 从 help 里删掉（opencode 也没有它们）。保留解析只为了让
+  service 把地址传给每个 bridge，以及让 `scripts/e2e-web.mjs` 注入一个 v1 helper 验证版本门控。
 
 ★ **`ps` / `stop` / `--bridge-port` / `--bridge-host` / `--no-tui` / `--bridge-log` / `sessions`
 全部删除。** 用户明确说不考虑兼容性，而 `serve` 和 `service` 已经覆盖了它们要表达的一切：

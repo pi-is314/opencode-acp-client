@@ -103,20 +103,22 @@ refused (`404`). `--` is for a **new** session only.
 
 ### Using the opencode web UI
 
-The same interface is also a web page. The bridge serves it from its own origin, borrowing the page
-from a running `opencode serve` — the API stays the bridge's, so the page talks to your agent rather
-than to opencode's own sessions. That needs both processes:
+The same interface is also a web page, served by `serve` from its own origin:
 
 ```bash
-opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 \
-  --web-password "$(openssl rand -hex 16)" . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
-Open `http://127.0.0.1:8765/`; it behaves like the desktop. **A password is required** whenever
-`--web-proxy` is set — the page can drive the agent and it is a URL someone will bookmark. It is
-asked only of requests from other machines: the TUI and the desktop on this machine connect over
-loopback and are unaffected. `OPENCODE_WEB_PASSWORD` works too, so it stays out of the shell history.
+Open `http://127.0.0.1:8765/`; it behaves like the desktop. **Nothing else to start** — the page's
+bytes are opencode's compiled web UI, so `serve` starts an `opencode serve` for them on first use
+(one per machine when a service is running, one of its own otherwise) and re-serves it on its own
+address. The API is still the bridge's, so the page talks to your agent rather than to opencode's own
+sessions.
+
+A password is generated per run and kept beside opencode's own in `service.json`. It is asked only of
+requests from other machines: loopback callers — the TUI, the desktop, a browser on this machine —
+never present it, which is exactly what a real `opencode serve` does. Set
+`OPENCODE_WEB_PASSWORD` to choose your own.
 
 ### Using opencode desktop
 

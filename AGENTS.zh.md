@@ -23,7 +23,8 @@
 > `-- <agent>`，因为 daemon 是按 agent 认的。`oc-acp-client -- agent` 接 daemon；`--server <url>`
 > 接一个已经在跑的；`--standalone` 在本进程里跑私有桥；`serve` 是前台桥；`service start|stop|status`、`pair` 管 supervisor。按 agent 过滤一律写
 > `-- <agent>`，**精确匹配**，用在 `ps` / `session list` / `pair` 上。设计与背后的每个决定见
-> [COMMAND-DESIGN.md](COMMAND-DESIGN.md)。
+> [COMMAND-DESIGN.md](COMMAND-DESIGN.md)；**这个命令面刻意与原版不一致的每一处**登记在
+> [docs/UPSTREAM-DELTAS.zh.md](docs/UPSTREAM-DELTAS.zh.md)。
 
 > ★ **本仓库从一次提交开始。** 更早的历史留在一个**本地旧工作目录**里，那一份已冻结
 > （`pre-commit` / `pre-push` 钩子拒绝写入），**只作为历史查询**用。
@@ -197,7 +198,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
                   #   跑完自动归档 dsh 的测试会话；不在总闸里（需要真 agent，见 e2e-real-agent 的同类约定）
 ```
 
-- **测试现状（本机实测）：33 文件 / 484 passed / ★ 0 skipped。**
+- **测试现状（本机实测）：33 文件 / 487 passed / ★ 0 skipped。**
   README 的状态表是**手写的**，改动测试时记得同步它。
 - ★ **不要引入 skip，也不要用 `fetch` 读 SSE。** vitest 下 `fetch` 会缓冲，读永远不返回；
   **用 `node:http`**（真 socket）。两个连带的事实：① 订阅是异步建立的，先 `openStream` 后立刻动作会丢掉最早的事件

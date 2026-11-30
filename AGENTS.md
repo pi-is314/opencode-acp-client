@@ -27,7 +27,8 @@
 > bridge in this process; `serve` is the foreground bridge;
 > `service start|stop|status` and `pair` manage the supervisor. Filtering by agent is
 > `-- <agent>`, matched exactly, on `session list` / `pair`. The design and every decision behind it
-> are in [COMMAND-DESIGN.md](COMMAND-DESIGN.md).
+> are in [COMMAND-DESIGN.md](COMMAND-DESIGN.md), and **every place this surface deliberately
+> differs from opencode's** is registered in [docs/UPSTREAM-DELTAS.md](docs/UPSTREAM-DELTAS.md).
 
 > ★ **This repository starts from a single commit.** The older history lives in the old working
 > directory, which is frozen (`pre-commit` / `pre-push` refuse to write) and exists to be read.
@@ -216,7 +217,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
                   #   `-s` resume (no replay). Archives the agent's test sessions; deliberately not in the gate.
 ```
 
-- **Test state (measured on this machine): 33 files / 484 passed / ★ 0 skipped.**
+- **Test state (measured on this machine): 33 files / 487 passed / ★ 0 skipped.**
   The README's status table is **hand-written**, so remember to sync it when you change the tests.
 - ★ **Do not introduce skips again.** The 6 skips that once existed were all in `tests/server.test.ts`: under vitest, reading SSE
   through **`fetch` buffers**, so the read never returns. **The fix is to switch to `node:http`** (a real socket), not to mark them skipped ✗ —

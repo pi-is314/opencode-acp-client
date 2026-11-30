@@ -49,23 +49,33 @@ opencode v2.2 起自带一个 **web UI** —— 和 TUI、desktop 同一套界�
 - **其余全部从 helper 取**，再从这个 origin 发出。桥自己不做超出 helper `cache-control` 的缓存：文件名是
   内容哈希，所以重新取一次的成本只是每次加载页面每个资源多一次往返，而升级之后也不会把两个版本的产物
   混在一个页面里。
-- **默认关闭。** 不带 `--web-proxy <url>` 时，桥的行为和以前一模一样，不发任何页面。跑 TUI 的人不应该
-  在自己的端口上多出一个他没要求的浏览器界面。
+- **`serve` 才发页面。** 带 TUI 的启动不发任何页面 —— 跑 TUI 的人不应该在自己的端口上多出一个他没要求的
+  浏览器界面。`serve` 是 opencode 里"起 v2 API **和 web server**"的那条命令，所以它发。
 
 ---
 
-## 3. helper 怎么起，以及为什么桥不代起
-
-`--web-proxy <url>` 指向一个**正在运行**的 `opencode serve`：
+## 3. helper 怎么起
 
 ```bash
-opencode serve --hostname 127.0.0.1 --port 4096 &
-oc-acp-client serve --port 8765 --web-proxy http://127.0.0.1:4096 . -- qwen --acp
+oc-acp-client serve --port 8765 . -- qwen --acp
 ```
 
-★ **桥不负责启动 helper。** 代起意味着要管理第二个进程的生命周期、端口和密码 —— 而桥已经解析的那个
-`opencode` 二进制是它跑 TUI 用的，它的 `serve` 未必和某人想用的 bundle 是同一个版本。写成 URL，决定权
-留在人手里，失败也只有一种清楚的形态（"那儿没人在听"），而不是两种（"没起来" / "起来了但 bundle 不对"）。
+**就这样。** 没有地址、没有密码、没有第二个终端 —— `serve` 在第一次有人要页面时自己起一个
+`opencode serve` 去取页面字节，并在自己的地址上转发。
+
+★ **它曾经需要用户自己起。** 原来的设计把 helper 交给用户（`--web-proxy <url>` + `--web-password`），
+理由是：代起就得多管一个进程的生命周期、端口和密码，而且桥解析到的 `opencode` 二进制未必是用户想用的那个
+bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了解我们的管道，还把两个 opencode 根本没有的 flag
+摆在了 help 里 —— 而 opencode 的 `serve` 自己就带着页面，从来不需要这类参数。统一 service 之后，那个
+"多管一个进程"的位置本来就已经存在（service 持有 helper），所以现在：
+
+- **谁起**：service 起一个，全机共用；没有 service 时（单跑 `serve`）自己起一个，随 `serve` 一起退出。
+- **端口**：`freePort()` 自己挑，不外露。
+- **密码**：每次生成，和 opencode 自己那个一起记进 `service.json` 的 `password`；本机 loopback 从不带它。
+- **版本**：`readHelperVersion` 仍然把关，v1 的 helper 会被明确拒绝并说出装的是哪个版本 —— 那条顾虑
+  没有被"代起"消掉，它被检查接住了。
+- **`--web-proxy` 仍然可读**，但只作为内部参数：service 用它告诉每个 bridge 页面从哪来。**help 里不再
+  出现**，用户也不需要知道。
 
 ★ **helper 不需要密码，也不会得到密码。** 它只听 loopback，只有本机能连；浏览器永远不直接和它说话。面向
 网络的是桥的端口，而它有自己的一套认证（见下）。
@@ -87,8 +97,9 @@ agent 的执行权交给任何能连上端口的东西** —— 比 desktop 的�
 
 所以这个功能自带一个密码：
 
-- `--web-password <pass>` 或 `OPENCODE_WEB_PASSWORD`，**只要发页面就必填**。没有它就启动拒绝
-  `--web-proxy`，用一句话说明原因 —— 因为没有密码的浏览器 UI 是这个功能唯一不能发出去的组合。
+- **密码自动生成**（除非设了 `OPENCODE_WEB_PASSWORD`），记在 `service.json` 的 `password` 里，和
+  opencode 自己的那个字段同一个位置、同一个用途。只对**非 loopback** 请求校验 —— 这是 `opencode serve`
+  的同一条规则，本机的浏览器、TUI、desktop 都走 loopback，从不带它。
 - 对 `/api/*`，除非请求带上了密码，桥回 `401` 加 `WWW-Authenticate: Basic realm="Secure Area"`。密码
   以 Basic 形式给，或 `?auth_token=<base64("opencode:<pass>")>` 的形式给 —— 正是页面和 pair 链接已经在用的
   两种。按 helper 的同一条规则实现，所以一个能对着 `opencode serve` 工作的 bundle 在这里不用改。
@@ -130,8 +141,8 @@ desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由
 
 | 情况 | 结果 |
 |---|---|
-| 没设 `--web-proxy` | 没有页面；每条路径的行为和以前一模一样 |
-| 设了 `--web-proxy` 但没有密码 | **启动即拒绝**，一句话 |
+| 带 TUI 的启动（没有 `serve`）| 没有页面；每条路径的行为和以前一模一样 |
+| helper 的版本是 opencode v1 | **启动即拒绝**，并说出装的是哪个版本（v1 的页面说 v1 API）|
 | helper 连不上 | `GET /` 回 `502` 加一行文字；`/api/*` 不受影响 —— 那个桥上的 TUI 和 desktop 继续工作 |
 | helper 对某个资源回 404 | 那个资源就是 `404`；页面显示它自己的破损状态 |
 | helper 是另一个 opencode 版本 | 页面能加载并与**我们的** API 对话；bundle 期望而我们不答的那些 `/api/*` 是普通的兼容性问题，不是这个功能的问题 |
@@ -173,6 +184,23 @@ web UI 是另一个程序：它请求 `/project`、`/session/status`、`/provide
 那台 Windows 虚拟机上装的还是 v1，所以它的 web UI 运行报 11 项里的 8 项 —— **harness 是对的，
 环境不对**。同一个桥、同一个页面、同一组断言在装了 v2 的 macOS（15/15）和 Linux（15/15）上全部
 通过。在那边装上 opencode v2 之后重跑即可。
+
+### 机器上完全没有 opencode
+
+实测（`OPENCODE_BIN=/nonexistent/opencode`）：
+
+```
+GET /api/health -> 200                                  桥自己的工作不受影响
+GET /            -> 404 "not implemented: GET /"
+日志: [web] could not start the web-UI helper: … spawn /nonexistent/opencode ENOENT
+```
+
+★ **第一版比 404 更糟**：`spawn` 失败会在子进程上发 `error` 事件，而 ChildProcess 上未处理的
+`error` 是一次抛出 —— `serve` 就死在那上面，**把 `/api/*` 一起带走了**。页面的失败绝不该是桥的
+失败，所以现在 spawn 错误只让"这次页面请求"失败，其余照常应答。
+
+原因写在日志里而不是页面上：两个真相里这是更吵的那个，也是运维能据以行动的那个 —— 把
+`OPENCODE_BIN` 指向一个 v2 安装就能拿到页面。
 
 ## 6. 测了什么，用什么测
 

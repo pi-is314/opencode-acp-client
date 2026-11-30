@@ -291,14 +291,51 @@ describe('the help output', () => {
     expect(text).not.toContain('Upgrade OpenCode to the latest');
   });
 
+  it('serves the page from `serve` alone — no address, no password on the command line', () => {
+    // ★ This is the whole point of the change: opencode's `serve` carries its page, so ours must
+    // too. What used to be required here was `--web-proxy <a running opencode serve>` and
+    // `--web-password <one you chose>`, which asked a user to know our plumbing and put two flags
+    // in the help that opencode does not have. The page now comes from a helper this process
+    // starts, and the password is generated per run.
+    const args = parseArgs(['serve', '/tmp', '--', 'qwen', '--acp']);
+    expect(args.serveCommand).toBe(true);
+    expect(args.webProxy).toBeUndefined();
+    expect(typeof args.webPassword).toBe('string');
+    expect((args.webPassword ?? '').length).toBeGreaterThanOrEqual(16);
+    // It is a password, not a placeholder: two runs must not agree.
+    const again = parseArgs(['serve', '/tmp', '--', 'qwen', '--acp']);
+    expect(again.webPassword).not.toBe(args.webPassword);
+  });
+
+  it('still reads --web-proxy for the tests that must inject a helper', () => {
+    // Kept as an INTERNAL parameter on purpose: `scripts/e2e-web.mjs` points it at a v1 helper to
+    // prove the version gate refuses one, and there is no other way to inject that. Hidden from
+    // the help (asserted above), so it is not something a user is offered.
+    const args = parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']);
+    expect(args.webProxy).toBe('http://127.0.0.1:4096');
+  });
+
+  it('does not switch the page on for a TUI launch', () => {
+    // A TUI launch must stay exactly as it was: no page, no generated password, no helper.
+    const args = parseArgs(['--', 'qwen', '--acp']);
+    expect(args.serveCommand).toBe(false);
+    expect(args.webPassword).toBeUndefined();
+  });
+
   it('keeps the flags it takes over OUT of the forwarded list, in one FLAGS section', () => {
     const text = help();
     const flags = text.slice(text.indexOf('FLAGS'), text.indexOf('SUBCOMMANDS'));
-    // Ours first…
-    const ours = flags.indexOf('--web-proxy');
+    // ★ Our own flags first — but `--web-proxy` and `--web-password` are NOT among them any more.
+    // They were plumbing a user had to supply (a running `opencode serve` and its password), which
+    // opencode has no equivalent of because its `serve` owns the page itself. `serve` now starts
+    // that helper and generates the password, so both flags became internal: the parser still reads
+    // them (the service passes them to the bridges it spawns) but the help must not offer them.
+    const ours = flags.indexOf('--standalone');
     const forwardedAt = flags.indexOf('Auto-approve permissions');
     expect(ours).toBeGreaterThan(-1);
     expect(forwardedAt).toBeGreaterThan(ours);
+    expect(flags).not.toMatch(/^ {2}--web-proxy/m);
+    expect(flags).not.toMatch(/^ {2}--web-password/m);
     // ★ `--server` and `--standalone` are ADVERTISED now: both are ours. That inverts what this
     // test used to assert — they were listed here as "the bridge replaces them, so it ignores
     // them", which stopped being true the moment a bridge could live somewhere else.

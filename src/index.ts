@@ -664,7 +664,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         // and the flag it used to be spelled with — `--bridge-port` — keeps working as an alias with
         // a warning. Renaming outright would break every script and systemd unit that pins a port;
         // keeping both silently would leave two names for one thing in the docs forever.
-        if (arg === 'serve') {
+        // ★ `daemon` is `serve` under an internal name (the service used to spawn it; it survives
+        // for debugging one bridge by hand). It sets the SAME flag rather than pushing `--no-tui`
+        // onto argv later, which is what turned the removed flag into a stray word and made the
+        // agent `node-no-tui`.
+        if (arg === 'serve' || arg === 'daemon') {
           serveCommand = true;
           // ★ This IS the first bare word, and saying so is what lets the directory argument
           // through: without it the next bare word re-entered this branch and was forwarded as an
@@ -813,6 +817,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       opencodeBin = arg === '--opencode-bin' ? String(argv[++index]) : arg.slice('--opencode-bin='.length);
       continue;
     }
+    // ★ `--web-proxy` / `--web-password` are INTERNAL now, not flags a user types.
+    //
+    // opencode's `serve` sits at the address its own page is served from; this bridge does not own
+    // that page, so it borrows one from an `opencode serve` the SERVICE starts. The address and the
+    // password are therefore the service's to supply, not the user's — asking for them was asking
+    // a user to know our plumbing, and it put two flags in the help that opencode does not have.
+    // They stay readable on argv because the service passes them to the bridges it spawns.
     if (arg === '--web-proxy' || arg.startsWith('--web-proxy=')) {
       webProxy = arg === '--web-proxy' ? String(argv[++index]) : arg.slice('--web-proxy='.length);
       continue;
@@ -897,6 +908,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // `serve` means "be the server"; it does not require a pinned port (a free one is fine, and the
     // ready line names it).
     portSpecified = true;
+    // ★ And it serves the page, exactly as `opencode serve` does. The page's bytes come from an
+    //   `opencode serve` the SERVICE owns — started on first use, one per machine, shared by every
+    //   bridge — so neither the address nor the password is the user's to supply. A generated
+    //   password lands in `service.json` beside opencode's own `password` field; loopback callers
+    //   never present it, which is the same rule a real `opencode serve` follows.
+    webPassword ??= process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
   }
   if (portSpecified) launch = false;
   if (hostSpecified && !portSpecified && launch) {
@@ -1176,8 +1193,6 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['--web-proxy <url>', 'Serve the opencode web UI, borrowing the page from a running `opencode serve` at <url>; /api/* is always answered here'],
-        ['--web-password <p>', 'What that page must present (or OPENCODE_WEB_PASSWORD); required with --web-proxy, and only asked of non-loopback requests'],
         ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
         ['--standalone', 'Run with a private bridge in this process, instead of the supervisor\'s'],
         ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
@@ -2094,39 +2109,7 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
  * It is what `--bridge-port` already was, plus the identity it answers to and the credentials it
  * shares with the rest of the machine.
  */
-async function runDaemonCommand(args: ParsedArgs): Promise<void> {
-  if (!args.agentCommand) throw new Error('daemon needs an agent: oc-acp-client daemon -- <agent>');
-  // ★ The daemon IS the bridge, and `main()` already knows how to run one: the same lifecycle,
-  //    the same signal handling, the same shutdown that takes the agent with it. Duplicating that
-  //    here would be a second code path to keep in step with the first. So rewrite argv to the
-  //    server-only spelling and let `main()` do the work.
-  const broker = process.argv.indexOf('daemon');
-  if (broker !== -1) process.argv.splice(broker, 1);
-  if (!process.argv.includes('--no-tui')) process.argv.push('--no-tui');
 
-  // ★ A daemon owned by a supervisor must not outlive it. `detached: false` only covers a CLEAN
-  // parent exit; measured, a SIGKILLed supervisor left its daemons running, and an orphan holds
-  // the workspace lock that makes the next restore fail.
-  //
-  // `--supervisor-port` is what says "a supervisor owns me" — it is the one argument only the
-  // supervisor passes. `--no-supervisor` says the opposite and wins, so a daemon started by hand
-  // to debug something is never reaped from under the person watching it.
-  if (args.supervisorPort !== undefined && !args.noService) {
-    const { watchStdinLease } = await import('./service-server.js');
-    // ★ One mechanism, because it covers every case the two covered: the supervisor holds our stdin
-    // open, and the OS closes it on any kind of parent death. A poll bought nothing the pipe did not
-    // already give, and cost a syscall every 500 ms plus a second path to keep correct.
-    if (args.stdinLease) {
-      watchStdinLease(() => {
-        process.stderr.write('[daemon] the supervisor is gone; shutting down\n');
-        // The normal signal path owns cleanup (it disposes the agent). Sending it to ourselves
-        // rather than calling exit keeps ONE shutdown implementation.
-        process.kill(process.pid, 'SIGTERM');
-      });
-    }
-  }
-  await main();
-}
 
 
 /** Send SIGTERM to one bridge and wait briefly for it to go, so the next command sees the truth. */
@@ -2549,10 +2532,6 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     await runServiceDaemon(args);
     return;
   }
-  if (args.bridgeCommand === 'daemon') {
-    await runDaemonCommand(args);
-    return;
-  }
 
   // A NATIVE opencode subcommand (`models`, `acp`, `api`, `plugin`, `run`, …):
   // the command means opencode itself, so behave as the binary would — argv
@@ -2758,9 +2737,17 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
           webProxyResolver: async (): Promise<string | undefined> => {
             const { findService, requestWebHelper } = await import('./service.js');
             const supervisor = findService();
-            if (!supervisor) return args.webProxy;
-            const helper = await requestWebHelper(supervisor.record);
-            return `http://${helper.host}:${helper.port}`;
+            if (supervisor) {
+              const helper = await requestWebHelper(supervisor.record);
+              return `http://${helper.host}:${helper.port}`;
+            }
+            // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
+            // Its page still has to come from somewhere, and opencode is the only place it can:
+            // start one here, borrow its bytes, and let this process's shutdown take it away.
+            // A named address from the caller (`--web-proxy`, internal) still wins.
+            if (args.webProxy) return args.webProxy;
+            const { startLocalWebHelper } = await import('./service-server.js');
+            return await startLocalWebHelper(args.opencodeBin);
           },
         }
       : {}),

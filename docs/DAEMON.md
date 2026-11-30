@@ -116,10 +116,15 @@ restart of the service replaces all of them.
 
 ## The web UI's helper
 
-`--web-password` (or `OPENCODE_WEB_PASSWORD`) turns the page on, and **nothing else changes until
-somebody asks for it**: the first `GET /` asks the supervisor to start one `opencode serve` and
-re-serves the page from it. One helper serves every daemon, because what it serves — a compiled
-bundle — has nothing to do with which agent is driving the session.
+**`serve` serves the page** (`oc-acp-client serve`, like opencode's), and **nothing else changes until
+somebody asks for it**: the first `GET /` asks the service to start one `opencode serve` and re-serves
+the page from it. One helper serves every daemon, because what it serves — a compiled bundle — has
+nothing to do with which agent is driving the session.
+
+★ **The user used to start that `opencode serve` themselves** (`--web-proxy` + `--web-password`).
+Both flags are internal now: the service uses them to tell each bridge where the page comes from,
+and `scripts/e2e-web.mjs` uses them to inject a v1 helper and prove the version gate refuses it.
+**They no longer appear in the help**, and no user needs them.
 
 The marker for "a supervisor started this" is `--cors oc-acp-client-helper://<supervisor-pid>`,
 which appears on the helper's command line. `serve` rejects unknown flags, so a purpose-made one was
