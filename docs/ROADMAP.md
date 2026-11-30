@@ -201,52 +201,38 @@ architecture.
 
 ---
 
+## 4. Support ACP's HTTP transport
+
+**What.** Today `oc-acp-client -- <command>` can only drive an agent that **starts as a command and
+speaks ACP over stdio** — the bridge treats that process's stdin/stdout as the ACP channel. ACP
+defines a second transport (HTTP) which is not implemented here, so an agent that offers only HTTP
+cannot be driven.
+
+**Why not now:**
+
+1. **Nearly every ACP agent offers stdio.** ACP's reference client is Zed, which uses stdio, so stdio
+   support is the norm on the agent side; all eleven agents listed in
+   [AGENT-CAPABILITIES.md](AGENT-CAPABILITIES.md) are stdio.
+2. **A session has ONE transport.** Adding HTTP is not "another pipe" — it is a different connection
+   lifecycle (who listens, who reconnects, whether a disconnect ends the session). It does not fit the
+   stdio model where "the process is the channel: it lives, the channel lives; it dies, we know at
+   once", and the whole error path would have to be rethought.
+3. **There is no real HTTP-only agent to verify against.** This repository does not claim a
+   capability it has not exercised (`AGENTS.md`, non-negotiable #1).
+
+**Questions to answer first:**
+
+1. Who serves the endpoint — the user (we only connect) or us?
+2. The session map behind `-s`/`-c` pairs "the id we showed" with "the id the agent answers to". Does
+   HTTP have the same notion?
+3. Does a reconnect continue a session, or start another? Does the HTTP transport define resume?
+4. When an agent offers both transports, how is one chosen — automatically, or by the user?
+
+**Reference**: <https://agentclientprotocol.com/protocol/v1/overview> (the transport section).
+
 ## Outside the list
 
 These three are **independent of each other** and can be taken on separately as needed. If more
 items appear later, add them here rather than scattering them across documents —
 `KNOWN-ISSUES.zh.md` records **things that happened and are not fixed yet**; this page records
 **features not started**.
-
-## 4. Trim the README, and put a logo and a screenshot on it
-
-**What**: the README has grown by accretion — every verified fact, every trap and every version
-row lives on it. It should read like an introduction instead: what this is, one screenshot, one
-command line, three links (protocol, compatibility, design rules). The reference material already
-has a home in `docs/`.
-
-**Reference**: [openma-ai/Martty](https://github.com/openma-ai/Martty) and
-[Kagura-0001/lucid](https://github.com/Kagura-0001/lucid) — both lead with a logo, a screenshot
-and a short pitch, and leave the depth to pages below.
-
-**Also the logo**: a mark in the same spirit as opencode's — one that reads at 40px and works on
-light and dark. `logo.png` / `logo.svg` at the repository root are that mark, and the README leads
-with it.
-
-★ **Shipped in v0.2.0** (2026-11-26): `logo.png` / `logo.svg` at the repository root, the four
-letters the exit wordmark was missing, and [CHANGELOG.md](../CHANGELOG.md) as the release record.
-The README trim and the screenshot below are **still open** — this section is about those two now.
-
-★ **What a file at the root does NOT do** (measured 2026-11-24, when the repository icon did not
-change after `logo.png` was pushed): **GitHub does not take a repository avatar from it.** A
-repository has no avatar of its own — its icon in a list is the owner's avatar, an organisation's
-icon is set on the organisation, and a personal account's is the account's. There is no field in a
-repository's Settings for it. Earlier revisions of this page said "the file the repository page
-uses is the file the README shows", which was wrong.
-
-What the root files do serve: the README (via `<img>`), and the **social preview / Open Graph
-card**, which is uploaded separately under Settings → Social preview and is a **1280x640** image —
-a different asset from the 1:1 `logo.png` here, and not generated yet.
-
-**Constraints**:
-
-1. **Bilingual**: every change lands in `README.md` and `README.zh.md` together; `check-links.py`
-   is what enforces the pair.
-2. **Nothing may be lost, only moved.** Every fact removed from the README must already exist in
-   `docs/` — and it must still be reachable from the entry document (`AGENTS.md` §1 is the
-   reading order).
-3. **The screenshot has to be honest**: a real TUI with a real agent, captured the way
-   `scripts/e2e-real-tui.sh` captures panes, not a mock-up.
-4. **A new branch.** This is a rewrite of the front page and would otherwise bury unrelated work
-   in review.
-

@@ -171,43 +171,32 @@ desktop 都撞端口。任何 desktop 实验之后，
 
 ---
 
+## 4. 支持 ACP 的 HTTP transport
+
+**做什么**：现在 `oc-acp-client -- <命令>` **只能接能以命令启动、说 ACP stdio 的 agent** ——
+桥把那条命令进程的 stdin/stdout 当作 ACP 通道。ACP 规范里还有第二种 transport（HTTP），我们没有实现，
+所以**只提供 HTTP 的 ACP agent 接不了**。
+
+**为什么不做（现在）**：
+
+1. **几乎所有 ACP agent 都提供 stdio**：ACP 的主要客户端是 Zed，它走 stdio，所以 agent 侧的 stdio
+   支持是常态；我们列出的 11 个全是 stdio。
+2. **一个 session 只有一种 transport**：接 HTTP 不是"多一条管道"，而是另一套连接生命周期（谁监听、
+   谁重连、断开算不算结束）—— 和 stdio 那条"进程在，通道就在；进程死，立刻知道"的模型完全不同，
+   要重新想清楚整条错误处理链。
+3. **没有真实的 HTTP-only agent 可以用来验证**。按本仓的规矩，没验证过的能力不写进宣称
+   （`AGENTS.md` 非协商条款 1）。
+
+**动手前要先答的问题**：
+
+1. 谁起这个 HTTP 端点？用户自己起（我们只连），还是我们也负责起？
+2. `-s`/`-c` 用的 session map 是"我们记得的 id → agent 的 id"，HTTP 那边有没有同样的概念？
+3. 断线重连算不算新会话？ACP 的 HTTP transport 有没有 resume 语义？
+4. 一个 agent 同时提供两种 transport 时，怎么选、要不要让用户选？
+
+**参考**：<https://agentclientprotocol.com/protocol/v1/overview>（transport 一节）。
+
 ## 记录之外
 
 这三件事**互不依赖**，可以按需要单独做。若以后有了更多待办，加在这一页而不是散落在各文档里
 ——`KNOWN-ISSUES.zh.md` 记的是**已经发生、还没修好**的问题，这一页记的是**还没开始**的功能。
-
-## 4. README 精简，加上 logo 和截图
-
-**做什么**：README 是一路长起来的——每条已验证的事实、每个坑、每个版本行都堆在上面。它应该
-像一份介绍：这是什么、一张截图、一行命令、三个链接（协议、兼容性、设计规则）。参考性材料在
-`docs/` 里已经有归属。
-
-**参考**：[openma-ai/Martty](https://github.com/openma-ai/Martty) 与
-[Kagura-0001/lucid](https://github.com/Kagura-0001/lucid)——两者都是 logo、截图、一段短介绍
-打头，深度内容留到下面的页面。
-
-**还有 logo**：风格与 opencode 的相近——能在 40px 下认得出来，深浅色背景都成立。仓库根目录的
-`logo.png` / `logo.svg` 就是这个标，README 以它打头。
-
-★ **v0.2.0 已发布的部分**（2026-11-26）：仓库根目录的 `logo.png` / `logo.svg`、退出词标补齐的四
-个字母，以及作为发布记录的 [CHANGELOG.zh.md](../CHANGELOG.zh.md)。下面的 **README 精简与截图仍然
-没做** —— 这一节现在说的就是这两件。
-
-★ **根目录放文件"并不"能做成仓库头像**（2026-11-24 实测：`logo.png` 推上去之后图标并没有变）：
-**GitHub 不会从它取仓库头像。** 仓库本身没有独立头像——列表里那个图标是**账号**的头像，组织的图标在
-组织设置里，个人账号的就是账号头像；仓库的 Settings 里根本没有这个字段。本页早先写的"仓库页面用的那个
-文件就是 README 展示的那个"是错的。
-
-根目录这两个文件真正服务的是：README（用 `<img>` 引用），以及**社交预览 / Open Graph 卡片**——那个要在
-Settings → Social preview **单独上传**，尺寸是 **1280x640**，和这里 1:1 的 `logo.png` 不是同一个资产，
-目前也还没做。
-
-**约束**：
-
-1. **中英双语**：每处改动同时落在 `README.md` 与 `README.zh.md`；`check-links.py` 负责盯着这一对。
-2. **只能搬家，不能丢**。从 README 拿掉的每条事实都必须已经在 `docs/` 里，并且仍然能从入口文档
-   够到（`AGENTS.md` §1 就是阅读顺序）。
-3. **截图必须是真的**：真实 TUI + 真实 agent，按 `scripts/e2e-real-tui.sh` 抓 pane 的方式截，
-   不接受效果图。
-4. **开新分支**。这是首页重写，混在别的改动里没法评审。
-

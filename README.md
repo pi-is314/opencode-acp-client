@@ -56,24 +56,21 @@ startup and reported rather than guessed.
 ## Use
 
 ```bash
-oc-acp-client -- dsh --profile acp     # dsh's built-in ACP profile
-oc-acp-client -- qwen --acp            # qwen-code
-oc-acp-client -- opencode acp          # our bridge turns `opencode acp` back into opencode's own http protocol :)
+oc-acp-client -- dsh --profile acp
+oc-acp-client -- opencode acp
+oc-acp-client -- agy acp
+oc-acp-client -- qwen --acp
 ```
 
-The command after `--` is the agent; anything that speaks ACP over stdio works. One command
-starts the TUI plus the adapter layer; quitting the TUI (or Ctrl-C) stops the agent too, leaving
-no stray processes.
-
-Beyond those, plenty of other agents implement ACP — for example
-[gemini-cli](https://github.com/google-gemini/gemini-cli) (`gemini --acp`),
-[Pi](https://github.com/badlogic/pi-mono) (through the [pi-acp](https://github.com/svkozak/pi-acp) adapter),
-[GitHub Copilot](https://github.com/features/copilot),
-[Kimi CLI](https://github.com/MoonshotAI/kimi-cli),
-[Goose](https://block.github.io/goose/), [Cursor](https://cursor.com/docs/cli/acp),
-[Kiro CLI](https://kiro.dev/docs/cli/acp/), [Cline](https://cline.bot/),
-[OpenHands](https://docs.openhands.dev/openhands/usage/run-openhands/acp), and more.
-**More ACP agents are listed here**: <https://agentclientprotocol.com/get-started/agents>.
+Beyond these four, the test scripts have also driven
+[codex-acp](https://github.com/agentclientprotocol/codex-acp),
+[claude-acp](https://github.com/agentclientprotocol/claude-agent-acp),
+[pi-acp](https://github.com/svkozak/pi-acp),
+[gemini --acp](https://geminicli.com/),
+[copilot --acp](https://docs.github.com/en/copilot/how-tos/copilot-cli),
+[qodercli --acp](https://qoder.com/cli) (plus the CN build, [qoder.cn/cli](https://qoder.cn/cli)) and
+[kimi acp](https://www.kimi.com/code) — seven more. In principle any other ACP-compatible agent works
+too; every compatible agent is listed here: <https://agentclientprotocol.com/get-started/agents>
 
 **Resuming a session:**
 
