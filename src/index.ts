@@ -231,14 +231,19 @@ async function runWrappedSubcommand(
     OPENCODE_ACP_CLIENT_EAGER_CATALOG: '1',
   };
   // The child bridge runs this same entry with our server-only plumbing.
+  //
+  // ★ `serve` is the spelling now. This spawn still used `--no-tui --bridge-port --bridge-host`,
+  // which the CLI change removed and now REFUSES by name — so `--standalone` handed the TUI a URL
+  // whose bridge had already exited, and every caller that reads the bridge's own log (all of
+  // `scripts/e2e-real-tui.sh`) waited for lines that could never be written.
   const bridge = spawn(
     process.execPath,
     [
       entry,
-      '--no-tui',
-      '--bridge-port',
+      'serve',
+      '--port',
       String(bridgePort),
-      '--bridge-host',
+      '--hostname',
       '127.0.0.1',
       args.directory,
       '--',
