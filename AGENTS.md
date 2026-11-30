@@ -354,6 +354,49 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
 
 ### 5.2 Pitfalls (all worth keeping)
 
+0. ★★ **Never commit an internal or private identifier — in a file or in a commit message.**
+
+   The categories that are barred, **named as categories because writing the words here would repeat
+   the mistake this rule exists to prevent** (the first draft of this entry listed them, and thereby
+   put them back into the repository it was protecting):
+
+   | Category | Use instead |
+   |---|---|
+   | the employer's internal product / provider / service names | `<provider>` |
+   | environment-variable names that point at a private service | `<key-env>` / a neutral name |
+   | internal IPs, gateway ports, internal hostnames | `<gateway>` |
+   | any real key or token **value** | `<key>`; read values from the environment, **never write them down** |
+
+   **Why this is a hard rule and not advice**: the matrix script once hard-coded a gateway address
+   and a key-variable name as defaults so that three agents would stop reporting BLOCKED. The tests
+   went green — and that commit carried the organisation's internal topology, its credential variable
+   name and its product naming into the repository. Two earlier documentation commits had done the
+   same. **A green test and a clean repository are two different things, and the first never pays for
+   the second.**
+
+   **Everywhere it applies**: code comments, documentation prose, test fixtures, commit messages,
+   issue and PR descriptions — and **this page**, which is why the table above holds categories rather
+   than names. To describe a gateway write `<gateway>`; to quote a measured model catalog write
+   `<provider>/<model>`; in a provider config example use `<provider>` as the key. **The findings
+   still get written down in full** — the model ran, how many turns, what failed — **only the
+   identifiers never do.**
+
+   **How the machine copes**: the matrix reads `ACP_E2E_GATEWAY` / `ACP_E2E_KEY` (or whatever the
+   caller already exported) and **defaults nothing**; when either is absent it returns `{}` and those
+   agents go back to an honest BLOCKED.
+
+   **Self-check before committing.** The list of banned patterns lives **outside version control**,
+   in `.git/info/private-names.txt` (one pattern per line — `.git/info/` is never committed), so no
+   document ever contains them:
+   ```bash
+   grep -rniFf .git/info/private-names.txt \
+     --include="*.ts" --include="*.mjs" --include="*.js" --include="*.md" --include="*.sh" \
+     --include="*.json" . | grep -vE "node_modules|^\./\.git|^\./\.artifacts|^\./dist"
+   ```
+   **It must be empty.** Ask the same question of the history (`git log -p -S'<pattern>'`), because a
+   commit message is part of the repository too.
+
+
 1. ★ **The client's store does not handle `session.updated`**: the title/rename events we used to emit were **all silently no-ops** ✗.
    What actually works is **`session.renamed`** `{sessionID, title}`. Whenever "we emitted an event but the UI did not react", go and grep the
    event name in that store — **do not guess**.

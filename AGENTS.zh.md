@@ -323,6 +323,40 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
 
 ### 5.2 坑（都值钱）
 
+0. ★★ **不要把内网/私有标识写进仓库的任何地方 —— 包括提交信息。**
+
+   下面这张表**只写类别、不写具体名字**：把名字写在这里，等于把这条规则本来要防的东西
+   又贴回仓库一遍（这条规则的第一版就是这么写的）。
+
+   | 类别 | 改写成 |
+   |---|---|
+   | 雇主的内部产品名 / provider 名 / 服务名 | `<provider>` |
+   | 指向私有服务的环境变量名 | `<key-env>` / 一个中立的名字 |
+   | 内网 IP、网关端口、内网主机名 | `<gateway>` |
+   | 任何真实的 key / token **值** | `<key>`；值只从环境变量读，**绝不落盘** |
+
+   **为什么是硬规则而不是建议**：矩阵脚本曾经为了「让三个 agent 不再是 BLOCKED」把网关地址和
+   变量名写成默认值，测试全绿 —— 同时把这个机构的内网拓扑、凭据变量名和产品命名提交进了
+   仓库。更早还有两次文档提交犯了同样的错。**测试绿和仓库干净是两件事，前者不会为后者买单。**
+
+   **落笔的地方**：代码注释、文档正文、测试夹具、提交信息、issue/PR 描述 —— **以及这一页**，
+   所以上表写的是类别而不是名字。需要描述网关写 `<gateway>`；需要引用实测的模型目录写
+   `<provider>/<model>`；provider 配置示例的键名用 `<provider>`。**结论照实写全**（模型跑通了、
+   几轮对话、什么失败），**只有标识符不写。**
+
+   **机器怎么用**：矩阵从 `ACP_E2E_GATEWAY` / `ACP_E2E_KEY`（或调用方已导出的标准变量）读，
+   **不设任何默认值**；缺了就返回 `{}`，那三个 agent 回到诚实的 BLOCKED。
+
+   **提交前自查。** 禁用 pattern 的名单放在**版本控制之外**——`.git/info/private-names.txt`
+   （一行一个；`.git/info/` 永远不会被提交），这样任何文档里都不含它们：
+   ```bash
+   grep -rniFf .git/info/private-names.txt \
+     --include="*.ts" --include="*.mjs" --include="*.js" --include="*.md" --include="*.sh" \
+     --include="*.json" . | grep -vE "node_modules|^\./\.git|^\./\.artifacts|^\./dist"
+   ```
+   **必须是空的。** 历史同样要问一遍（`git log -p -S'<pattern>'`）—— 提交信息也是仓库的一部分。
+
+
 1. ★ **客户端 store 不处理 `session.updated`**：以前发的标题/改名事件**全是静默无效**的 ✗。
    真正生效的是 **`session.renamed`** `{sessionID, title}`。凡是"发了个事件但 UI 没反应"，先去那个 store
    里 grep 事件名，**别猜**。
