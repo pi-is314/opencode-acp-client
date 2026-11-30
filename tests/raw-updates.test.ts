@@ -79,6 +79,65 @@ describe('a tool update written as raw JSON', () => {
   });
 });
 
+describe('a multi-file edit card routes to patch', () => {
+  // `<Edit>` renders only `metadata.files[0]`; `<ApplyPatch>` renders every entry. An edit
+  // carrying more than one ACP `diff` block must be re-routed before its row is created.
+  it('names a call with two diff blocks patch, not edit', () => {
+    const h = harness();
+    h.send(
+      `{"sessionUpdate":"tool_call","toolCallId":"c1","name":"edit","kind":"edit","status":"in_progress","rawInput":{"path":"/a.ts"},"content":[{"type":"diff","path":"/a.ts","oldText":"x1","newText":"y1"},{"type":"diff","path":"/b.ts","oldText":"p1","newText":"q1"}]}`,
+    );
+    const started = h.events.find((event) => event.type === 'session.tool.input.started')!;
+    const partId = (started.data as { id: string }).id;
+    const part = h.tool(partId)!;
+    expect(part.tool).toBe('patch');
+    expect(part.state.metadata?.['files']).toHaveLength(2);
+  });
+
+  it('upgrades the row when the second diff arrives on tool_call_update', () => {
+    const h = harness();
+    h.send(
+      `{"sessionUpdate":"tool_call","toolCallId":"c1","name":"edit","kind":"edit","status":"in_progress","rawInput":{"path":"/a.ts"},"content":[{"type":"diff","path":"/a.ts","oldText":"x1","newText":"y1"}]}`,
+    );
+    const started = h.events.find((event) => event.type === 'session.tool.input.started')!;
+    const partId = (started.data as { id: string }).id;
+    expect(h.tool(partId)!.tool).toBe('edit');
+
+    h.send(
+      `{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"2 files patched"}},{"type":"diff","path":"/a.ts","oldText":"x1","newText":"y1"},{"type":"diff","path":"/b.ts","oldText":"p1","newText":"q1"}]}`,
+    );
+    const part = h.tool(partId)!;
+    expect(part.tool).toBe('patch');
+    expect(part.state.metadata?.['files']).toHaveLength(2);
+    // The row rename reached the part-update event the client re-reads.
+    expect(
+      h.events.some(
+        (event) => event.type === 'message.part.updated' && (event.data as { part: { tool?: string } }).part.tool === 'patch',
+      ),
+    ).toBe(true);
+  });
+
+  it('leaves a single-file edit on the edit card', () => {
+    const h = harness();
+    h.send(
+      `{"sessionUpdate":"tool_call","toolCallId":"c1","name":"edit","kind":"edit","status":"in_progress","rawInput":{"path":"/a.ts","old_string":"x","new_string":"y"}}`,
+    );
+    const started = h.events.find((event) => event.type === 'session.tool.input.started')!;
+    const partId = (started.data as { id: string }).id;
+    expect(h.tool(partId)!.tool).toBe('edit');
+  });
+
+  it('routes an agent-supplied multi-file metadata.files edit to patch too', () => {
+    const h = harness();
+    h.send(
+      `{"sessionUpdate":"tool_call","toolCallId":"c1","name":"edit","kind":"edit","status":"in_progress","rawInput":{"path":"/a.ts"},"rawOutput":{"metadata":{"files":[{"type":"update","relativePath":"a.ts","filePath":"/a.ts","patch":"@@","additions":1,"deletions":1},{"type":"update","relativePath":"b.ts","filePath":"/b.ts","patch":"@@","additions":1,"deletions":1}]}}}`,
+    );
+    const started = h.events.find((event) => event.type === 'session.tool.input.started')!;
+    const partId = (started.data as { id: string }).id;
+    expect(h.tool(partId)!.tool).toBe('patch');
+  });
+});
+
 describe('the model value an agent advertises', () => {
   // dsh's ACP profile advertises its model option as `provider::model`. The
   // bridge only understood `provider/model` and the `["provider","model"]` array, so it

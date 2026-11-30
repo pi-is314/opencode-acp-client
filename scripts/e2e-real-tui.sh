@@ -536,7 +536,8 @@ fi
 # ---------------------------------------------------------------------------
 if [ "$MODE" = "rich-tools" ]; then
   assert_rich_pane() {
-    local label="$1" pane="$2" write_marker="$3" old_marker="$4" new_marker="$5" read_file="$6" read_range="$7" shell_cmd="$8"
+    local label="$1" pane="$2" write_marker="$3" old_marker="$4" new_marker="$5" read_file="$6" read_range="$7" shell_cmd="$8" \
+      glob_pattern="$9" search_query="${10}" patch_a="${11}" patch_b="${12}" patch_new_a="${13}" patch_new_b="${14}"
     printf '%s' "$pane" | grep -q "$write_marker" && ok "$label Write card renders code body" \
       || fail "$label Write card did not render $write_marker"
     printf '%s' "$pane" | grep -q "$old_marker" && printf '%s' "$pane" | grep -q "$new_marker" \
@@ -546,17 +547,32 @@ if [ "$MODE" = "rich-tools" ]; then
       || fail "$label Read card did not render ${read_file} ${read_range}"
     printf '%s' "$pane" | grep -q "$shell_cmd" && ok "$label Shell card renders command" \
       || fail "$label Shell card did not render $shell_cmd"
+    # Workdir normalization makes `<Shell>` draw `cd <workdir> && <command>`.
+    printf '%s' "$pane" | grep -qF "cd sub/proj && $shell_cmd" && ok "$label Shell card renders cd <workdir> && command" \
+      || fail "$label Shell card did not render the workdir prefix (cd … && $shell_cmd)"
+    printf '%s' "$pane" | grep -qF "$glob_pattern" && ok "$label Glob card renders input.pattern" \
+      || fail "$label Glob card did not render the pattern $glob_pattern (stuck on Finding files…?)"
+    printf '%s' "$pane" | grep -qF "$search_query" && ok "$label WebSearch card renders input.query" \
+      || fail "$label WebSearch card did not render the query $search_query (misrouted to Grep?)"
+    printf '%s' "$pane" | grep -qF "$patch_a" && printf '%s' "$pane" | grep -qF "$patch_b" \
+      && printf '%s' "$pane" | grep -qF "$patch_new_a" && printf '%s' "$pane" | grep -qF "$patch_new_b" \
+      && ok "$label ApplyPatch card renders every patched file" \
+      || fail "$label ApplyPatch card lost a patched file ($patch_a/$patch_b)"
     printf '%s' "$pane" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus on $label rich-tools pane" \
       || ok "no UnexpectedStatus on $label rich-tools pane"
   }
 
-  tmux new-session -d -s "$CLIENT" -x 140 -y 50 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  # -y 70, not the usual 50: this transcript holds seven tool cards, and the TUI pins the
+  # view to the newest line — at 50 the Write card at the top had already lost a body line
+  # to the fold, and adding the glob/websearch/patch calls pushed the whole card off screen.
+  tmux new-session -d -s "$CLIENT" -x 140 -y 70 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
   send_prompt "go"
   wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
   PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
   save_pane rich-tools-live "$PANE"
-  assert_rich_pane live "$PANE" 'WRITE_BODY_OK' 'oldMarker' 'newMarker' 'app\.ts' '5-24' 'echo SHELL_CMD_OK'
+  assert_rich_pane live "$PANE" 'WRITE_BODY_OK' 'oldMarker' 'newMarker' 'app\.ts' '5-24' 'echo SHELL_CMD_OK' \
+    'GLOBMARK-*.py' 'SEARCHQUERYOK opencode' 'patch-a.ts' 'patch-b.ts' 'patchNewA' 'patchNewB'
 
   SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
   [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
@@ -570,11 +586,12 @@ if [ "$MODE" = "rich-tools" ]; then
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
 
-  tmux new-session -d -s "$CLIENT" -x 140 -y 50 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
+  tmux new-session -d -s "$CLIENT" -x 140 -y 70 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
   wait_for_pane 'REPLAY_TOOLS_DONE' 'the replayed transcript' 90 || fail "replayed rich-tools transcript never rendered"
   PANE_REPLAY="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
   save_pane rich-tools-replay "$PANE_REPLAY"
-  assert_rich_pane replayed "$PANE_REPLAY" 'REPLAY_WRITE_OK' 'replayOldMarker' 'replayNewMarker' 'replay\.ts' '12-31' 'echo REPLAY_SHELL_OK'
+  assert_rich_pane replayed "$PANE_REPLAY" 'REPLAY_WRITE_OK' 'replayOldMarker' 'replayNewMarker' 'replay\.ts' '12-31' 'echo REPLAY_SHELL_OK' \
+    'REPLAYGLOB-*.py' 'REPLAYSEARCHOK opencode' 'replay-patch-a.ts' 'replay-patch-b.ts' 'replayNewA' 'replayNewB'
   exit "$FAILED"
 fi
 
@@ -597,7 +614,7 @@ if [ "$MODE" = "tool-stages" ]; then
   sleep 2
   PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
   save_pane tool-stages "$PANE"
-  printf '%s' "$PANE" | grep -q '\$ echo hello' && ok "the shell row names its command" \
+  printf '%s' "$PANE" | grep -qE '\$ (cd /tmp && )?echo hello' && ok "the shell row names its command" \
     || fail "the shell row does not show \`echo hello\`"
   printf '%s' "$PANE" | grep -q 'Writing command' && fail "the shell row still shows the pending label" \
     || ok "the shell row is not stuck on 'Writing command…'"

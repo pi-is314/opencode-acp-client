@@ -11,7 +11,7 @@
  * untouched.
  */
 import type { SessionUpdate } from './acp/types.js';
-import { resolveToolMetadata, type MetadataFileSource } from './translate/diffs.js';
+import type { MetadataFileSource } from './translate/diffs.js';
 import {
   hasDiffContent,
   inferToolName,
@@ -19,9 +19,9 @@ import {
   isSubagentToolName,
   mergeToolInput,
   normalizePlanEntries,
+  resolveToolPresentation,
   toolError,
   toolOutput as extractToolOutput,
-  withClientInputKey,
 } from './translate/events.js';
 
 /** A tool call inside an assistant turn. */
@@ -239,17 +239,19 @@ export function historyFromReplay(
         const mergedInput = mergeToolInput(undefined, update['rawInput']);
         const substantial = (mergedInput !== undefined && !isPartialToolInput(mergedInput)) || hasDiffContent(update['content']);
         const name = resolveReplayToolName(reportedName, kind, mergedInput, update['content']);
-        const normalizedInput =
-          mergedInput === undefined ? undefined : withClientInputKey(mergedInput, kind, title);
-
         const status = update['status'];
         const failed = isFailedStatus(status);
         const completed = failed || isCompletedStatus(status);
         const output = replayToolOutput(update);
         const error = failed ? (toolError(update) ?? output) : undefined;
-        const resolved = resolveToolMetadata(update, {}, 0, {
-          toolName: name,
-          input: normalizedInput,
+        const presentation = resolveToolPresentation({
+          name,
+          rawInput: mergedInput,
+          kind,
+          title,
+          update,
+          prevMetadata: {},
+          prevFileSource: 0,
           directory: options?.directory,
         });
         toolTrackers.set(callId, {
@@ -258,13 +260,13 @@ export function historyFromReplay(
           title,
           reportedName,
           hasSubstantialInput: substantial,
-          fileSource: resolved.fileSource,
+          fileSource: presentation.fileSource,
         });
         const tool: HistoryTool = {
           callId,
-          name,
-          input: normalizedInput,
-          ...(Object.keys(resolved.metadata).length > 0 ? { metadata: resolved.metadata } : {}),
+          name: presentation.name,
+          input: presentation.normalizedInput,
+          ...(Object.keys(presentation.metadata).length > 0 ? { metadata: presentation.metadata } : {}),
           completed,
           ...(output !== undefined ? { output } : {}),
           ...(failed ? { failed: true } : {}),
@@ -294,25 +296,30 @@ export function historyFromReplay(
         tracker.rawInput = mergeToolInput(tracker.rawInput, update['rawInput']);
         const gotDiff = hasDiffContent(update['content']);
         // Refine only while input was partial/empty (or when a diff block arrives on update);
-        // never let a prose `title` overwrite an already-resolved tool name.
+        // never let a prose `title` overwrite an already-resolved tool name, and never
+        // demote a call already upgraded to `patch`.
         if (
-          (!tracker.hasSubstantialInput && tracker.rawInput !== undefined && !isPartialToolInput(tracker.rawInput)) ||
-          (gotDiff && tool.name !== 'write')
+          tool.name !== 'patch' &&
+          ((!tracker.hasSubstantialInput && tracker.rawInput !== undefined && !isPartialToolInput(tracker.rawInput)) ||
+            (gotDiff && tool.name !== 'write'))
         ) {
           tracker.hasSubstantialInput = true;
           tool.name = resolveReplayToolName(tracker.reportedName, tracker.kind, tracker.rawInput, update['content']);
         }
-        const normalizedInput =
-          tracker.rawInput === undefined ? undefined : withClientInputKey(tracker.rawInput, tracker.kind, tracker.title);
-        tool.input = normalizedInput;
-
-        const resolved = resolveToolMetadata(update, tool.metadata ?? {}, tracker.fileSource, {
-          toolName: tool.name,
-          input: normalizedInput,
+        const presentation = resolveToolPresentation({
+          name: tool.name,
+          rawInput: tracker.rawInput,
+          kind: tracker.kind,
+          title: tracker.title,
+          update,
+          prevMetadata: tool.metadata ?? {},
+          prevFileSource: tracker.fileSource,
           directory: options?.directory,
         });
-        tracker.fileSource = resolved.fileSource;
-        if (Object.keys(resolved.metadata).length > 0) tool.metadata = resolved.metadata;
+        tool.input = presentation.normalizedInput;
+        tracker.fileSource = presentation.fileSource;
+        if (Object.keys(presentation.metadata).length > 0) tool.metadata = presentation.metadata;
+        tool.name = presentation.name;
 
         const status = update['status'];
         if (isFailedStatus(status)) {
