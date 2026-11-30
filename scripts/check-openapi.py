@@ -169,8 +169,14 @@ def main() -> int:
     # for a post-mortem instead of discarding it.
     log_path = os.path.join(map_dir, "probe.log")
     log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+    # ★ `serve` is the spelling now: `--no-tui` / `--bridge-port` were removed when the command
+    # surface was aligned with opencode's (`feat(cli)!: drop everything opencode already names`),
+    # and this script kept the old flags — the bridge exited on the first line with
+    # "`--no-tui` is gone: `serve` replaced it", and every probe after it waited out a 30 s deadline
+    # for a ready line that could never arrive. Measured: the fixed command answers in ~1.2 s.
     server = subprocess.Popen(
-        [sys.executable and "node", args.node, "--no-tui", "--bridge-port", str(args.port),
+        [sys.executable and "node", args.node, "serve",
+         "--port", str(args.port), "--hostname", "127.0.0.1",
          os.getcwd(), "--", "node", os.path.abspath("tests/fake-acp-agent.mjs")],
         stdout=log_file, stderr=subprocess.STDOUT, text=True, env=env,
     )

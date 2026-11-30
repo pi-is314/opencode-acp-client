@@ -67,7 +67,11 @@ elif [ "${OPENCODE_SPEC_MAX_AGE:-86400}" = "0" ] \
   # and the check then died on `JSONDecodeError: char 0`, wasting a whole 15-minute gate).
   # `curl -f` only guards the HTTP status, so the body is checked before it replaces a
   # working cache: a stale contract beats an empty one.
-  if curl -fsS -o "$SPEC.tmp" "$SPEC_URL" \
+  # ★ `-L` is not optional. upstream 301s `openapi.ai/v2/openapi.json` -> `/docs/openapi.json`
+  # (measured 2026-12-01); without it curl writes the 0-byte redirect body, the JSON check fails,
+  # and every run silently validated against a cache from Nov 21 while printing a warning nobody
+  # reads. A redirect is not a failure — it is where the spec now lives.
+  if curl -fsSL -o "$SPEC.tmp" "$SPEC_URL" \
     && python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$SPEC.tmp" 2>/dev/null; then
     mv "$SPEC.tmp" "$SPEC"
     fetched=1
