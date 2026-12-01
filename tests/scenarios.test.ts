@@ -4576,6 +4576,54 @@ describe('restored from main while resolving the Windows merge', () => {
     expect(listed.data.some((row) => row.title === 'Imported old conversation')).toBe(false);
   })
 
+  it('does not leak an earlier map entry into a restored OPENCODE_ACP_CLIENT_SESSION_MAP when eager session/new flushes late', async () => {
+    const dirA = mkdtempSync(join(tmpdir(), 'oac-map-leak-a-'));
+    const dirB = mkdtempSync(join(tmpdir(), 'oac-map-leak-b-'));
+    const mapA = join(dirA, 'sessions.json');
+    const mapB = join(dirB, 'sessions.json');
+    writeFileSync(
+      mapA,
+      JSON.stringify({
+        ses_old_listed: {
+          acpSessionId: 'listed-agent-session-1',
+          directory: process.cwd(),
+          title: 'Imported old conversation',
+          createdAt: Date.parse('2026-01-09T08:00:00Z'),
+          updatedAt: Date.parse('2026-01-10T08:00:00Z'),
+        },
+      }),
+      'utf8',
+    );
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapA;
+    try {
+      const url1 = await start('rich-turn', {
+        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
+        FAKE_ACP_CAPS_LOAD_SESSION: '1',
+        FAKE_ACP_DELAY_SESSION_NEW_MS: '300',
+      });
+      await fetch(`${url1}/api/session`);
+
+      // Simulate `finally` restoring OPENCODE_ACP_CLIENT_SESSION_MAP while the first bridge's
+      // fire-and-forget `ensureAgent` (session/new) is still in flight and about to flush.
+      process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapB;
+      await servers[servers.length - 1]!.waitForCatalog(5_000);
+
+      const url2 = await start('rich-turn', {
+        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
+        FAKE_ACP_CAPS_LOAD_SESSION: '1',
+      });
+      const listed = (await (await fetch(`${url2}/api/session`)).json()) as {
+        data: Array<{ id: string; title?: string }>;
+      };
+      expect(listed.data.find((session) => session.title === 'Imported old conversation')).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      deferredRemovals.push(dirA, dirB);
+    }
+  });
+
   it('switches the effort option even when the model is unchanged', async () => {
     const server = new BridgeServer({
       command: process.execPath,
