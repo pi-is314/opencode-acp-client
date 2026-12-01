@@ -21,7 +21,10 @@ const MEASURED = [
   { agent: 'qwen --acp', title: 'Shell', kind: 'execute', input: {}, expect: 'shell' },
   { agent: 'qwen --acp', title: 'ReadFile', kind: 'read', input: {}, expect: 'read' },
   { agent: 'qwen --acp', title: 'WriteFile', kind: 'edit', input: { path: '/a.go', content: 'package a' }, expect: 'write' },
-  { agent: 'qwen --acp', title: 'Glob', kind: 'search', input: { pattern: '**/*.go' }, expect: 'grep' },
+  // A `Glob` tool is file-finding, not content search: `<Glob>` renders `input.pattern`.
+  // (It used to expect `grep` — OpenCode v2 has no `'list'` renderer, and grep's card
+  // would show the pattern as a content-search query.)
+  { agent: 'qwen --acp', title: 'Glob', kind: 'search', input: { pattern: '**/*.go' }, expect: 'glob' },
 
   // `dsh --profile acp` — no `name`, and `kind: "other"` for everything; only the input says what
   // the call is. This is the case that makes "always trust `kind`" impossible.
@@ -73,6 +76,60 @@ describe('the inference does not read English into a tool name', () => {
   it('does not mistake the argv of a tool for a shell command', () => {
     // `args` alone is an argument list passed to a tool, not the command line itself.
     expect(inferToolName('mytool', 'other', { args: ['-x'] })).toBe('mytool');
+  });
+
+  it('routes web search to websearch, never to grep', () => {
+    // Measured across 15 live sessions: 15/15 `search_web` calls with `{ query }` were
+    // misrouted to `<Grep>` and stuck on "Searching content…".
+    expect(inferToolName('search_web', 'search', { query: 'opencode v2' })).toBe('websearch');
+    expect(inferToolName('web_search', 'other', { Query: 'opencode v2' })).toBe('websearch');
+    expect(inferToolName('search-web', 'search', {})).toBe('websearch');
+    expect(inferToolName('Web Search', 'search', { query: 'opencode v2' })).toBe('websearch');
+    expect(inferToolName('Search web', 'other', { query: 'opencode v2' })).toBe('websearch');
+    expect(inferToolName('WebSearch', 'search', { query: 'rust tokio' })).toBe('websearch');
+    // `kind: "fetch"` plus a query is web-search intent even when the name says nothing,
+    // while `kind: "fetch"` with a URL stays `webfetch`.
+    expect(inferToolName('lookup', 'fetch', { query: 'rust tokio' })).toBe('websearch');
+    expect(inferToolName('lookup', 'fetch', { q: 'rust tokio' })).toBe('websearch');
+    expect(inferToolName('lookup', 'fetch', { search_query: 'rust tokio' })).toBe('websearch');
+    expect(inferToolName('open_page', 'fetch', { url: 'https://opencode.ai', query: 'q' })).toBe('webfetch');
+  });
+
+  it('routes file-finding tools to glob, never the dead list renderer', () => {
+    // OpenCode v2's card table (message-parts.tsx) has no `list` renderer; a `list` name
+    // falls through to <GenericTool>. `glob` is the file-finding card.
+    expect(inferToolName('myfinder', 'search', { glob: '**/*.ts' })).toBe('glob');
+    expect(inferToolName('myfinder', 'other', { Glob: '*.ts' })).toBe('glob');
+    expect(inferToolName('Glob', 'other', { pattern: '**/*.go' })).toBe('glob');
+    expect(inferToolName('ls', 'search', {})).toBe('glob');
+    expect(inferToolName('list_files', 'search', {})).toBe('glob');
+    expect(inferToolName('list_files', 'other', {})).toBe('glob');
+    expect(inferToolName('find_files', 'search', {})).toBe('glob');
+    expect(inferToolName('find_files', 'other', {})).toBe('glob');
+    // An agent may omit `name` entirely; the fallback name is then the human title. The
+    // title-based route must survive that: a glob call titled `Find files` (a SPACE,
+    // not `find_files`) still has the grep shape `{pattern}`, so only the name tells them apart.
+    expect(inferToolName('Find files', 'search', { pattern: '*.py' })).toBe('glob');
+    expect(inferToolName('Find files', 'other', {})).toBe('glob');
+  });
+
+  it('keeps code/content search on grep', () => {
+    expect(inferToolName('search_code', 'search', { query: 'TODO' })).toBe('grep');
+    expect(inferToolName('search_files', 'other', { query: 'TODO', path: '/tmp' })).toBe('grep');
+    expect(inferToolName('code_search', 'search', { query: 'x', path: '/src' })).toBe('grep');
+    expect(inferToolName('mytool', 'search', { pattern: 'x', query: 'y' })).toBe('grep');
+    expect(inferToolName('mytool', 'other', { file_pattern: '*.ts' })).toBe('grep');
+  });
+
+  it('routes patch tools to patch, the card that renders every metadata.files entry', () => {
+    // `<Edit>` renders only `metadata.files[0]`; `<ApplyPatch>` renders all of them.
+    // A multi-file patch must never land on `edit`.
+    expect(inferToolName('apply_patch', 'edit', { path: '/a.ts', old_string: 'x', new_string: 'y' })).toBe('patch');
+    expect(inferToolName('apply-patch', 'other', {})).toBe('patch');
+    expect(inferToolName('Apply Patch', 'edit', { patch: '--- a\n+++ b' })).toBe('patch');
+    // A plain single-file edit stays `edit`.
+    expect(inferToolName('edit_file', 'edit', { path: '/a.ts', old_string: 'x', new_string: 'y' })).toBe('edit');
+    expect(inferToolName('replace_in_file', 'edit', {})).toBe('edit');
   });
 
   it('classifies PascalCase input shapes regardless of prose title or generic kind', () => {

@@ -248,7 +248,9 @@ opencode v2 的 TUI 却按**它自己的**输入键来渲染：read/edit 行读 
 我们分两层桥接（最可靠的在前），不针对任何特定 agent：
 1. 大小写无关地匹配直接标明用途的参数名（`Path`/`file_path` → `path`，非 edit 对时
    `Content`/`file_text` → `content`，`CommandLine`/`cmd` → `command`，
-   `StartLine`/`EndLine` → `offset`/`limit`）——对相对路径和 `kind: "other"` 同样有效。
+   `StartLine`/`EndLine` → `offset`/`limit`，以及按卡片限定的 `Pattern`/`regex` → `pattern`、
+   `Query`/`q` → `query`、`Url`/`uri` → `url`、`Cwd`/`WorkingDirectory` → `workdir`）——对相对路径和
+   `kind: "other"` 同样有效。
 2. 未命中命名参数时，再用 `kind`（`read`/`edit`/`delete`/`move`/`write`、`execute`）回落到
    第一个像路径（`/`、`~/`、`./`）或非 JSON 的命令字符串的值。
 
@@ -293,6 +295,19 @@ return { title: `${ctx.name} ${title}` };      // fallbackInline
   `run`、`open`、`ls` 这类不算。
 - ★ **推断读的是 agent 的原始输入，不是归一化后的副本。** `withClientInputKey` 那时已经补过
   `path`/`command`，从它推断等于拿**我们自己编出来的字段**当证据 —— `{n: 1}` 被读成 `read` 就是这样。
+
+三条按名字先于形状判定的规则（因为仅靠输入形状分不开，均已在真实会话中实测并由 `tests/tool-names.test.ts` 固定）：
+
+- ★ **明确写出 WEB 搜索的名字优先于"有 `query` 即 grep"规则。** 实测会话里 15 次 `search_web`
+  调用全都带 `{ query }` —— 形状规则会把它们全部派给 `<Grep>` 并卡在 `"Searching content…"`。
+  `kind: "fetch"` 加 `query` 同样视为网页搜索意图。
+- ★ **当形状同为 `{pattern}` 时，`grep` 与 `glob` 仅靠名字区分**：两张卡片都读 `input.pattern`，
+  只有名字能分辨哪一种搜索（`glob`、`find_files`、`Find files` —— 当 `name` 缺省、以 `title`
+  兜底时空格形式同样重要）。opencode v2 没有 `list` 渲染器，文件查找绝不落到那里。
+- ★ **多文件修改属于 `patch`。** `apply_patch` 类名字绝不落到 `edit`；当一个 `edit` 的元数据
+  包含超过一个文件时，会单调升级为 `patch` —— `<Edit>` 只渲染 `files[0]`，`<ApplyPatch>` 渲染全部。
+  当首个 `tool_call` 已包含多文件时，实时卡片直接以 `patch` 启动；若后续 `tool_call_update`
+  补入更多文件，桥接状态与 `session/load` 回放同样会升级为 `patch`。
 
 推断**故意不碰**的两种情况：
 

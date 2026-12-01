@@ -481,4 +481,96 @@ describe('historyFromReplay tool normalization and diff parity', () => {
       },
     });
   });
+
+  it('replays multi-file edits as patch with every file, including refinement arriving on the update', () => {
+    // The `session/load` replay must name the cards exactly like the live path: an edit
+    // whose metadata carries >1 file belongs on `<ApplyPatch>`, which renders all of them.
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'patch two files' } }),
+      u('tool_call', {
+        toolCallId: 'c-patch',
+        name: 'edit',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: '/repo/a.ts' },
+        content: [
+          { type: 'diff', path: '/repo/a.ts', oldText: 'x1', newText: 'y1' },
+          { type: 'diff', path: '/repo/b.ts', oldText: 'p1', newText: 'q1' },
+        ],
+      }),
+      u('tool_call', {
+        toolCallId: 'c-late',
+        name: 'edit',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: '/repo/a.ts' },
+        content: [{ type: 'diff', path: '/repo/a.ts', oldText: 'x1', newText: 'y1' }],
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-late',
+        status: 'completed',
+        content: [
+          { type: 'diff', path: '/repo/a.ts', oldText: 'x1', newText: 'y1' },
+          { type: 'diff', path: '/repo/c.ts', oldText: 'p1', newText: 'q1' },
+        ],
+      }),
+    ]);
+
+    const assistant = entries[1]!;
+    expect(assistant.tools).toHaveLength(2);
+    expect(assistant.tools![0]).toMatchObject({ callId: 'c-patch', name: 'patch' });
+    expect((assistant.tools![0]!.metadata as Record<string, unknown>)['files']).toHaveLength(2);
+    expect(assistant.tools![1]).toMatchObject({ callId: 'c-late', name: 'patch', completed: true });
+    expect((assistant.tools![1]!.metadata as Record<string, unknown>)['files']).toHaveLength(2);
+
+    // The ordered parts mirror the tools, so the reloaded transcript shows the same cards.
+    const toolParts = assistant.parts!.filter((part) => part.kind === 'tool');
+    expect(toolParts.map((part) => (part as { name?: string }).name)).toEqual(['patch', 'patch']);
+  });
+
+  it('routes a name-less replayed search call titled "Find files" to glob, like the live path', () => {
+    // The ACP `name` field is optional; an agent that omits it leaves the human title as
+    // the only name. `{pattern}` alone is the grep shape, so without the title route the
+    // reloaded transcript lands on <Grep> and never shows the pattern the way live does.
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'find the tests' } }),
+      u('tool_call', {
+        toolCallId: 'c-glob',
+        title: 'Find files',
+        kind: 'search',
+        status: 'completed',
+        rawInput: { Pattern: 'GLOB-*.py' },
+        content: [{ type: 'content', content: { type: 'text', text: '3 files' } }],
+      }),
+    ]);
+    const assistant = entries[1]!;
+    expect(assistant.tools![0]).toMatchObject({ callId: 'c-glob', name: 'glob', completed: true });
+    expect((assistant.tools![0]!.input as Record<string, unknown>)['pattern']).toBe('GLOB-*.py');
+  });
+
+  it('never demotes a patch card back to edit on a later single-diff update', () => {
+    const entries = historyFromReplay([
+      u('user_message_chunk', { content: { type: 'text', text: 'patch files' } }),
+      u('tool_call', {
+        toolCallId: 'c-mono',
+        name: 'edit',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: '/repo/a.ts' },
+        content: [
+          { type: 'diff', path: '/repo/a.ts', oldText: 'x1', newText: 'y1' },
+          { type: 'diff', path: '/repo/b.ts', oldText: 'p1', newText: 'q1' },
+        ],
+      }),
+      u('tool_call_update', {
+        toolCallId: 'c-mono',
+        status: 'completed',
+        content: [{ type: 'diff', path: '/repo/a.ts', oldText: 'x1', newText: 'y1' }],
+      }),
+    ]);
+    const assistant = entries[1]!;
+    expect(assistant.tools![0]).toMatchObject({ callId: 'c-mono', name: 'patch', completed: true });
+    const toolPart = assistant.parts!.find((part) => part.kind === 'tool') as { name?: string };
+    expect(toolPart.name).toBe('patch');
+  });
 });
