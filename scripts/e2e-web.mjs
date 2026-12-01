@@ -2,7 +2,7 @@
  * Drive the opencode web UI through the bridge: a real `opencode serve` as the page source, a real
  * bridge in front of it, and a headless browser doing what a person would do.
  *
- * ★ This is not part of `pnpm verify`: it needs an `opencode` binary that ships the web bundle and a
+ * ★ It is a GATE STEP (`verify.sh`), and it needs an `opencode` binary that ships the web bundle and a
  * Chrome to drive. Both are checked up front and the run says which one is missing rather than
  * passing quietly — a silent pass is how a coverage gap survives for months.
  *
@@ -655,7 +655,7 @@ async function main() {
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
-  console.log('Needs an `opencode` binary with the web bundle, and Chrome. Not part of pnpm verify.');
+  console.log('Needs an `opencode` binary with the web bundle, and Chrome — SKIPs (exit 0) when either is missing.');
   return failed ? 1 : 0;
 }
 

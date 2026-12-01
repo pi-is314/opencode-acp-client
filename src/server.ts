@@ -452,7 +452,13 @@ export class BridgeServer {
     this.hub.closeAll();
     for (const shell of [...this.shells.values()]) this.killShell(shell);
     // One connection may back several sessions: dispose each pool once.
-    for (const agent of [...this.pools.values()]) await agent.dispose();
+    //
+    // ★ In PARALLEL, because `dispose()` waits up to 3 s for a child that ignores SIGTERM before
+    // it resorts to SIGKILL. Serially, a bridge holding N such agents cost N × 3 s on every close —
+    // and that is exactly what made an `afterEach` in `tests/server.test.ts` blow a 20 s hook
+    // timeout under the full suite's load, on a test that had passed three minutes earlier.
+    // Nothing here depends on the order: the pools are independent connections.
+    await Promise.all([...this.pools.values()].map((agent) => agent.dispose()));
     this.pools.clear();
     this.agents.clear();
     await new Promise<void>((resolve) => {

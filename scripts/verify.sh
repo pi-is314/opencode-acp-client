@@ -97,6 +97,14 @@ bash scripts/e2e-entry.sh || fail "e2e-entry"
 step "e2e: service (one process, one bridge per agent, several clients)"
 node scripts/e2e-service.mjs || fail "e2e-service"
 
+# ★ The web UI, in a headless browser. It was deliberately outside the gate for a while because it
+# needs an `opencode` binary that ships the web bundle AND a Chrome to drive — but `serve` now
+# carries the page by default, so the one path where a user actually sees the page had no gate
+# coverage at all. The script SKIPs (exit 0) and says why when either dependency is missing, so a
+# clean machine does not turn into a red gate; what it must not do is pass quietly, and it does not.
+step "e2e: web UI (headless browser; SKIPs without opencode or Chrome)"
+node scripts/e2e-web.mjs || fail "e2e-web"
+
 if [ "${VERIFY_SKIP_TUI:-0}" = "1" ]; then
   printf '\n! e2e: real TUI SKIPPED (VERIFY_SKIP_TUI=1)\n'
   printf '! that is the only step that renders the real client — this run proves less\n'
