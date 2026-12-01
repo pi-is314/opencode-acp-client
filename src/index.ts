@@ -642,7 +642,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           `\`${arg}\` is gone: it is \`oc-acp-client session list\`, the spelling opencode uses`,
         );
       }
-      if (arg === 'ps' || arg === 'daemons' || arg === 'stop') {
+      // ★ `ps` / `daemons` were RELEASED (v0.1.0 through v0.3.0), so they are refused by name with
+      //   the replacement: someone has them in their fingers or in a script.
+      //
+      //   `stop` is NOT in this list, and the reason is worth writing down: it existed only between
+      //   the commit that added it and the commit that removed it, both inside v0.3.1's history, so
+      //   NO RELEASE EVER HAD IT. A message telling a user "`stop` is gone, try `service stop`"
+      //   invents a migration that nobody has to make, and teaches a command that never shipped.
+      if (arg === 'ps' || arg === 'daemons') {
           throw new Error(
             `\`${arg}\` is gone: \`oc-acp-client service status\` lists the agents the background ` +
               `service is running, and \`oc-acp-client service stop\` stops it (with every daemon it owns)`,
@@ -2469,10 +2476,10 @@ async function attachThroughService(
     AGENT_REQUEST_TIMEOUT_MS,
   );
   const url = `http://${endpoint.host}:${endpoint.port}`;
-  // ★ The hint names commands that EXIST. It used to say `ps` / `stop`, which v0.3.1 removed —
-  //   they were the resident-bridge tools, and the service is what replaced them. A user following
-  //   that line got "`ps` is gone: use `oc-acp-client service status`", which is a fine message but
-  //   a poor thing to print at someone who has only just started a bridge.
+  // ★ The hint names commands that EXIST. It used to say `ps`, which v0.3.1 removed — it was the
+  //   resident-bridge tool, and the service is what replaced it. A user following that line got
+  //   "`ps` is gone: use `oc-acp-client service status`", which is a fine message but a poor thing
+  //   to print at someone who has only just started a bridge.
   process.stderr.write(
     `  bridge for ${identity.name} is running in the background at ${url}\n` +
       `  (it outlives this terminal; \`oc-acp-client service status\` lists it, \`oc-acp-client service stop\` stops it)\n`,

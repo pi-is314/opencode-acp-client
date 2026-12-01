@@ -715,11 +715,13 @@ describe('the help output', () => {
     // ★ `session list`, not `sessions`: this branch renamed the row to opencode's spelling
     // (`opencode session list`), which is the shape it is supposed to mirror.
     expect(text).toMatch(/session list\s+History: conversations this tool remembers/);
-    // ★ `ps` and `stop` are gone: they listed and stopped bridges started with `--bridge-port`,
-    // and neither belongs on this branch — the resident-bridge work that would give them a real
-    // purpose (`service status` / `service stop`) ships separately.
+    // ★ `ps` is gone: it listed bridges started with `--bridge-port`, and the service is what
+    // replaced it (`service status`). ★ `stop` never appeared in a release at all — it existed
+    // only between the commit that added it and the commit that removed it, both inside v0.3.1's
+    // history — so asserting its absence would be asserting the absence of something that was
+    // never offered. Neither row may come back, but only `ps` is a change a user can have felt.
     expect(text).not.toMatch(/^\s+ps\s+Now:/m);
-    expect(text).not.toMatch(/^\s+stop\s+Stop a bridge/m);
+    expect(text).not.toMatch(/^\s+stop\s/m);
     expect(text).toMatch(/upgrade, update\s+Move this package/);
     for (const refused of ['manage integrations and credentials', 'Manage MCP', 'Start the v2 API and web server']) {
       expect(text, refused).not.toContain(refused);
