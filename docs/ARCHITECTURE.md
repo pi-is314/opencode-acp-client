@@ -30,15 +30,17 @@ own catalog (`AcpClient` tracks config per session id) and its own translator, a
 **only the process is shared**. The cost is real: an agent crash or exit takes every
 session on that connection with it.
 
-**Tabs are hydrated lazily, on purpose.** The native opencode v2 TUI prefetches every
-remembered tab (metadata immediately, then each transcript 300 ms later) — cheap
-there, because one server process reads SQLite. Here a transcript read that has to
-be loaded is a whole agent process doing `session/load`/`session/resume`, and a
-backend with a workspace lock (dsh) refuses the second load. So the bridge loads
-the transcript the visible tab asks for, answers any *concurrent* background
-tab's read from what it has (`[bridge] lazy: … answered without loading`), and
-loads that tab when the user actually opens it — switching tabs mounts the
-session, which re-reads its transcript.
+**Transcript loads are serialized single-flight, never skipped with `200 []`.**
+The native opencode v2 TUI prefetches remembered tabs sequentially (metadata
+immediately, then each transcript starting 300 ms later) — cheap there, because
+one server process reads SQLite. Here a transcript read that has to be loaded
+runs `session/load`/`session/resume` against an ACP backend, and a backend with
+a workspace lock (dsh) refuses concurrent loads. The bridge therefore serializes
+unloaded `/message` reads behind a single-flight `readLoad` slot: the visible
+tab loads first, and any concurrent background tab waits for that slot before
+loading its own transcript. Returning `200 []` to skip a background load is
+forbidden because `opencode`'s `createSync()` permanently caches any HTTP 200
+response and will not re-read when the user switches tabs.
 
 ## A turn, end to end
 
