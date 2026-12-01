@@ -166,21 +166,59 @@ describe('AcpTranslator', () => {
     expect(events.length).toBe(before);
   });
 
-  it('logs a plan update and emits nothing, because v2 has no todo surface', () => {
-    // opencode v2 removed todo entirely (PR #35989: tool, sidebar panel, events
-    // and the persisted table, no replacement named). An event nothing renders
-    // would look like a working feature, so the entries are logged instead.
-    const { translator, record, state, logs, types } = harness();
+  it('turns a plan update during a turn into a completed todowrite tool part and events', () => {
+    const { translator, record, state, events, types } = harness();
     const messageId = translator.beginTurn(record);
     translator.apply(record, {
       sessionUpdate: 'plan',
-      entries: [{ content: 'a', status: 'pending' }],
+      entries: [
+        { content: 'a', status: 'completed', priority: 'high' },
+        { content: 'b', status: 'in_progress', priority: 'medium' },
+        { content: 'c', status: 'pending', priority: 'low' },
+      ],
     });
     expect(types()).not.toContain('todo.updated');
-    // No part is created at all: v2 has no renderer for one.
-    expect(state.partsOf(record, messageId)).toHaveLength(0);
-    expect(logs.join('\n')).toContain('has no opencode v2 surface');
-    expect(logs.join('\n')).toContain('pending:a');
+    expect(types()).toContain('session.tool.input.started');
+    expect(types()).toContain('session.tool.input.ended');
+    expect(types()).toContain('session.tool.called');
+    expect(types()).toContain('session.tool.success');
+
+    const started = events.find((e) => e.type === 'session.tool.input.started');
+    expect(started?.data).toMatchObject({ name: 'todowrite' });
+    const success = events.find((e) => e.type === 'session.tool.success');
+    expect((success?.data as { content?: unknown[] }).content).toEqual([{ type: 'text', text: '' }]);
+
+    const parts = state.partsOf(record, messageId);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toMatchObject({
+      type: 'tool',
+      tool: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          todos: [
+            { content: 'a', status: 'completed' },
+            { content: 'b', status: 'in_progress' },
+            { content: 'c', status: 'pending' },
+          ],
+        },
+      },
+    });
+    const projected = projectMessage(state.getMessage(record, messageId)!, parts, { agent: 'acp' });
+    expect(projected.content?.[0]).toMatchObject({
+      type: 'tool',
+      name: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          todos: [
+            { content: 'a', status: 'completed' },
+            { content: 'b', status: 'in_progress' },
+            { content: 'c', status: 'pending' },
+          ],
+        },
+      },
+    });
   });
 
   it('keeps one tool part per toolCallId across updates', () => {
@@ -540,9 +578,119 @@ describe('the input key the client renders from', () => {
     expect(withClientInputKey({ cmd: 'ls -la' }, 'execute', 'bash')).toMatchObject({ command: 'ls -la' });
   });
 
-  it('leaves an input alone when the kind says nothing', () => {
-    expect(withClientInputKey({ file_path: '/tmp/a.py' }, 'other', 'read-ish')).toEqual({ file_path: '/tmp/a.py' });
+  it('leaves an input alone when neither the kind nor an argument name says anything', () => {
+    // ★ A recognisable argument NAME is a signal of its own: `dsh --profile acp` sends
+    // `kind: "other"` for everything, so refusing to read `file_path` there would leave its
+    // read/edit rows empty. What must not happen is guessing from an unrelated value.
+    expect(withClientInputKey({ n: 3 }, 'other', 'read-ish')).toEqual({ n: 3 });
     expect(withClientInputKey('a string', 'read', 'read')).toBe('a string');
+  });
+
+  // Measured on `agy acp` (2026-11-29): its tools send PascalCase argument names —
+  // `{Path, Content}` for `write_file`, `{Path, Target, Replacement}` for `edit_file`,
+  // `{Path, StartLine, EndLine}` for `read_file`, `{CommandLine}` for `run_command`.
+  // The TUI reads `input.path`/`input.content`/`input.offset`/`input.command`, so
+  // every one of these rendered as an empty card while the data sat right there.
+  it('synthesizes the keys the client reads from PascalCase arguments', () => {
+    expect(withClientInputKey({ Path: '/tmp/a.py', Content: 'print(1)\n' }, 'edit', 'write_file')).toMatchObject({
+      Path: '/tmp/a.py',
+      Content: 'print(1)\n',
+      path: '/tmp/a.py',
+      content: 'print(1)\n',
+    });
+    expect(withClientInputKey({ CommandLine: 'git status' }, 'execute', 'run_command')).toMatchObject({
+      CommandLine: 'git status',
+      command: 'git status',
+    });
+    expect(withClientInputKey({ Path: '/a.ts', StartLine: 10, EndLine: 19 }, 'read', 'read_file')).toMatchObject({
+      path: '/a.ts',
+      offset: 10,
+      limit: 10,
+    });
+  });
+
+  it('reads a path by its argument name, so a relative one survives too', () => {
+    // `firstPathLike` only recognises `/`, `~/` and `./`; an agent may name a path
+    // relative to its workspace, and the key itself already says it is the path.
+    expect(withClientInputKey({ Path: 'src/a.ts' }, 'read', 'read_file')).toMatchObject({ path: 'src/a.ts' });
+  });
+
+  it('does not turn an edit pair into a whole-file write body', () => {
+    // `Target`/`Replacement` (and the snake_case pairs) are the two halves of an edit.
+    // Copying the new half onto `input.content` would make the Write card claim the
+    // snippet is the file's content, and the Edit card is where it belongs.
+    const input = withClientInputKey({ Path: '/a.ts', Target: 'a', Replacement: 'b' }, 'edit', 'edit_file') as Record<
+      string,
+      unknown
+    >;
+    expect(input).toMatchObject({ path: '/a.ts' });
+    expect(input.content).toBeUndefined();
+  });
+
+  it('never overwrites a key the agent already sent in the client spelling', () => {
+    expect(
+      withClientInputKey({ path: '/real.py', Path: '/other.py', content: 'mine', Content: 'theirs' }, 'edit', 'write_file'),
+    ).toEqual({ path: '/real.py', Path: '/other.py', content: 'mine', Content: 'theirs' });
+  });
+
+  it('prefers higher-priority key names over lower-priority aliases regardless of key order', () => {
+    expect(
+      withClientInputKey({ text: 'summary', Content: 'real body', Path: '/a.py' }, 'edit', 'write_file'),
+    ).toMatchObject({ content: 'real body', path: '/a.py' });
+  });
+
+  it('additively normalizes checklist shapes into input.todos and maps status synonyms', () => {
+    const stepsInput = {
+      steps: [
+        { title: 'Read code', status: 'done' },
+        { title: 'Write tests', status: 'running' },
+        { title: 'Skip old step', status: 'skipped' },
+        { title: 'Ship', status: 'todo' },
+      ],
+    };
+    expect(withClientInputKey(stepsInput, 'other', 'checklist')).toEqual({
+      ...stepsInput,
+      todos: [
+        { content: 'Read code', status: 'completed' },
+        { content: 'Write tests', status: 'in_progress' },
+        { content: 'Skip old step', status: 'cancelled' },
+        { content: 'Ship', status: 'pending' },
+      ],
+    });
+
+    const planInput = {
+      explanation: 'update',
+      plan: [
+        { step: 'A', status: 'complete' },
+        { step: 'B', status: 'active' },
+        { step: 'C', status: 'failed' },
+        { step: 'D', status: 'canceled' },
+      ],
+    };
+    expect(withClientInputKey(planInput, 'other', 'planner')).toEqual({
+      ...planInput,
+      todos: [
+        { content: 'A', status: 'completed' },
+        { content: 'B', status: 'in_progress' },
+        { content: 'C', status: 'cancelled' },
+        { content: 'D', status: 'cancelled' },
+      ],
+    });
+
+    // Preserves valid canonical todos untouched, and skips non-checklist inputs.
+    const validTodos = { todos: [{ content: 'Already valid', status: 'completed' }] };
+    expect(withClientInputKey(validTodos, 'other', 'todowrite')).toEqual(validTodos);
+    // An empty `todos: []` alongside a valid `steps` array still extracts `todos`.
+    expect(
+      withClientInputKey({ todos: [], steps: [{ title: 'Recovered', status: 'done' }] }, 'other', 'checklist'),
+    ).toEqual({
+      todos: [{ content: 'Recovered', status: 'completed' }],
+      steps: [{ title: 'Recovered', status: 'done' }],
+    });
+    expect(withClientInputKey({ plan: 'plain text', steps: 5 }, 'other', 'other')).toEqual({
+      plan: 'plain text',
+      steps: 5,
+    });
   });
 });
 
@@ -809,5 +957,265 @@ describe('prompt usage accounting', () => {
     });
     expect(record.session.tokens).toEqual(expectedCumulative);
     expect(record.session.cost).toBe(0.25);
+  });
+});
+
+describe('BridgeState normalization and metadata.files synthesis', () => {
+  it('stores normalized input in BridgeState for refetch parity and truncates large captions', () => {
+    const { translator, record, state, events } = harness();
+    const bigBody = 'x'.repeat(2000);
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-write',
+      name: 'write_file',
+      title: 'File foo.py',
+      kind: 'edit',
+      status: 'completed',
+      rawInput: { Path: '/tmp/foo.py', Content: bigBody, Overwrite: true },
+      rawOutput: {},
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      expect(part.tool).toBe('write');
+      expect(part.state.input).toMatchObject({
+        Path: '/tmp/foo.py',
+        Content: bigBody,
+        path: '/tmp/foo.py',
+        content: bigBody,
+      });
+    }
+
+    const inputEnded = events.find((e) => e.type === 'session.tool.input.ended');
+    const summaryText = (inputEnded?.data as { text?: string })?.text ?? '';
+    expect(summaryText.length).toBeLessThan(600);
+    expect(summaryText).not.toContain('x'.repeat(250));
+  });
+
+  it('synthesizes metadata.files from rawInput edit pairs and preserves them across frames', () => {
+    const { translator, record, state, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-edit',
+      name: 'edit_file',
+      title: 'File src/a.ts',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { Path: `${record.session.directory}/src/a.ts`, Target: 'const x = 1;', Replacement: 'const x = 2;' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-edit',
+      status: 'completed',
+      rawOutput: {},
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      expect(part.tool).toBe('edit');
+      const files = (part.state.metadata as { files?: Array<Record<string, unknown>> })?.files;
+      expect(files).toHaveLength(1);
+      expect(files![0]).toMatchObject({
+        type: 'update',
+        relativePath: 'src/a.ts',
+        filePath: `${record.session.directory}/src/a.ts`,
+        additions: 1,
+        deletions: 1,
+      });
+      expect(files![0]!['patch']).toContain('-const x = 1;');
+      expect(files![0]!['patch']).toContain('+const x = 2;');
+    }
+
+    const success = events.find((e) => e.type === 'session.tool.success');
+    const successFiles = ((success?.data as { metadata?: { files?: unknown[] } })?.metadata?.files) ?? [];
+    expect(successFiles).toHaveLength(1);
+  });
+
+  it('synthesizes metadata.files from ACP diff blocks and retains them if final frame omits content', () => {
+    const { translator, record, state, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-diff',
+      title: 'edit',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { path: `${record.session.directory}/src/b.ts` },
+      content: [
+        {
+          type: 'diff',
+          path: `${record.session.directory}/src/b.ts`,
+          oldText: 'old line\n',
+          newText: 'new line\n',
+        },
+      ],
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-diff',
+      status: 'completed',
+      rawOutput: {},
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      const files = (part.state.metadata as { files?: Array<Record<string, unknown>> })?.files;
+      expect(files).toHaveLength(1);
+      expect(files![0]).toMatchObject({
+        type: 'update',
+        relativePath: 'src/b.ts',
+        additions: 1,
+        deletions: 1,
+      });
+    }
+
+    const success = events.find((e) => e.type === 'session.tool.success');
+    expect((success?.data as { metadata?: { files?: unknown[] } })?.metadata?.files).toHaveLength(1);
+  });
+
+  it('preserves rawOutput.metadata.files untouched when provided by the agent', () => {
+    const { translator, record, state } = harness();
+    const agentFiles = [
+      { type: 'update', relativePath: 'keep.ts', filePath: '/keep.ts', patch: 'AGENT_PATCH', additions: 3, deletions: 1 },
+    ];
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-keep',
+      title: 'edit',
+      kind: 'edit',
+      status: 'completed',
+      rawInput: { path: '/keep.ts', old_string: 'a', new_string: 'b' },
+      rawOutput: { metadata: { files: agentFiles } },
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      expect(part.state.metadata).toEqual({ files: agentFiles });
+    }
+  });
+
+  it('never lets retained rawInput overwrite higher-priority diff or agent metadata on later frames', () => {
+    const { translator, record, state, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-prio',
+      title: 'edit',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { Path: `${record.session.directory}/src/p.ts`, Target: 'snippetOld', Replacement: 'snippetNew' },
+      content: [
+        {
+          type: 'diff',
+          path: `${record.session.directory}/src/p.ts`,
+          oldText: 'fullOld1\nfullOld2\n',
+          newText: 'fullNew1\nfullNew2\n',
+        },
+      ],
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-prio',
+      status: 'completed',
+      rawOutput: {},
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      const files = (part.state.metadata as { files?: Array<{ patch: string }> })?.files;
+      expect(files?.[0]?.patch).toContain('fullNew1');
+      expect(files?.[0]?.patch).not.toContain('snippetNew');
+    }
+    const success = events.find((e) => e.type === 'session.tool.success');
+    const successPatch = (success?.data as { metadata?: { files?: Array<{ patch: string }> } })?.metadata?.files?.[0]?.patch;
+    expect(successPatch).toContain('fullNew1');
+  });
+
+  it('does not lock a partial pending placeholder name before real PascalCase input arrives', () => {
+    const { translator, record, state } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-deferred-write',
+      title: 'File deferred.py',
+      kind: 'edit',
+      status: 'pending',
+      rawInput: {},
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-deferred-write',
+      status: 'completed',
+      rawInput: { Path: '/repo/deferred.py', Content: 'print(1)\n' },
+      rawOutput: {},
+    });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part?.type).toBe('tool');
+    if (part?.type === 'tool') {
+      expect(part.tool).toBe('write');
+      expect(part.state.input).toMatchObject({ path: '/repo/deferred.py', content: 'print(1)\n' });
+    }
+  });
+
+  it('infers todowrite and normalizes todos for a live checklist tool_call', () => {
+    const { translator, record, state, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-checklist',
+      title: 'custom_checklist',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        steps: [
+          { title: 'Inspect', status: 'done' },
+          { title: 'Patch', status: 'running' },
+        ],
+      },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-checklist',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Updated' } }],
+    });
+
+    const started = events.find((e) => e.type === 'session.tool.input.started');
+    expect(started?.data).toMatchObject({ name: 'todowrite' });
+
+    const msgId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, msgId).find((p) => p.type === 'tool');
+    expect(part).toMatchObject({
+      type: 'tool',
+      tool: 'todowrite',
+      state: {
+        status: 'completed',
+        input: {
+          steps: [
+            { title: 'Inspect', status: 'done' },
+            { title: 'Patch', status: 'running' },
+          ],
+          todos: [
+            { content: 'Inspect', status: 'completed' },
+            { content: 'Patch', status: 'in_progress' },
+          ],
+        },
+      },
+    });
   });
 });

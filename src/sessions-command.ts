@@ -114,6 +114,21 @@ export const DEFAULT_PAGE = 20;
 export function listSessions(map: SessionMap, options: SessionListOptions = {}): SessionRow[] {
   const rows: SessionRow[] = [];
   for (const [id, entry] of map.entries()) {
+    // ★ A warmed-but-unused shell is not a conversation. `eagerCatalog` creates an ACP session at
+    // startup so `/api/agent` and `/api/model` answer before any prompt; that write is real, but
+    // `updatedAt` only moves when a PROMPT is accepted (`remember(..., used)`), so a shell whose
+    // timestamps have never diverged was never typed into. Reported by the owner against 0.3.0:
+    // run the client, type nothing, Ctrl-C, and `ls` showed the empty session.
+    //
+    // Rows written before `createdAt` existed have no timestamp to compare, so they stay visible —
+    // guessing one would hide real conversations.
+    if (
+      entry.createdAt !== undefined &&
+      entry.updatedAt === entry.createdAt &&
+      entry.title === undefined
+    ) {
+      continue;
+    }
     if (options.directory && !matchesDirectory(entry.directory, options.directory)) continue;
     if (options.agent && !matchesAgent(agentOf(entry), options.agent)) continue;
     rows.push({

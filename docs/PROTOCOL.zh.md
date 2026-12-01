@@ -302,7 +302,7 @@ opencode v2 与 v1 的词汇完全不同。TUI **完全无视** v1 的 `message.
 | `session.inbox.delivery.changed` | `{sessionID, inboxID, delivery}` |
 | `message.updated`（v1）| `{sessionID, messageID, role?, completed?}` |
 | `message.part.updated`（v1）| `{sessionID, messageID, part, time}` |
-| `todo.updated` | **已移除** —— opencode v2 没有 todo 落点，见 [ACP-COMPAT.zh.md](ACP-COMPAT.zh.md) |
+| `todo.updated` | **已移除** —— v2.1+ 由客户端从已完成的 `todowrite` 工具 part 派生 todo 列表 |
 | `permission.asked` | `{id, sessionID, action, resources}` |
 | `permission.replied` | `{sessionID, requestID}` |
 | `form.created` | `{form}` —— 一个 `Form.Info`；表单界面靠它出现 |

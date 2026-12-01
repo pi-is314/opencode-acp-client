@@ -258,7 +258,7 @@ pnpm e2e:tui       # the REAL opencode v2 TUI in tmux, against a fake agent, dri
 ### What a green run proves — and what it does not
 
 `pnpm verify` is the gate, so before you read a green run as approval for your change,
-know what it actually covers. Green means: the types check; 496 unit cases pass (the ACP
+know what it actually covers. Green means: the types check; the unit test suite passes with 0 skipped (the ACP
 translation layer, the HTTP surface's shapes, the capability gate, the version policy,
 cancellation semantics, and the SSE flows); every route we implement answers the shape
 opencode v2's **published OpenAPI** describes (52 probes, with deliberate differences
@@ -280,8 +280,8 @@ scripts and the version gate exist.
 
 `~/.opencode-acp-client/sessions.json` (relocate with `OPENCODE_ACP_CLIENT_SESSION_MAP`),
 plus a per-process `daemons/<pid>.json` record (written at startup and removed on a clean
-shutdown; `oc-acp-client service status` reads it to list the live bridges; relocate with
-`OPENCODE_ACP_CLIENT_DAEMONS`).
+shutdown; nothing reads it on this branch (the `ps`/`stop` commands that listed and stopped these
+landed with the resident-bridge work and are not here); relocate with `OPENCODE_ACP_CLIENT_DAEMONS`).
 
 The map holds: the session id, the agent id behind it, the directory the session runs in, and an
 optional agent title — no message content, no credentials, at most 500 entries, and a read/write

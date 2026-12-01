@@ -198,8 +198,8 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
                   #   跑完自动归档 dsh 的测试会话；不在总闸里（需要真 agent，见 e2e-real-agent 的同类约定）
 ```
 
-- **测试现状（本机实测）：34 文件 / 496 passed / ★ 0 skipped。**
-  README 的状态表是**手写的**，改动测试时记得同步它。
+- **测试不变量：完整单测套件（`pnpm test`）必须全绿且 ★ 0 skipped。**
+  当前文件数与用例总数以运行 `pnpm test` 为准，不在文档里手写精确数字（避免过期与跨 PR 合并冲突）。
 - ★ **不要引入 skip，也不要用 `fetch` 读 SSE。** vitest 下 `fetch` 会缓冲，读永远不返回；
   **用 `node:http`**（真 socket）。两个连带的事实：① 订阅是异步建立的，先 `openStream` 后立刻动作会丢掉最早的事件
   （现在 `await reader.ready`）；② 一个"事后才订阅"的读法**永远看不到更早的事件**（hub 的环形缓冲不给新订阅者重放）。
@@ -233,6 +233,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
   `schema/v1/schema.json`），**vendored 进 `tests/fixtures/acp-schema/`**，测试不联网；
   同目录的 `meta.v1.json` 带完整方法清单，所以"我们只调用存在的方法"也能一起断言。
 - 提交前：`pnpm typecheck && pnpm test`；动了 HTTP/ACP 面再跑 `pnpm verify`（或至少 `bash scripts/e2e-smoke.sh`）。
+- **提交署名与 `.githooks/pre-commit`**：`pnpm install` 会通过 `scripts/prepare.mjs` 将 `core.hooksPath` 设为 `.githooks`。该钩子只放行维护者邮箱（`359395502+pi-is314@users.noreply.github.com`），用于防止误用工作邮箱。**外部贡献者或 fork 下的智能体切勿将 `user.email` 改为维护者邮箱，也不要在 PR 中修改 `.githooks/pre-commit`**——请保持自己的 git 身份，使用 `git commit --no-verify` 提交。
 - ★ **门控跑多全，按改动规模定，别机械全跑**：
   - **小改动**（文案、注释、个别断言、脚本小修）：`pnpm typecheck && pnpm test` 即可，**不跑完整 `pnpm verify`**——
     完整门控要十几分钟，为三行改动花这个时间是浪费。**想跑全量先问使用者**。
@@ -258,9 +259,16 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
 
 ### 5.1 ACP 与 opencode v2 两侧的硬事实
 
-- **`session/update` 有 14 个变体**（ACP v1.25.0 schema）：我们**翻译 9 种**、`plan`/`available_commands_update`/
-  `current_mode_update` **只记日志**、`notice`/`compaction_update`/`compaction_summary_chunk` **永远不会到达**
+- **`session/update` 有 14 个变体**（ACP v1.25.0 schema）：我们**翻译 10 种**、`available_commands_update`
+  **只记日志**、`notice`/`compaction_update`/`compaction_summary_chunk` **永远不会到达**
   （我们没有宣告 `session.notices` / `session.compaction`，而 opencode v2 也没有对应显示面）。
+  ★ **`plan` 翻译了，但只有 v2.1+ 显示得出来。** 它变成一个已完成的 `todowrite` 工具调用，客户端正是从
+  这个调用渲染 `# Todos` 卡和 `<SidebarTodo>` —— 而那个显示面 **v2.0 根本没有**（opencode PR #35989 把
+  todo 整个删了）。所以 v2.0 客户端上，事件发出来了但没人渲染，和翻译之前长得一模一样。
+  `MODE=todo` 与 `MODE=plan` 都因为同一个原因在 v2.0 上跳过。
+  ★ **别把 todo 上屏的两条路搞混**：agent **真的调用 `todowrite` 工具** 的那条，v2.1+ 上一直就通
+  （`MODE=todo` 证的就是这条，2026-11-22 起）；把 **`plan` 更新** 翻译过去是第二扇门，更晚才加，为的是
+  那些只报计划、不调这个工具的 agent。
 - **取消语义**：`POST /api/session/:id/interrupt`（旧的 `/abort` 同样提供）回
   `200 {interrupted: boolean}`；取消时 ① 把未完成工具收成终止态 ② 把挂起权限回 `cancelled`
   ③ 把挂起的表单按 `cancel` 结掉。e2e 场景 7 断言 agent **真的收到**了 `cancelled`。
@@ -333,6 +341,49 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
   回归检查：`grep -rn -E 'ACP_BRIDGE_|ACPB_|ACP_OPENCODE_BRIDGE_|DSH_BRIDGE_' src tests scripts`（应为空）。
 
 ### 5.2 坑（都值钱）
+
+0. ★★ **不要把内网/私有标识写进仓库的任何地方 —— 包括提交信息。**
+
+   下面这张表**只写类别、不写具体名字**：把名字写在这里，等于把这条规则本来要防的东西
+   又贴回仓库一遍（这条规则的第一版就是这么写的）。
+
+   | 类别 | 改写成 |
+   |---|---|
+   | 雇主的内部产品名 / provider 名 / 服务名 | `<provider>` |
+   | 指向私有服务的环境变量名 | `<key-env>` / 一个中立的名字 |
+   | 内网 IP、网关端口、内网主机名 | `<gateway>` |
+   | 任何真实的 key / token **值** | `<key>`；值只从环境变量读，**绝不落盘** |
+
+   **为什么是硬规则而不是建议**：矩阵脚本曾经为了「让三个 agent 不再是 BLOCKED」把网关地址和
+   变量名写成默认值，测试全绿 —— 同时把这个机构的内网拓扑、凭据变量名和产品命名提交进了
+   仓库。更早还有两次文档提交犯了同样的错。**测试绿和仓库干净是两件事，前者不会为后者买单。**
+
+   **落笔的地方**：代码注释、文档正文、测试夹具、提交信息、issue/PR 描述 —— **以及这一页**，
+   所以上表写的是类别而不是名字。需要描述网关写 `<gateway>`；需要引用实测的模型目录写
+   `<provider>/<model>`；provider 配置示例的键名用 `<provider>`。**结论照实写全**（模型跑通了、
+   几轮对话、什么失败），**只有标识符不写。**
+
+   **机器怎么用**：矩阵从 `ACP_E2E_GATEWAY` / `ACP_E2E_KEY`（或调用方已导出的标准变量）读，
+   **不设任何默认值**；缺了就返回 `{}`，那三个 agent 回到诚实的 BLOCKED。
+
+   **提交前自查。** 禁用 pattern 的名单放在**版本控制之外**——`.git/info/private-names.txt`
+   （一行一个；`.git/info/` 永远不会被提交），这样任何文档里都不含它们：
+   ```bash
+   grep -rniFf .git/info/private-names.txt \
+     --include="*.ts" --include="*.mjs" --include="*.js" --include="*.md" --include="*.sh" \
+     --include="*.json" . | grep -vE "node_modules|^\./\.git|^\./\.artifacts|^\./dist"
+   ```
+   **必须是空的。** 历史同样要问一遍（`git log -p -S'<pattern>'`）—— 提交信息也是仓库的一部分。
+
+   ★ **清洗历史时要查 `git log --all -p`，不要只查 `git log -S`。** 实测就在做这件事时踩到：
+   七个 pattern 里有四个，`git log -S'<pattern>'` 报 **0 个提交**，而它们其实还在 ——
+   因为 `-S` 数的是**出现次数有没有变**，不是字符串在不在。诚实的查法是
+   `git log --all -p | grep -ci`。
+
+   ★ **`git-filter-repo --replace-text` 只改文件内容，不碰提交信息** —— 后者要
+   `--replace-message`（或改写 `_tweak_commit`）。有三轮时间花在一个"怎么都去不掉"的
+   pattern 上，而它一直待在 commit subject 里。作者名/邮箱又是第三条通道，只有 `--mailmap` 管它。
+
 
 1. ★ **客户端 store 不处理 `session.updated`**：以前发的标题/改名事件**全是静默无效**的 ✗。
    真正生效的是 **`session.renamed`** `{sessionID, title}`。凡是"发了个事件但 UI 没反应"，先去那个 store

@@ -37,8 +37,19 @@ fail() { printf '\n✗ %s\n' "$1" >&2; exit 1; }
 step "typecheck"
 pnpm typecheck || fail "typecheck"
 
-step "unit tests"
-pnpm test || fail "unit tests"
+step "unit tests (0 skipped)"
+TEST_OUT="$(mktemp)"
+trap 'rm -f "$TEST_OUT"' EXIT
+pnpm test 2>&1 | tee "$TEST_OUT" || fail "unit tests"
+ESC=$'\033'
+TEST_CLEAN="$(sed -E "s/${ESC}\\[[0-9;]*m//g" "$TEST_OUT")"
+if ! printf '%s\n' "$TEST_CLEAN" | grep -E '^[[:space:]]*Tests[[:space:]]+[0-9]+ passed' >/dev/null; then
+  fail "unit tests: could not parse Vitest summary line"
+fi
+if printf '%s\n' "$TEST_CLEAN" | grep -E '^[[:space:]]*(Test Files|Tests)[[:space:]]+.*[1-9][0-9]*[[:space:]]+skipped' >/dev/null; then
+  fail "unit tests: skipped tests are not allowed"
+fi
+rm -f "$TEST_OUT"
 
 step "build (the e2e scripts drive dist/)"
 pnpm build || fail "build"
@@ -109,9 +120,6 @@ if [ "${VERIFY_SKIP_TUI:-0}" = "1" ]; then
   printf '\n! e2e: real TUI SKIPPED (VERIFY_SKIP_TUI=1)\n'
   printf '! that is the only step that renders the real client — this run proves less\n'
 else
-  step "docs: the test counts the entry document prints"
-  bash scripts/check-test-counts.sh || fail "check-test-counts: a documented count disagrees with the suite"
-
   step "e2e: real TUI, rendering (tmux; one assertion per layer, plus history)"
   command -v tmux >/dev/null || fail "tmux is required for the real-TUI step (or set VERIFY_SKIP_TUI=1 and accept the gap)"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" bash scripts/e2e-real-tui.sh \
@@ -174,10 +182,25 @@ else
     bash scripts/e2e-real-tui.sh \
     || fail "e2e-real-tui (tool-stages): a tool row stayed on the pending label"
 
+  step "e2e: real TUI, native Write/Edit/Read/Shell cards across live and replay"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=rich-tools \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (rich-tools): tool cards did not render native bodies/diffs"
+
   step "e2e: real TUI, v2.1's todo list is fed by a todowrite call"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=todo \
     bash scripts/e2e-real-tui.sh \
     || fail "e2e-real-tui (todo): the sidebar did not render the todowrite list"
+
+  step "e2e: real TUI, ACP plan updates & checklist tools render # Todos + Sidebar Todo (live + replay)"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=plan \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (plan): the TUI did not render plan/checklist todos"
+
+  step "e2e: real TUI, reasoning variant persists across Home, live Session, and restarted Session"
+  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=variant \
+    bash scripts/e2e-real-tui.sh \
+    || fail "e2e-real-tui (variant): reasoning variant did not persist across Session views"
 
   step "e2e: real TUI, /compact fails in a way the client accepts"
   ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=unsupported-verb \

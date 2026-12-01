@@ -153,6 +153,438 @@ describe('removed and renamed options', () => {
     expect(args.directory).toBe('/work');
   });
 });
+
+describe('the exit epilogue\'s resume line', () => {
+  // The TUI hardcodes `Continue  opencode -s <id>` in its binary; the bridge
+  // rewrites that row after the child exits so the line the user copies
+  // actually resumes this product. The shape of the rebuilt command is pure
+  // string work, so it is asserted HERE, at its own layer.
+  function withArgv<T>(argv: string[], cwd: string, run: () => T): T {
+    const previousArgv = process.argv;
+    const previousCwd = process.cwd();
+    process.argv = argv;
+    try {
+      return run();
+    } finally {
+      process.argv = previousArgv;
+      try { process.chdir(previousCwd); } catch { /* gone */ }
+      try { process.chdir(cwd); } catch { /* ignore */ }
+    }
+  }
+
+  it('replaces an existing --session id with the current session, never appending', () => {
+    // Appending produced `… --session ses_old … --session ses_new` — the
+    // owner's report of a doubled, over-long Continue line.
+    const line = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '--session', 'ses_OLD', '--', 'dsh', '--profile', 'my-profile'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(line).toBe(
+      'oc-acp-client -s ses_NOW',
+    );
+  });
+
+  it('normalizes --continue into the explicit -s <id>', () => {
+    // `-c` would reopen whatever is newest at copy-time, not necessarily the
+    // conversation being handed back; the copied line must name THE session.
+    const byShort = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '-s', 'ses_OLD', '--', 'agent'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(byShort).toBe('oc-acp-client -s ses_NOW');
+    const byContinue = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '-c', '--', 'agent'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(byContinue).toBe('oc-acp-client -s ses_NOW');
+  });
+
+  it('appends the resume id when the invocation had none', () => {
+    const line = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '--', 'dsh', '--profile', 'my-profile'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(line).toBe('oc-acp-client -s ses_NOW');
+  });
+
+  it('names a checkout launch as `node dist/index.js`, the bin launch by its bin name', () => {
+    // The owner's rule: the line reads like how THIS process was started — the
+    // installed bin by name, a checkout by its real entry file.
+    const repo = process.cwd();
+    const checkout = withArgv(
+      ['node', repo + '/dist/index.js', '--', 'agent'],
+      repo,
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(checkout).toBe('node dist/index.js -s ses_NOW');
+  });
+});
+
+describe('the epilogue never names an id that cannot resume', () => {
+  it('skips a provably unknown id and takes the next candidate', () => {
+    // Measured by the owner (2026-10-18): the line named `ses_eb55…`, and the next start
+    // answered "unknown session id" because the map had no pairing for it. The source bug
+    // is fixed, but a session that never reached an agent can still be "viewed", so the
+    // line is filtered by resolvability.
+    const dir = mkdtempSync(join(tmpdir(), 'oac-epilogue-'));
+    const mapPath = join(dir, 'sessions.json');
+    writeFileSync(
+      mapPath,
+      JSON.stringify({ ses_known: { acpSessionId: 'agent-1', directory: dir, updatedAt: 1 } }),
+    );
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      expect(firstResolvableSessionId(['ses_unknown'])).toBeUndefined();
+      expect(firstResolvableSessionId(['ses_unknown', 'ses_known'])).toBe('ses_known');
+      // An agent-native UUID is not ours to verify: it passes through, as `-s` allows.
+      expect(firstResolvableSessionId(['0b3f0d3e-6f4e-4b7e-9d3e-3a6f0d3e6f4e'])).toBe(
+        '0b3f0d3e-6f4e-4b7e-9d3e-3a6f0d3e6f4e',
+      );
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      removeDirSync(dir);
+    }
+  });
+});
+
+describe('which session the epilogue names', () => {
+  // Three sources, ranked by how sure we are. Each rank exists because of a
+  // measured failure, so the ORDER is the contract, not an implementation
+  // detail: a resume that is then typed into must name what was typed into; a
+  // resume that is left without typing must name what was ASKED FOR, not
+  // whichever tab the client happened to hydrate last; and a run with neither
+  // must still name something (the alternative is the TUI's native
+  // `opencode -s …`, which resumes nothing this product knows).
+  it('prefers the session the user typed into', () => {
+    expect(
+      epilogueSessionId({ prompted: 'ses_typed', intent: 'ses_asked', viewed: 'ses_seen' }),
+    ).toBe('ses_typed');
+  });
+
+  it('falls back to the requested session, not the last tab read', () => {
+    // Measured with three restored tabs: the client hydrated every one, so
+    // `viewed` was an alias tab while the user had resumed a different session.
+    expect(epilogueSessionId({ intent: 'ses_asked', viewed: 'ses_seen' })).toBe('ses_asked');
+  });
+
+  it('uses the viewed session when nothing was typed or requested', () => {
+    // Opening the TUI, clicking a tab and quitting: still a session worth
+    // handing back, and better than the native line.
+    expect(epilogueSessionId({ viewed: 'ses_seen' })).toBe('ses_seen');
+  });
+
+  it('names nothing when there is nothing to name', () => {
+    // No session this run: the caller leaves the native line alone rather than
+    // inventing an id.
+    expect(epilogueSessionId({})).toBeUndefined();
+  });
+});
+
+describe('the geometry of the rewritten Continue row', () => {
+  // The rewrite moves the cursor up two rows (the epilogue ends with a blank
+  // line), so the replacement MUST occupy exactly one row. An over-long line was
+  // once dropped entirely, leaving the client's native `opencode -s …` on screen —
+  // which the owner reported as "the rewrite does not work".
+  const argv = ['node', '/nvm/bin/oc-acp-client', '-s', 'ses_OLD', '--', 'dsh', '--profile', 'acp'];
+  const line = (columns: number): string | undefined => {
+    const previous = process.argv;
+    process.argv = argv;
+    try {
+      return epilogueLine('ses_NOW', columns);
+    } finally {
+      process.argv = previous;
+    }
+  };
+
+  it('uses the full command when it fits', () => {
+    // The agent tail is gone (one client = one agent; -s reads it from the map),
+    // so the row is short enough for any normal terminal.
+    expect(line(200)).toBe('  Continue  oc-acp-client -s ses_NOW');
+    expect(line(50)).toBe('  Continue  oc-acp-client -s ses_NOW');
+  });
+
+  it('gives up only when even the short form would wrap', () => {
+    // Then the caller leaves the native row alone and logs why — one honest
+    // outcome, not a torn screen.
+    expect(line(20)).toBeUndefined();
+  });
+});
+
+describe('TUI state isolation from a native opencode install', () => {
+  // Measured: both worlds write …/latest/tui/tabs.json and opencode.db keyed by
+  // XDG roots; shared, a native TUI listed our tabs (whose sessions exist only
+  // behind the bridge) and could not open them. The env we hand our TUI is the
+  // contract, so it is asserted here as data.
+  const saved = { ...process.env };
+  const withEnv = <T>(overrides: Record<string, string | undefined>, run: () => T): T => {
+    for (const k of ['OPENCODE_ACP_CLIENT_SHARED_STATE', 'OPENCODE_ACP_CLIENT_ISOLATED_CONFIG']) {
+      delete process.env[k];
+    }
+    Object.assign(process.env, overrides);
+    try {
+      return run();
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+  };
+
+  it('isolates the state/data roots and hardens the db and self-updating', () => {
+    const env = withEnv({}, () => isolatedTuiRoots());
+    expect(env).toBeDefined();
+    expect(env!['XDG_STATE_HOME']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]state$/);
+    expect(env!['XDG_DATA_HOME']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]data$/);
+    // A second belt: the db file itself, in case an XDG root is ignored.
+    expect(env!['OPENCODE_DB']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]data[/\\]opencode\.db$/);
+    // Our TUI must not upgrade itself mid-run (a silent bump is what produced
+    // the version-mismatch warnings), and two TUIs watching one worktree
+    // duplicate file events.
+    expect(env!['OPENCODE_DISABLE_AUTOUPDATE']).toBe('1');
+    expect(env!['OPENCODE_DISABLE_FILEWATCHER']).toBe('1');
+    // Config is NOT isolated at all: tui.json / plugins / themes are shared with the
+    // user's install, so one edit applies to every agent (no per-agent copies).
+    expect(env!['XDG_CONFIG_HOME']).toBeUndefined();
+    expect(env!['OPENCODE_CONFIG_DIR']).toBeUndefined();
+  });
+
+  it('gives each agent its own state root, so tabs never cross agents', () => {
+    // Reported 2026-10-19: launching dsh in a directory with an opencode tab restored
+    // the opencode tab, and its models leaked into the new tab's composer. One client
+    // drives one agent; the tab layout follows the agent command.
+    const a = withEnv({}, () =>
+      isolatedTuiRoots({ command: '/usr/local/bin/opencode', args: ['acp'] }),
+    );
+    const b = withEnv({}, () =>
+      isolatedTuiRoots({ command: '/usr/local/bin/dsh', args: ['--profile', 'acp'] }),
+    );
+    expect(a!['XDG_STATE_HOME']).toMatch(/opencode[/\\]opencode-acp-[0-9a-f]{8}[/\\]state$/);
+    expect(b!['XDG_STATE_HOME']).toMatch(/opencode[/\\]dsh-profile-acp-[0-9a-f]{8}[/\\]state$/);
+    expect(a!['XDG_STATE_HOME']).not.toBe(b!['XDG_STATE_HOME']);
+    // Same command = same root, so a restart keeps its own tabs.
+    const again = withEnv({}, () =>
+      isolatedTuiRoots({ command: '/usr/local/bin/dsh', args: ['--profile', 'acp'] }),
+    );
+    expect(again!['XDG_STATE_HOME']).toBe(b!['XDG_STATE_HOME']);
+  });
+
+  it("refuses -s for a session owned by another agent (one client = one agent)", () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-resolve-'));
+    const mapPath = join(dir, 'sessions.json');
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_foreign: {
+          acpSessionId: 'agent-1',
+          directory: dir,
+          agent: { command: '/usr/bin/other-agent', args: ['acp'] },
+          updatedAt: 1,
+        },
+      }),
+    );
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      expect(() =>
+        resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/launch-agent', args: [] }),
+      ).toThrow(/belongs to 'other-agent acp'/);
+      // The owner may resume it; the id resolves to the agent's own id.
+      expect(
+        resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/other-agent', args: ['acp'] }),
+      ).toBe('agent-1');
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      removeDirSync(dir);
+    }
+  });
+
+  it('optional private config root, and an explicit opt-out for a shared world', () => {
+    const isolated = withEnv({ OPENCODE_ACP_CLIENT_ISOLATED_CONFIG: '1' }, () => isolatedTuiRoots());
+    expect(isolated!['OPENCODE_CONFIG_DIR']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]config-root$/);
+    expect(withEnv({ OPENCODE_ACP_CLIENT_SHARED_STATE: '1' }, () => isolatedTuiRoots())).toBeUndefined();
+  });
+});
+
+describe('which session -c continues', () => {
+  // `-c` is now resolved from the session map: the newest remembered session in this
+  // directory, together with the agent that owns it. No agent is asked, so no `--` is
+  // needed — and an empty map is an error, not a blank conversation.
+  const binding = { command: 'dsh', args: ['--profile', 'acp'] };
+  const at = (
+    visibleId: string,
+    agent: { command: string; args: string[] } | undefined,
+    updatedAt: number,
+    directory = '/work/project',
+  ): [string, { directory?: string; agent?: { command: string; args: string[] }; updatedAt: number }] => [
+    visibleId,
+    { directory, ...(agent ? { agent } : {}), updatedAt },
+  ];
+
+  it('takes the newest entry in this directory, with its agent', () => {
+    const picked = newestContinueEntry(
+      [at('ses_old', binding, 1), at('ses_new', binding, 2)],
+      '/work/project',
+    );
+    expect(picked?.visibleId).toBe('ses_new');
+    expect(picked?.agent).toEqual(binding);
+  });
+
+  it('skips entries without an agent (they cannot be launched)', () => {
+    const picked = newestContinueEntry([at('ses_legacy', undefined, 9), at('ses_ok', binding, 1)], '/work/project');
+    expect(picked?.visibleId).toBe('ses_ok');
+  });
+
+  it('ignores other directories, even newer ones', () => {
+    const picked = newestContinueEntry(
+      [at('ses_elsewhere', binding, 9, '/work/other'), at('ses_here', binding, 1)],
+      '/work/project',
+    );
+    expect(picked?.visibleId).toBe('ses_here');
+  });
+
+  it('matches the directory through realpath, so /var and /private/var are one place', () => {
+    const logical = tmpdir();
+    const physical = realpathSync(logical);
+    const picked = newestContinueEntry([at('ses_physical', binding, 1, physical)], logical);
+    expect(picked?.visibleId).toBe('ses_physical');
+  });
+
+  it('names nothing when there is no remembered session here', () => {
+    expect(newestContinueEntry([at('ses_elsewhere', binding, 9, '/work/other')], '/work/project')).toBeUndefined();
+    expect(newestContinueEntry([], '/work/project')).toBeUndefined();
+  });
+});
+
+describe('--session id provenance', () => {
+  // A `ses_…` id is THIS bridge's namespace; the agent mints UUIDs. So a `ses_`
+  // id with no map entry is provably unknown, and continuing produced the
+  // owner's worst failure chain: session/load "Internal error" → the fallback
+  // started a NEW agent session under that id → the tab came up titled
+  // `[not resumed] <dir>` and the run left junk in the agent's own store.
+  const saved = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+  afterEach(() => {
+    if (saved === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = saved;
+  });
+
+  it('refuses a ses_ id the map does not know, and says how to find real ones', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(mkdtempSync(join(tmpdir(), 'oac-ses-')), 'sessions.json');
+    expect(() => resolveSessionId('ses_eb6a73180ffeFfFcEFvUBlM8A9')).toThrow(/unknown session id/);
+    expect(() => resolveSessionId('ses_eb6a73180ffeFfFcEFvUBlM8A9')).toThrow(/list-sessions\.py/);
+  });
+
+  it('still passes an agent-native UUID through (the agent-UI case)', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(mkdtempSync(join(tmpdir(), 'oac-ses-')), 'sessions.json');
+    const native = '9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f';
+    expect(resolveSessionId(native)).toBe(native);
+  });
+
+  it('translates a known ses_ id through the map, unchanged', () => {
+    const mapPath = join(mkdtempSync(join(tmpdir(), 'oac-ses-')), 'sessions.json');
+    writeFileSync(
+      mapPath,
+      JSON.stringify({ ses_known: { acpSessionId: 'agent-uuid-1', directory: '/w', updatedAt: Date.now() } }),
+    );
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    expect(resolveSessionId('ses_known')).toBe('agent-uuid-1');
+  });
+});
+
+describe('agent command preflight', () => {
+  function withTempBin<T>(run: (dir: string) => T): T {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-preflight-'));
+    try {
+      return run(dir);
+    } finally {
+      removeDirSync(dir);
+    }
+  }
+
+  it('searches PATH for a bare command name', () => {
+    withTempBin((dir) => {
+      const bin = join(dir, 'my-agent');
+      writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
+      expect(findExecutable('my-agent', { PATH: dir })).toBe(bin);
+      // An unusable entry earlier in PATH must not stop the search.
+      expect(findExecutable('my-agent', { PATH: `${join(dir, 'missing')}${delimiter}${dir}` })).toBe(bin);
+      expect(findExecutable('my-agent', { PATH: '/nonexistent' })).toBeUndefined();
+    });
+  });
+
+  // ★ On Windows a command is a FILE NAME WITH AN EXTENSION, and the search must try
+  // `PATHEXT` the way the shell does. Asking for the bare name meant an extensionless command
+  // (`node`) was reported as "agent command not found" while `node.exe` sat on PATH — measured
+  // on the Windows VM with `oc-acp-client -- node tests/fake-acp-agent.mjs`.
+  it('finds a bare command name through PATHEXT', () => {
+    // `process.platform` decides whether PATHEXT is consulted, so the Windows expectation is
+    // asserted ON Windows: here, on macOS/Linux, the same lookup must NOT match `node.exe`.
+    const dir = mkdtempSync(join(tmpdir(), 'path-'));
+    try {
+      // The file carries the extension on BOTH platforms, so the POSIX run really does prove
+      // that a bare name does not match it there.
+      const withExtension = join(dir, 'probe-agent.EXE');
+      writeFileSync(withExtension, 'binary', { mode: 0o755 });
+      const env = { PATH: dir, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+      if (process.platform === 'win32') {
+        expect(findExecutable('probe-agent', env)).toBe(withExtension);
+        // An explicit extension is tried as given and never re-appended.
+        expect(findExecutable('probe-agent.EXE', env)).toBe(withExtension);
+      } else {
+        // No PATHEXT on POSIX: the bare name must resolve to nothing when only `.EXE` exists.
+        expect(findExecutable('probe-agent', { PATH: dir })).toBeUndefined();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // ★ Windows has no executable bit: `access(X_OK)` succeeds on any existing file, so a
+  // plain text file IS "runnable" there. The POSIX expectation is asserted on POSIX only;
+  // on Windows the same fixture asserts the thing that actually matters — a name that is
+  // not there resolves to nothing.
+  it('rejects a file that is not executable', () => {
+    withTempBin((dir) => {
+      writeFileSync(join(dir, 'plain-file'), 'not a program\n');
+      if (process.platform === 'win32') {
+        expect(findExecutable('plain-file', { PATH: dir })).toBeDefined();
+        expect(findExecutable('no-such-file', { PATH: dir })).toBeUndefined();
+      } else {
+        expect(findExecutable('plain-file', { PATH: dir })).toBeUndefined();
+      }
+    });
+  });
+
+  it('checks a path as given instead of searching PATH for it', () => {
+    expect(findExecutable(process.execPath)).toBe(process.execPath);
+    expect(findExecutable('/definitely/not/here/agent')).toBeUndefined();
+  });
+
+  it('resolves a relative path against the directory the agent will run in', () => {
+    withTempBin((dir) => {
+      writeFileSync(join(dir, 'agent.mjs'), '#!/usr/bin/env node\n', { mode: 0o755 });
+      // The agent is spawned with the workspace directory as its cwd, so a
+      // relative path must be judged there — not against our own cwd, which is
+      // what let a broken command through to a confusing failure.
+      expect(findExecutable('./agent.mjs', {}, dir)).toBe(join(dir, 'agent.mjs'));
+      expect(findExecutable('./agent.mjs', {}, join(dir, 'elsewhere'))).toBeUndefined();
+      // A bare name is a PATH lookup, exactly as `spawn` treats it — never a
+      // file in the working directory.
+      expect(findExecutable('agent.mjs', {}, dir)).toBeUndefined();
+    });
+  });
+
+  it('reports a command that exists nowhere', () => {
+    expect(findExecutable('definitely-not-a-real-agent-xyz')).toBeUndefined();
+  });
+});
+
+
 describe('the exit wordmark', () => {
   const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, '');
 
@@ -280,10 +712,14 @@ describe('the help output', () => {
 
   it('lists its own subcommands and does NOT advertise the ones it refuses', () => {
     const text = help();
+    // ★ `session list`, not `sessions`: this branch renamed the row to opencode's spelling
+    // (`opencode session list`), which is the shape it is supposed to mirror.
     expect(text).toMatch(/session list\s+History: conversations this tool remembers/);
-    // `ps` reads the live process table, not the session map — the two used to be described
-    // so alike that a reader could not tell which answered which question.
-    expect(text).toMatch(/service <a>\s+start \| stop \| status/);
+    // ★ `ps` and `stop` are gone: they listed and stopped bridges started with `--bridge-port`,
+    // and neither belongs on this branch — the resident-bridge work that would give them a real
+    // purpose (`service status` / `service stop`) ships separately.
+    expect(text).not.toMatch(/^\s+ps\s+Now:/m);
+    expect(text).not.toMatch(/^\s+stop\s+Stop a bridge/m);
     expect(text).toMatch(/upgrade, update\s+Move this package/);
     for (const refused of ['manage integrations and credentials', 'Manage MCP', 'Start the v2 API and web server']) {
       expect(text, refused).not.toContain(refused);

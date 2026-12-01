@@ -153,16 +153,17 @@ exactly like a working feature until you notice the screen is empty.
 
 | ACP side | opencode v2 | Evidence |
 |---|---|---|
-| `plan` update (the agent's todo list) | **no todo surface** | opencode v2 TUI has no todo capability |
 | subagents | rendered as **tool cards**, never as child sessions | ACP carries a single session per prompt, so no child session is available to map; child activity is represented through tool rows instead |
 | `lsp` configuration | accepted but **not run** | `/docs/migrate-v1`: "V2 accepts and preserves `lsp` configuration, but it does not run language servers, expose LSP tools, or produce LSP diagnostics." This is the one place the migration guide names a replacement (the project's lint, typecheck, or compiler commands). |
 | v2's builtin agents (`build`, `plan`, `general`, `explore`) | **not exposed** | ACP has no agent/mode list — the agent's `session/new` advertises models and reasoning effort through config options and nothing else. `/api/agent` therefore answers with one synthetic primary agent. Switching agents is a no-op and says so with a 204 rather than pretending. |
 
 ### What the sidebar does show
 
-`context` (tokens and percent), and the working directory with its branch.
+`context` (tokens and percent), the working directory with its branch, and `Todo`
+(derived client-side in v2.1+ from the latest completed `todowrite` tool call,
+including ACP `plan` updates and normalized checklist tools).
 Everything else in v1's sidebar — context detail, compact, the opencode v2 version,
-LSP status, todos, MCP servers — has no v2 equivalent to attach to. MCP in
+LSP status, MCP servers — has no v2 equivalent to attach to. MCP in
 particular has no list to render: ACP carries none (`session/new` takes servers
 as **client** input), the client is not an MCP host, and we serve no MCP server
 list, so the sidebar's MCP section simply stays empty.

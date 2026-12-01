@@ -359,7 +359,7 @@ honest, v2 is what renders.
 | `session.inbox.delivery.changed` | `{sessionID, inboxID, delivery}` |
 | `message.updated` (v1) | `{sessionID, messageID, role?, completed?}` |
 | `message.part.updated` (v1) | `{sessionID, messageID, part, time}` |
-| `todo.updated` | **removed** — opencode v2 has no todo surface, see [ACP-COMPAT.md](ACP-COMPAT.md) |
+| `todo.updated` | **removed** — v2.1+ derives todos client-side from completed `todowrite` tool parts instead |
 | `permission.asked` | `{id, sessionID, action, resources}` |
 | `permission.replied` | `{sessionID, requestID}` |
 | `form.created` | `{form}` — a `Form.Info`; this is what makes the form UI appear |

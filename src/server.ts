@@ -113,9 +113,10 @@ import type { Message, TextPart } from './contract.js';
 import { BridgeState, type SessionRecord } from './state.js';
 import {
   agentBindingLabel,
+  normalizeVariant,
   SessionMap,
-  sessionMapPath,
   type AgentBinding,
+  type SessionMapModel,
 } from './session-map.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
@@ -596,6 +597,7 @@ export class BridgeServer {
       const requestedAgent = typeof (body as { agent?: unknown } | undefined)?.agent === 'string'
         ? (body as { agent: string }).agent
         : undefined;
+      const requestedModel = parseRequestedModel(body);
       // ★ Adopt the pre-created shell instead of leaving a duplicate. Without this a fresh
       // TUI conversation ended with TWO sessions (an empty one titled after the directory)
       // and TWO agent processes: the shell's, warmed for the catalog, and the new record's
@@ -630,6 +632,14 @@ export class BridgeServer {
           adopted.session.location = { ...adopted.session.location, directory };
           adopted.session.directory = directory;
           adopted.session.projectID = projectIdFor(directory);
+          if (requestedModel && this.canAcceptRequestedModel(adopted, requestedModel)) {
+            this.setSessionModel(adopted, requestedModel);
+            adopted.pendingVariant = requestedModel.variant;
+            const attached = this.agents.get(adopted.session.id);
+            if (attached && adopted.acpSessionId) {
+              await this.reconcileSessionVariant(adopted, attached, adopted.acpSessionId);
+            }
+          }
           if (requestedAgent) {
             await this.applyRequestedMode(adopted, requestedAgent, {
               emitSelected: false,
@@ -656,25 +666,29 @@ export class BridgeServer {
       // bridge's own directory — and the session object must say the same, because
       // the footer and the sidebar read `session.location.directory`.
       record.directory = directory;
-      // Seed the session's model from the catalog *only* when it is a real one. The
-      // pre-ACP catalog is a single placeholder (`acp/default`); storing that as the session's
-      // model made the assistant card's footer render `acp/unknown` — the card looks the
-      // message's model up in the catalog and falls back to `${providerID}/${id}` when it is
-      // absent, which a placeholder can never match. A session created before the agent reports
-      // its models now stays unset and is backfilled by `adoptCatalogModels` below.
-      // This ACP session's own catalog, never another session's: one process drives
-      // one agent, but each ACP session advertises its own config options. The
-      // global catalog is only the same agent's pre-spawn fallback.
-      let catalog = this.modelCatalog(record).models[0] as { providerID?: string; modelID?: string } | undefined;
-      if (!catalog || !this.isRealModel(catalog as Record<string, unknown>)) {
-        // A session created after startup: its own agent may not be spawned yet, but
-        // one client drives one agent, so the global catalog is the same agent's.
-        const fallback = this.defaultModel();
-        if (fallback) catalog = { providerID: fallback.providerID, modelID: fallback.modelID };
-      }
-      if (catalog?.providerID && catalog.modelID && this.isRealModel(catalog as Record<string, unknown>)) {
-        record.model = { providerID: catalog.providerID, modelID: catalog.modelID };
-        this.syncSessionModel(record);
+      if (requestedModel && this.canAcceptRequestedModel(record, requestedModel)) {
+        this.setSessionModel(record, requestedModel);
+        record.pendingVariant = requestedModel.variant;
+      } else {
+        // Seed the session's model from the catalog *only* when it is a real one. The
+        // pre-ACP catalog is a single placeholder (`acp/default`); storing that as the session's
+        // model made the assistant card's footer render `acp/unknown` — the card looks the
+        // message's model up in the catalog and falls back to `${providerID}/${id}` when it is
+        // absent, which a placeholder can never match. A session created before the agent reports
+        // its models now stays unset and is backfilled by `adoptCatalogModels` below.
+        // This ACP session's own catalog, never another session's: one process drives
+        // one agent, but each ACP session advertises its own config options. The
+        // global catalog is only the same agent's pre-spawn fallback.
+        let catalog = this.modelCatalog(record).models[0] as { providerID?: string; modelID?: string } | undefined;
+        if (!catalog || !this.isRealModel(catalog as Record<string, unknown>)) {
+          // A session created after startup: its own agent may not be spawned yet, but
+          // one client drives one agent, so the global catalog is the same agent's.
+          const fallback = this.defaultModel();
+          if (fallback) catalog = { providerID: fallback.providerID, modelID: fallback.modelID };
+        }
+        if (catalog?.providerID && catalog.modelID && this.isRealModel(catalog as Record<string, unknown>)) {
+          this.setSessionModel(record, { providerID: catalog.providerID, modelID: catalog.modelID });
+        }
       }
       if (requestedAgent) {
         await this.applyRequestedMode(record, requestedAgent, {
@@ -1652,7 +1666,7 @@ export class BridgeServer {
         // pre-release, a clean map is cheaper than a wrong one. Say exactly what to do.
         this.log(
           `[bridge] refusing to adopt '${sessionId}': its map entry predates the agent binding, ` +
-            `so which agent owns it is unknown. Delete that entry (or the whole map at ${sessionMapPath()}) ` +
+            `so which agent owns it is unknown. Delete that entry (or the whole map at ${this.sessionMap.path}) ` +
             `or open it with the agent that created it; answering 404`,
         );
         json({ error: 'session not found', sessionID: sessionId }, 404);
@@ -1712,8 +1726,7 @@ export class BridgeServer {
       const rememberedTime = resolveSessionTime(undefined, this.sessionMap.timesFor(sessionId));
       record = this.state.createSession(location, rememberedTitle ?? sessionId, sessionId, rememberedTime);
       if (rememberedTitle) this.adoptStoredTitle(record, rememberedTitle);
-      const rememberedMode = this.sessionMap.modeFor(sessionId);
-      if (rememberedMode) record.session.agent = rememberedMode;
+      this.restoreRememberedSession(record, sessionId);
       if (sessionDirectory) {
         record.directory = sessionDirectory;
         this.log(`[bridge] session map: ${sessionId} lives in ${sessionDirectory}`);
@@ -2571,30 +2584,21 @@ export class BridgeServer {
     // (`id: "model"`) whose values are JSON array strings `["provider","model"]`,
     // so the switch has to travel as `session/set_config_option`.
     if (rest === '/model' && method === 'POST') {
-      const picked = (body ?? {}) as {
-        model?: { providerID?: string; id?: string; modelID?: string; variant?: string };
-      };
-      const providerID = picked.model?.providerID;
-      // ★ The TUI's `/thinking` (variant picker) arrives HERE, as `model.variant`, not as a
-      // separate route. It used to be ignored: the model id was unchanged, so the "already
-      // selected" guard below answered 204 without calling the agent, and a session the
-      // owner set to `max` stayed on the agent's `effort = off` — no reasoning, no thoughts.
-      const variant = typeof picked.model?.variant === 'string' ? picked.model.variant : undefined;
-      const raw = picked.model?.modelID ?? picked.model?.id;
-      const modelID = raw?.includes('/') ? raw.slice(raw.indexOf('/') + 1) : raw;
+      const requested = parseRequestedModel(body);
       // The placeholder `the backend/default` exists so the composer is never empty
       // before ACP is ready. It is not a model the backend knows, so forwarding it
       // fails with "Invalid params" and leaves the session unusable.
-      if (providerID === PLACEHOLDER_BACKEND && modelID === 'default') {
+      if (requested?.providerID === PLACEHOLDER_BACKEND && requested.modelID === 'default') {
         this.log('[bridge] /model: ignoring the pre-ACP placeholder selection');
         noContent();
         return;
       }
-      if (!providerID || !modelID) {
+      if (!requested) {
         this.log(`[bridge] /model: cannot read a model out of ${JSON.stringify(body)}`);
         noContent();
         return;
       }
+      const { providerID, modelID, variant: nextVariant } = requested;
       try {
         const { agent, sessionId: acpSessionId } = await this.ensureAgent(record);
         // ★ A model from another agent must be refused HERE, not by the agent: the catalog
@@ -2639,12 +2643,29 @@ export class BridgeServer {
         // correctness guard — that `set_config_option` broke later turns — but the agent's
         // "Connection error" turned out to be an unavailable provider, not the switch;
         // measured both same- and cross-provider switches, before and after a turn.)
+        const previousSessionModel = record.session.model ? { ...record.session.model } : undefined;
+        const previousVariant = normalizeVariant(record.model?.variant);
+        const nextModel: SessionMapModel = {
+          providerID,
+          modelID,
+          ...(nextVariant ? { variant: nextVariant } : {}),
+        };
+        const selectionChanged =
+          previousSessionModel?.providerID !== providerID ||
+          previousSessionModel?.id !== modelID ||
+          normalizeVariant(previousSessionModel?.variant) !== nextVariant;
         const current = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
         if (current && current.providerID === providerID && current.modelID === modelID) {
           this.log(`[bridge] /model: ${providerID}/${modelID} is already selected; not calling the agent`);
-          record.model = { providerID, modelID };
-          this.syncSessionModel(record);
-          await this.applyVariant(record, agent, acpSessionId, variant);
+          await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+          const afterApply = record.session.model;
+          const changed =
+            afterApply?.providerID !== providerID ||
+            afterApply?.id !== modelID ||
+            normalizeVariant(afterApply?.variant) !== nextVariant;
+          this.setSessionModel(record, nextModel);
+          record.pendingVariant = undefined;
+          if (changed) this.emitModelSelected(record, nextModel, afterApply ?? previousSessionModel);
           noContent();
           return;
         }
@@ -2668,6 +2689,11 @@ export class BridgeServer {
           this.log(
             `[bridge] /model: ${providerID}/${modelID} is already this session's model; not switching mid-turn`,
           );
+          if (nextVariant !== previousVariant) {
+            record.pendingVariant = nextVariant ?? 'default';
+          }
+          this.setSessionModel(record, nextModel);
+          if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
           noContent();
           return;
         }
@@ -2697,10 +2723,16 @@ export class BridgeServer {
           return parsed.modelID === modelID && (!parsed.providerID || parsed.providerID === providerID);
         });
         await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
-        record.model = { providerID, modelID };
-        this.syncSessionModel(record);
+        await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+        const afterSwitch = record.session.model;
+        const switchChanged =
+          afterSwitch?.providerID !== providerID ||
+          afterSwitch?.id !== modelID ||
+          normalizeVariant(afterSwitch?.variant) !== nextVariant;
+        this.setSessionModel(record, nextModel);
+        record.pendingVariant = undefined;
         this.log(`[bridge] model -> ${providerID}/${modelID}`);
-        await this.applyVariant(record, agent, acpSessionId, variant);
+        if (switchChanged) this.emitModelSelected(record, nextModel, afterSwitch ?? previousSessionModel);
       } catch (err) {
         // ★ Do not answer 204 when the agent refused the switch. It used to: the TUI then
         // showed the picked model while the session stayed on the old one — measured with
@@ -2905,8 +2937,98 @@ export class BridgeServer {
   private syncSessionModel(record: SessionRecord): void {
     const model = record.model;
     record.session.model = model
-      ? { id: model.modelID, providerID: model.providerID }
+      ? {
+          id: model.modelID,
+          providerID: model.providerID,
+          ...(model.variant ? { variant: model.variant } : {}),
+        }
       : undefined;
+  }
+
+  private setSessionModel(
+    record: SessionRecord,
+    model: { providerID: string; modelID: string; variant?: string } | undefined,
+    options?: { persist?: boolean },
+  ): void {
+    const variant = model ? normalizeVariant(model.variant) : undefined;
+    record.model = model
+      ? {
+          providerID: model.providerID,
+          modelID: model.modelID,
+          ...(variant ? { variant } : {}),
+        }
+      : undefined;
+    this.syncSessionModel(record);
+    if (options?.persist !== false && record.model) {
+      this.sessionMap.rememberModel(record.session.id, record.model);
+      this.sessionMap.flush();
+    }
+  }
+
+  private modelEventPayload(record: SessionRecord, model: SessionMapModel): Record<string, unknown> {
+    const known = this.modelCatalog(record).models.find(
+      (entry) =>
+        entry['providerID'] === model.providerID &&
+        (entry['modelID'] === model.modelID || entry['id'] === model.modelID),
+    );
+    const normalized = normalizeVariant(model.variant);
+    return {
+      ...(known ?? {}),
+      id: model.modelID,
+      providerID: model.providerID,
+      ...(normalized ? { variant: normalized } : {}),
+    };
+  }
+
+  private emitModelSelected(
+    record: SessionRecord,
+    model: SessionMapModel,
+    previous: Record<string, unknown> | undefined,
+  ): void {
+    this.hub.emit({
+      type: EVENT.modelSelected,
+      data: {
+        sessionID: record.session.id,
+        model: this.modelEventPayload(record, model),
+        ...(previous ? { previous } : {}),
+      },
+      location: this.location,
+    });
+  }
+
+  private canAcceptRequestedModel(
+    record: SessionRecord,
+    model: { providerID: string; modelID: string },
+  ): boolean {
+    if (model.providerID === PLACEHOLDER_BACKEND && model.modelID === 'default') return false;
+    const own = this.modelCatalog(record).models;
+    return (
+      own.length === 0 ||
+      own.some((m) => m['providerID'] === model.providerID && m['modelID'] === model.modelID)
+    );
+  }
+
+  private modelSupportsVariant(
+    record: SessionRecord,
+    providerID: string,
+    modelID: string,
+    variant: string | undefined,
+  ): boolean {
+    if (!variant) return false;
+    const entry = this.modelCatalog(record).models.find(
+      (m) => m['providerID'] === providerID && (m['modelID'] === modelID || m['id'] === modelID),
+    ) as { variants?: Array<{ id?: unknown }> } | undefined;
+    return Array.isArray(entry?.variants) && entry.variants.some((v) => v.id === variant);
+  }
+
+  private restoreRememberedSession(record: SessionRecord, sessionId: string): void {
+    const rememberedMode = this.sessionMap.modeFor(sessionId);
+    if (rememberedMode && !record.session.agent) record.session.agent = rememberedMode;
+    const rememberedModel = this.sessionMap.modelFor(sessionId);
+    if (rememberedModel && !record.model) {
+      this.setSessionModel(record, rememberedModel, { persist: false });
+      if (rememberedModel.variant) record.pendingVariant = rememberedModel.variant;
+    }
   }
 
   private isRealModel(model: Record<string, unknown>): boolean {
@@ -2984,20 +3106,38 @@ export class BridgeServer {
       const real = this.defaultModelFor(record) ?? this.defaultModel();
       if (!real) continue;
       const previous = current;
-      record.model = { providerID: real.providerID, modelID: real.modelID };
-      this.syncSessionModel(record);
+      const variant = normalizeVariant(
+        record.pendingVariant ?? this.sessionMap.modelFor(record.session.id)?.variant,
+      );
+      const nextModel: SessionMapModel = {
+        providerID: real.providerID,
+        modelID: real.modelID,
+        ...(variant ? { variant } : {}),
+      };
+      this.setSessionModel(record, nextModel);
       this.log(`[bridge] session ${record.session.id} adopted model ${real.providerID}/${real.modelID}`);
-      this.hub.emit({
-        type: EVENT.modelSelected,
-        data: { sessionID: record.session.id, model: record.model, ...(previous ? { previous } : {}) },
-        location: this.location,
-      });
+      this.emitModelSelected(record, nextModel, previous);
       // Replayed history is rebuilt before the catalog arrives — an adopted session's replay
       // starts as soon as the client asks for it, while the model list comes from `session/new`.
       // Any entry built in that window fell back to the placeholder and rendered as
       // `acp/unknown` on the card. Rebuild them now that a real model is known.
       this.rescoreHistoryModels(record, real);
     }
+  }
+
+  private applyLoadedModel(
+    record: SessionRecord,
+    model: { providerID: string; modelID: string } | undefined,
+  ): void {
+    if (!model) return;
+    const variant = normalizeVariant(
+      record.model?.variant ?? record.pendingVariant ?? this.sessionMap.modelFor(record.session.id)?.variant,
+    );
+    this.setSessionModel(
+      record,
+      { providerID: model.providerID, modelID: model.modelID, ...(variant ? { variant } : {}) },
+      { persist: false },
+    );
   }
 
   /** Re-derive the model named by already-replayed history entries once a real one exists. */
@@ -3204,22 +3344,72 @@ export class BridgeServer {
     agent: AcpClient,
     acpSessionId: string,
     variant: string | undefined,
+    previousVariant?: string,
   ): Promise<void> {
-    if (!variant) return;
+    const targetVariant = normalizeVariant(variant);
     const sessionOptions = agent.configOptionsFor(record.acpSessionId);
     const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
     const option = effortOptions.find(isEffortOption);
+    if (!targetVariant) {
+      if (!previousVariant || !option) return;
+      const choices = modeChoicesOf(option);
+      if (choices.some((choice) => choice.value === 'default') && option.currentValue !== 'default') {
+        const configId = String(option.id ?? option.configId);
+        await agent.setConfig(acpSessionId, configId, 'default');
+        this.log(`[bridge] ${configId} -> default`);
+      }
+      return;
+    }
     if (!option) {
-      this.log(`[bridge] /model: variant '${variant}' asked for, but this agent has no effort option`);
+      this.log(`[bridge] /model: variant '${targetVariant}' asked for, but this agent has no effort option`);
       return;
     }
     const configId = String(option.id ?? option.configId);
-    if (option.currentValue === variant) {
-      this.log(`[bridge] /model: ${configId} is already '${variant}'`);
+    if (option.currentValue === targetVariant) {
+      this.log(`[bridge] /model: ${configId} is already '${targetVariant}'`);
       return;
     }
-    await agent.setConfig(acpSessionId, configId, variant);
-    this.log(`[bridge] ${configId} -> ${variant}`);
+    await agent.setConfig(acpSessionId, configId, targetVariant);
+    this.log(`[bridge] ${configId} -> ${targetVariant}`);
+  }
+
+  private async reconcileSessionVariant(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+  ): Promise<void> {
+    const rawDesired = record.pendingVariant;
+    record.pendingVariant = undefined;
+    const option = agent.configOptionsFor(acpSessionId).find(isEffortOption);
+    if (!option) return;
+    const choices = modeChoicesOf(option);
+    if (rawDesired === 'default') {
+      if (choices.some((choice) => choice.value === 'default') && option.currentValue !== 'default') {
+        try {
+          await agent.setConfig(acpSessionId, String(option.id ?? option.configId), 'default');
+          this.log(`[bridge] restored sticky variant -> default`);
+        } catch (err) {
+          this.log(
+            `[bridge] could not reset sticky variant: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      return;
+    }
+    const desired =
+      rawDesired ??
+      this.sessionMap.modelFor(record.session.id)?.variant ??
+      normalizeVariant(record.model?.variant);
+    if (!desired) return;
+    if (!choices.some((choice) => choice.value === desired) || option.currentValue === desired) return;
+    try {
+      await agent.setConfig(acpSessionId, String(option.id ?? option.configId), desired);
+      this.log(`[bridge] restored sticky variant -> ${desired}`);
+    } catch (err) {
+      this.log(
+        `[bridge] could not restore sticky variant '${desired}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private persistTitle(record: SessionRecord): void {
@@ -3353,8 +3543,7 @@ export class BridgeServer {
           record.acpSessionId = session.sessionId;
           record.session.acpSessionId = session.sessionId;
           record.session.title = title;
-          const rememberedMode = this.sessionMap.modeFor(visibleId);
-          if (rememberedMode && !record.session.agent) record.session.agent = rememberedMode;
+          this.restoreRememberedSession(record, visibleId);
           this.sessionMap.rememberBoth(
             visibleId,
             session.sessionId,
@@ -3428,8 +3617,7 @@ export class BridgeServer {
       if (remembered) this.adoptStoredTitle(record, remembered);
     }
     if (resumeId !== undefined) {
-      const rememberedMode = this.sessionMap.modeFor(record.session.id);
-      if (rememberedMode) record.session.agent = rememberedMode;
+      this.restoreRememberedSession(record, record.session.id);
     }
     // Not a conversation yet: `POST /api/session` adopts it (see `rekeySession`).
     if (this.options.resumeSession === undefined && this.options.resumeVisibleSessionId === undefined) {
@@ -3454,8 +3642,8 @@ export class BridgeServer {
     // catalogue default is normally applied; without it `step.started` reports no
     // model and the sidebar's context meter gives up.
     const first = this.modelCatalog().models[0] as { providerID?: string; modelID?: string } | undefined;
-    if (first?.providerID && first.modelID) {
-      record.model = { providerID: first.providerID, modelID: first.modelID };
+    if (!record.model && first?.providerID && first.modelID) {
+      this.setSessionModel(record, { providerID: first.providerID, modelID: first.modelID }, { persist: false });
     }
     this.log(`[bridge] pre-created session ${record.session.id}`);
     // Eagerly open the ACP session. the backend only advertises its model list on
@@ -3698,6 +3886,9 @@ export class BridgeServer {
     // adopt the real default now, and tell the client, so the composer/footer stop
     // showing `default acp` before the first token.
     this.adoptCatalogModels();
+    if (record.pendingVariant !== undefined) {
+      await this.reconcileSessionVariant(record, agent, acpSessionId);
+    }
     const translator = this.translators.get(record.session.id) ?? this.attachTranslator(record, agent);
 
     const caps = agent.capabilities;
@@ -4428,8 +4619,30 @@ export class BridgeServer {
     // — storing it is what made the assistant footer print `acp/unknown`). The model it *was*
     // effectively on is then the placeholder, and the client needs that in `previous` to render
     // "switched from X"; falling back to it keeps that honest without re-poisoning `record.model`.
-    const previous = record.model ?? { providerID: PLACEHOLDER_BACKEND, modelID: 'default' };
-    if (!model || (model.providerID === previous?.providerID && model.modelID === previous?.modelID)) {
+    const previousModel = record.model ?? { providerID: PLACEHOLDER_BACKEND, modelID: 'default' };
+    const previousRef: Record<string, unknown> = {
+      id: previousModel.modelID,
+      modelID: previousModel.modelID,
+      providerID: previousModel.providerID,
+      ...(previousModel.variant ? { variant: previousModel.variant } : {}),
+    };
+    if (!model || (model.providerID === previousModel.providerID && model.modelID === previousModel.modelID)) {
+      const agentEffort = variantFromConfigOptions(options);
+      const currentVariant = normalizeVariant(record.model?.variant);
+      if (
+        record.model &&
+        record.pendingVariant === undefined &&
+        agentEffort !== currentVariant &&
+        !(currentVariant === undefined && agentEffort === 'off')
+      ) {
+        const nextModel: SessionMapModel = {
+          providerID: record.model.providerID,
+          modelID: record.model.modelID,
+          ...(agentEffort ? { variant: agentEffort } : {}),
+        };
+        this.setSessionModel(record, nextModel);
+        this.emitModelSelected(record, nextModel, previousRef);
+      }
       this.log(`[bridge] agent updated ${options.length} config option(s); model unchanged`);
       return;
     }
@@ -4437,17 +4650,15 @@ export class BridgeServer {
     // The client renders "switched to <name>" from this event, and the reference we
     // track is only `{providerID, modelID}` — so the line said "已切换到 undefined".
     // Merge in the catalog entry, which is where the human name lives.
-    const known = this.modelCatalog().models.find(
-      (entry) => entry.providerID === model.providerID && (entry.modelID === model.modelID || entry.id === model.modelID),
-    );
-    const named = known ? { ...known, ...model } : model;
-    record.model = named;
-    this.log(`[bridge] agent switched the model -> ${named.providerID}/${named.modelID}`);
-    this.hub.emit({
-      type: EVENT.modelSelected,
-      data: { sessionID: record.session.id, model: named, ...(previous ? { previous } : {}) },
-      location: this.location,
-    });
+    const candidateVariant = normalizeVariant(record.model?.variant ?? record.pendingVariant);
+    const variant =
+      candidateVariant && this.modelSupportsVariant(record, model.providerID, model.modelID, candidateVariant)
+        ? candidateVariant
+        : undefined;
+    const nextModel: SessionMapModel = { ...model, ...(variant ? { variant } : {}) };
+    this.setSessionModel(record, nextModel);
+    this.log(`[bridge] agent switched the model -> ${model.providerID}/${model.modelID}`);
+    this.emitModelSelected(record, nextModel, previousRef);
   }
 
   /**
@@ -4992,6 +5203,7 @@ export class BridgeServer {
     directory: string,
     missingOnly: boolean,
     agent: { command: string; args: string[] } = this.agentBinding(),
+    model?: { providerID: string; modelID: string; variant?: string },
   ): void {
     // A self-mapping can never be read back (`visibleIdFor` requires `ses_`), and
     // the map's cap is sorted by recency, so do not spend a slot on it.
@@ -5001,7 +5213,7 @@ export class BridgeServer {
     if (missingOnly && known) return;
     // A fresh pairing means an agent session was just started for this client id — the
     // bridge is about to run the user's prompt on it, so this IS the conversation in use.
-    this.sessionMap.rememberBoth(visibleId, agentId, directory, undefined, agent, true);
+    this.sessionMap.rememberBoth(visibleId, agentId, directory, undefined, agent, true, undefined, model);
     this.sessionMap.flush();
     this.log(`[bridge] session map: ${visibleId} is now the agent's ${agentId}`);
   }
@@ -5038,8 +5250,9 @@ export class BridgeServer {
       const title = this.sessionMap.titleFor(oldId);
       const agent = this.sessionMap.agentFor(oldId) ?? record.agent ?? this.agentBinding();
       const mode = this.sessionMap.modeFor(oldId) ?? record.session.agent;
+      const model = this.sessionMap.modelFor(oldId) ?? record.model;
       this.sessionMap.forget(oldId);
-      this.sessionMap.remember(newId, pairing, directory, title, agent, false, mode);
+      this.sessionMap.remember(newId, pairing, directory, title, agent, false, mode, model);
       this.sessionMap.flush();
       this.log(`[bridge] session map: ${oldId} -> ${newId} keeps the agent pairing ${pairing}`);
     }
@@ -5278,7 +5491,7 @@ export class BridgeServer {
                 // needs it has not been emitted yet, and `session.model.selected` is for a switch
                 // the user made, not for state the agent replayed.
                 const replayModel = options ? modelFromConfigOptions(options) : undefined;
-                if (replayModel) record.model = replayModel;
+                this.applyLoadedModel(record, replayModel);
                 return;
               }
               replay.push(update);
@@ -5293,13 +5506,14 @@ export class BridgeServer {
               // otherwise leave the record on the catalog default.
               const loadedOptions = agent.configOptionsFor(wanted);
               const loadedModel = modelFromConfigOptions(loadedOptions);
-              if (loadedModel) record.model = loadedModel;
+              this.applyLoadedModel(record, loadedModel);
               if (!emittedModelUpdate && loadedOptions.length > 0) {
                 this.emitModelUpdated(record);
                 emittedModelUpdate = true;
               }
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding());
+              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
               await this.reconcileSessionMode(record, agent, wanted);
+              await this.reconcileSessionVariant(record, agent, wanted);
             } catch (firstErr) {
               // Measured with dsh: a load that arrives moments after the agent's
               // initialize — or while another process still holds the session
@@ -5315,13 +5529,14 @@ export class BridgeServer {
                 this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);
                 const loadedOptions = agent.configOptionsFor(wanted);
                 const loadedModel = modelFromConfigOptions(loadedOptions);
-                if (loadedModel) record.model = loadedModel;
+                this.applyLoadedModel(record, loadedModel);
                 if (!emittedModelUpdate && loadedOptions.length > 0) {
                   this.emitModelUpdated(record);
                   emittedModelUpdate = true;
                 }
-                this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding());
+                this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
                 await this.reconcileSessionMode(record, agent, wanted);
+                await this.reconcileSessionVariant(record, agent, wanted);
               } catch (err) {
                 // Measured, twice: an agent that advertises loadSession and then
                 // declines made this throw with nothing to catch it, so the rejection
@@ -5351,18 +5566,19 @@ export class BridgeServer {
                 record.acpSessionId = fresh.sessionId;
                 record.session.acpSessionId = fresh.sessionId;
                 this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-                this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding());
+                this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
                 if (agent.configOptionsFor(fresh.sessionId).length > 0) {
                   this.adoptCatalogModels();
                   this.emitModelUpdated(record);
                 }
                 await this.reconcileSessionMode(record, agent, fresh.sessionId);
+                await this.reconcileSessionVariant(record, agent, fresh.sessionId);
               }
             } finally {
               collecting = false;
               loadTranslator?.unmute();
             }
-            const entries = historyFromReplay(replay);
+            const entries = historyFromReplay(replay, { directory });
             record.history = entries.map((entry) =>
               toSessionMessage(entry, record, record.backendName ?? PLACEHOLDER_BACKEND, this.defaultModel()),
             );
@@ -5400,7 +5616,7 @@ export class BridgeServer {
               // with a different model than the conversation had used, and the footer
               // named the wrong one. The model genuinely in use is the session's own.
               const resumedModel = modelFromConfigOptions(agent.configOptionsFor(wanted));
-              if (resumedModel) record.model = resumedModel;
+              this.applyLoadedModel(record, resumedModel);
               // ★ Tell the client the CATALOG changed, not just the model.
               //
               // The client fetches `/api/model` at startup — before this resume has run — and
@@ -5418,8 +5634,9 @@ export class BridgeServer {
                 `[bridge] resumed '${wanted}' without replay (session/resume carries no history); whether the ` +
                   `model still has the earlier conversation is up to the agent — measured both ways on the same profile`,
               );
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding());
+              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
               await this.reconcileSessionMode(record, agent, wanted);
+              await this.reconcileSessionVariant(record, agent, wanted);
               // ★ No title marker (owner's call, 2026-10-18): the notice in the transcript
               // already says why the history is missing, so the tab keeps the conversation's
               // real name. Base it on the map's remembered name — `-s` pre-creates the record
@@ -5459,12 +5676,13 @@ export class BridgeServer {
               record.acpSessionId = fresh.sessionId;
               record.session.acpSessionId = fresh.sessionId;
               this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding());
+              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
               if (agent.configOptionsFor(fresh.sessionId).length > 0) {
                 this.adoptCatalogModels();
                 this.emitModelUpdated(record);
               }
               await this.reconcileSessionMode(record, agent, fresh.sessionId);
+              await this.reconcileSessionVariant(record, agent, fresh.sessionId);
             }
             void this.applyBackendTitle(record, agent);
             return { agent, sessionId: record.acpSessionId ?? wanted };
@@ -5489,18 +5707,20 @@ export class BridgeServer {
           record.acpSessionId = rescued.sessionId;
           record.session.acpSessionId = rescued.sessionId;
           this.log(`[bridge] new agent session ${rescued.sessionId} under '${record.session.id}'`);
-          this.rememberPairing(record.session.id, rescued.sessionId, directory, true, record.agent ?? this.agentBinding());
+          this.rememberPairing(record.session.id, rescued.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
           if (agent.configOptionsFor(rescued.sessionId).length > 0) {
             this.adoptCatalogModels();
             this.emitModelUpdated(record);
           }
           await this.reconcileSessionMode(record, agent, rescued.sessionId);
+          await this.reconcileSessionVariant(record, agent, rescued.sessionId);
           return { agent, sessionId: rescued.sessionId };
         }
         const session = await agent.newSession((record.directory ?? this.options.directory));
         record.acpSessionId = session.sessionId;
         record.session.acpSessionId = session.sessionId;
         const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
+        const savedSessionModel = this.sessionMap.modelFor(record.session.id) ?? record.model;
         this.sessionMap.rememberBoth(
           record.session.id,
           session.sessionId,
@@ -5513,6 +5733,7 @@ export class BridgeServer {
           record.agent ?? this.agentBinding(),
           false,
           savedSessionMode,
+          savedSessionModel,
         );
         this.sessionMap.flush();
         this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
@@ -5528,6 +5749,7 @@ export class BridgeServer {
           this.emitModelUpdated(record);
         }
         await this.reconcileSessionMode(record, agent, session.sessionId);
+        await this.reconcileSessionVariant(record, agent, session.sessionId);
         } finally {
           this.mutingModeUpdates.delete(record.session.id);
         }
@@ -5774,7 +5996,7 @@ function turnOutcome(
   return {};
 }
 
-function toSessionMessage(
+export function toSessionMessage(
   entry: HistoryEntry,
   record: SessionRecord,
   backendName = PLACEHOLDER_BACKEND,
@@ -5798,6 +6020,7 @@ function toSessionMessage(
     callId: string;
     name: string;
     input: unknown;
+    metadata?: Record<string, unknown>;
     completed: boolean;
     failed?: boolean;
     error?: string;
@@ -5808,6 +6031,7 @@ function toSessionMessage(
       tool.input && typeof tool.input === 'object' && !Array.isArray(tool.input)
         ? (tool.input as Record<string, unknown>)
         : {};
+    const metadata = tool.metadata ?? {};
     let state: Record<string, unknown>;
     if (tool.failed) {
       const message = tool.error ?? tool.output ?? 'tool failed';
@@ -5818,17 +6042,17 @@ function toSessionMessage(
         ...(tool.output === undefined || tool.output === message
           ? {}
           : { content: [{ type: 'text', text: tool.output }] }),
-        metadata: {},
+        metadata,
       };
     } else if (tool.completed) {
       state = {
         status: 'completed',
         input,
         content: [{ type: 'text', text: tool.output ?? '' }],
-        metadata: {},
+        metadata,
       };
     } else {
-      state = { status: 'running', input, metadata: {} };
+      state = { status: 'running', input, metadata };
     }
     return {
       // `state` is a discriminated union: a finished call carries its output as
@@ -5836,6 +6060,7 @@ function toSessionMessage(
       type: 'tool',
       id: tool.callId,
       name: tool.name,
+      ...(tool.metadata === undefined ? {} : { metadata: tool.metadata }),
       executed: true,
       state,
       time: {
@@ -6180,6 +6405,33 @@ export function sessionListQuery<T extends { id: string; title?: string; parentI
   );
   if (Number.isFinite(limit) && limit > 0) rows = rows.slice(0, limit);
   return rows;
+}
+
+function variantFromConfigOptions(options: readonly SessionConfigOption[]): string | undefined {
+  for (const option of options) {
+    if (!isEffortOption(option)) continue;
+    return normalizeVariant(option.currentValue);
+  }
+  return undefined;
+}
+
+function parseRequestedModel(
+  body: unknown,
+): { providerID: string; modelID: string; variant?: string } | undefined {
+  const model = (body as { model?: unknown } | undefined)?.model;
+  if (!model || typeof model !== 'object' || Array.isArray(model)) return undefined;
+  const raw = model as { providerID?: unknown; id?: unknown; modelID?: unknown; variant?: unknown };
+  const providerID = typeof raw.providerID === 'string' && raw.providerID.length > 0 ? raw.providerID : undefined;
+  const rawId =
+    typeof raw.modelID === 'string' && raw.modelID.length > 0
+      ? raw.modelID
+      : typeof raw.id === 'string' && raw.id.length > 0
+        ? raw.id
+        : undefined;
+  const modelID = rawId?.includes('/') ? rawId.slice(rawId.indexOf('/') + 1) : rawId;
+  if (!providerID || !modelID) return undefined;
+  const variant = normalizeVariant(raw.variant);
+  return { providerID, modelID, ...(variant ? { variant } : {}) };
 }
 
 /**

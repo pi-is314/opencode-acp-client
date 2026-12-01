@@ -13,7 +13,7 @@ ACP 一侧的来源是稳定版 schema **v1.25.0**
 
 | 版本 | 状态 | 在这里意味着什么 |
 |---|---|---|
-| **v1 稳定版（1.25.0）** | 目标 | `initialize` 发 `protocolVersion: 1`；13 个 client→agent 方法、11 个 agent→client 回调 + `$/cancel_request`、14 个 `session/update` 变体（翻译 9 个）。本文件所有 ✅ 都按这份 schema 判定 |
+| **v1 稳定版（1.25.0）** | 目标 | `initialize` 发 `protocolVersion: 1`；13 个 client→agent 方法、11 个 agent→client 回调 + `$/cancel_request`、14 个 `session/update` 变体（翻译 10 个）。本文件所有 ✅ 都按这份 schema 判定 |
 | **unstable**（`schema.unstable.json`） | 选择性读取 | 读 `PromptResponse.usage`（opencode v2 唯一的用量上报，见 §4）。unstable 的**方法** `session/fork`、`providers/*`、`nes/*`、`session/set_model` **都不调用**：`set_model` 已移除，`fork` 即使 agent 宣告了也不用 |
 | **v2（草案）** | 未实现 | v2 删掉 `session/load`、更换 update 词汇（`state_update`、upsert），并去掉 `fs/*` / `terminal/*`。本 client 只说 v1；只提供 v2 的 agent 不受支持。若将来要加，参考实现是 Zed 的 `v2.rs` |
 
@@ -128,7 +128,7 @@ omitted in the `initialize` request as UNSUPPORTED」*（规范原文；译文�
 | `user_message_chunk` | ✅（空转） | 不渲染：用户那一行来自 prompt 本身 |
 | `tool_call` | ✅ | 工具卡片（**创建那一行的就是它**） |
 | `tool_call_update` | ✅ | 该卡片的输入、输出与终止状态 |
-| `plan` | 🟡 只记日志 | opencode v2 **没有 todo 面**，所以计划无处可显示 |
+| `plan` | ✅ | 回合内转为已完成的 `todowrite` 工具调用（v2.1+ 渲染 `# Todos` 卡片与 `<SidebarTodo>` 侧栏）；回合外仅记日志 |
 | `usage_update` | ✅ | 助手行上的费用/token 字段（侧栏的上下文计量） |
 | `session_info_update` | ✅ | 会话标题 |
 | `config_option_update` | ✅ | 模型/能力选择器 |
@@ -245,9 +245,14 @@ opencode v2 的 TUI 却按**它自己的**输入键来渲染：read/edit 行读 
 一个 agent 用 `kind: "read"` 回 `{file_path: …}` **完全合规范**，却仍会被渲染成空的
 `Preparing edit…` / `Reading file…` 行（在 v2.2.0 上对一个用 `file_path` 的 agent 实测过）。
 
-我们用 **kind** 桥接，绝不用某个 agent 的字段名：对 `read`/`edit`/`delete`/`move`/`write`，
-第一个像路径的值复制到 `path`；对 `execute`，第一个字符串复制到 `command`。
-agent 发来的键永不被覆盖，没有 `kind` 就什么都不猜。守卫测试：`tests/translate.test.ts`。
+我们分两层桥接（最可靠的在前），不针对任何特定 agent：
+1. 大小写无关地匹配直接标明用途的参数名（`Path`/`file_path` → `path`，非 edit 对时
+   `Content`/`file_text` → `content`，`CommandLine`/`cmd` → `command`，
+   `StartLine`/`EndLine` → `offset`/`limit`）——对相对路径和 `kind: "other"` 同样有效。
+2. 未命中命名参数时，再用 `kind`（`read`/`edit`/`delete`/`move`/`write`、`execute`）回落到
+   第一个像路径（`/`、`~/`、`./`）或非 JSON 的命令字符串的值。
+
+agent 发来的键永不被覆盖或删除；`kind` 为 `other` 时绝不从未识别的键名猜测。守卫测试：`tests/translate.test.ts`。
 
 ### 6.4 工具卡片认哪个名字
 

@@ -11,13 +11,25 @@
  * untouched.
  */
 import type { SessionUpdate } from './acp/types.js';
-import { toolError, toolOutput as extractToolOutput } from './translate/events.js';
+import { resolveToolMetadata, type MetadataFileSource } from './translate/diffs.js';
+import {
+  hasDiffContent,
+  inferToolName,
+  isPartialToolInput,
+  isSubagentToolName,
+  mergeToolInput,
+  normalizePlanEntries,
+  toolError,
+  toolOutput as extractToolOutput,
+  withClientInputKey,
+} from './translate/events.js';
 
 /** A tool call inside an assistant turn. */
 export interface HistoryTool {
   callId: string;
   name: string;
   input: unknown;
+  metadata?: Record<string, unknown>;
   output?: string;
   completed: boolean;
   failed?: boolean;
@@ -34,12 +46,17 @@ export type HistoryPart =
       callId: string;
       name: string;
       input: unknown;
+      metadata?: Record<string, unknown>;
       completed: boolean;
       failed?: boolean;
       error?: string;
       output?: string;
       created: number;
     };
+
+export interface HistoryReplayOptions {
+  directory?: string;
+}
 
 /**
  * One turn of a conversation, in the shape the client renders.
@@ -93,13 +110,30 @@ function isCompletedStatus(status: unknown): boolean {
   return status === 'completed';
 }
 
-export function historyFromReplay(updates: readonly SessionUpdate[]): HistoryEntry[] {
+interface ReplayToolTracker {
+  rawInput: unknown;
+  kind: unknown;
+  title: unknown;
+  reportedName: string;
+  hasSubstantialInput: boolean;
+  fileSource: MetadataFileSource;
+}
+
+function resolveReplayToolName(reportedName: string, kind: unknown, input: unknown, content: unknown): string {
+  return isSubagentToolName(reportedName) ? 'task' : inferToolName(reportedName, kind, input, content);
+}
+
+export function historyFromReplay(
+  updates: readonly SessionUpdate[],
+  options?: HistoryReplayOptions,
+): HistoryEntry[] {
   const entries: HistoryEntry[] = [];
   let seq = 0;
   let current: HistoryEntry | undefined;
 
   /** ACP message id -> the entry it owns. See `entryForChunk`. */
   const messageIds = new Map<string, HistoryEntry>();
+  const toolTrackers = new Map<string, ReplayToolTracker>();
 
   const openEntry = (role: 'user' | 'assistant', created: number): HistoryEntry => {
     const entry: HistoryEntry = {
@@ -196,16 +230,41 @@ export function historyFromReplay(updates: readonly SessionUpdate[]): HistoryEnt
         const callId = String(update['toolCallId'] ?? '');
         if (!callId) break;
         const entry = assistantFor(now);
-        const name = String(update['title'] ?? update['kind'] ?? 'tool');
+        const kind = update['kind'];
+        const title = update['title'];
+        const reported = update['name'];
+        const reportedName =
+          typeof reported === 'string' && reported.length > 0 ? reported : String(title ?? kind ?? 'tool');
+
+        const mergedInput = mergeToolInput(undefined, update['rawInput']);
+        const substantial = (mergedInput !== undefined && !isPartialToolInput(mergedInput)) || hasDiffContent(update['content']);
+        const name = resolveReplayToolName(reportedName, kind, mergedInput, update['content']);
+        const normalizedInput =
+          mergedInput === undefined ? undefined : withClientInputKey(mergedInput, kind, title);
+
         const status = update['status'];
         const failed = isFailedStatus(status);
         const completed = failed || isCompletedStatus(status);
         const output = replayToolOutput(update);
         const error = failed ? (toolError(update) ?? output) : undefined;
+        const resolved = resolveToolMetadata(update, {}, 0, {
+          toolName: name,
+          input: normalizedInput,
+          directory: options?.directory,
+        });
+        toolTrackers.set(callId, {
+          rawInput: mergedInput,
+          kind,
+          title,
+          reportedName,
+          hasSubstantialInput: substantial,
+          fileSource: resolved.fileSource,
+        });
         const tool: HistoryTool = {
           callId,
           name,
-          input: update['rawInput'],
+          input: normalizedInput,
+          ...(Object.keys(resolved.metadata).length > 0 ? { metadata: resolved.metadata } : {}),
           completed,
           ...(output !== undefined ? { output } : {}),
           ...(failed ? { failed: true } : {}),
@@ -224,10 +283,37 @@ export function historyFromReplay(updates: readonly SessionUpdate[]): HistoryEnt
         const callId = String(update['toolCallId'] ?? '');
         if (!callId) break;
         const tool = findTool(callId);
-        if (!tool) break;
+        const tracker = toolTrackers.get(callId);
+        if (!tool || !tracker) break;
         const output = replayToolOutput(update);
         if (output !== undefined) tool.output = output;
-        if (update['rawInput'] !== undefined) tool.input = update['rawInput'];
+
+        if (update['kind'] !== undefined) tracker.kind = update['kind'];
+        if (update['title'] !== undefined) tracker.title = update['title'];
+
+        tracker.rawInput = mergeToolInput(tracker.rawInput, update['rawInput']);
+        const gotDiff = hasDiffContent(update['content']);
+        // Refine only while input was partial/empty (or when a diff block arrives on update);
+        // never let a prose `title` overwrite an already-resolved tool name.
+        if (
+          (!tracker.hasSubstantialInput && tracker.rawInput !== undefined && !isPartialToolInput(tracker.rawInput)) ||
+          (gotDiff && tool.name !== 'write')
+        ) {
+          tracker.hasSubstantialInput = true;
+          tool.name = resolveReplayToolName(tracker.reportedName, tracker.kind, tracker.rawInput, update['content']);
+        }
+        const normalizedInput =
+          tracker.rawInput === undefined ? undefined : withClientInputKey(tracker.rawInput, tracker.kind, tracker.title);
+        tool.input = normalizedInput;
+
+        const resolved = resolveToolMetadata(update, tool.metadata ?? {}, tracker.fileSource, {
+          toolName: tool.name,
+          input: normalizedInput,
+          directory: options?.directory,
+        });
+        tracker.fileSource = resolved.fileSource;
+        if (Object.keys(resolved.metadata).length > 0) tool.metadata = resolved.metadata;
+
         const status = update['status'];
         if (isFailedStatus(status)) {
           tool.completed = true;
@@ -237,8 +323,6 @@ export function historyFromReplay(updates: readonly SessionUpdate[]): HistoryEnt
         } else if (isCompletedStatus(status)) {
           tool.completed = true;
         }
-        const title = update['title'];
-        if (typeof title === 'string' && title) tool.name = title;
         // The ordered view carries its own copy of the tool.
         for (const entry of entries) {
           const part = entry.parts?.find(
@@ -251,8 +335,26 @@ export function historyFromReplay(updates: readonly SessionUpdate[]): HistoryEnt
             part.output = tool.output;
             part.name = tool.name;
             part.input = tool.input;
+            part.metadata = tool.metadata;
           }
         }
+        break;
+      }
+      case 'plan': {
+        const todos = normalizePlanEntries(update['entries']);
+        if (!todos) break;
+        const entry = assistantFor(now);
+        const tool: HistoryTool = {
+          callId: `plan_${seq++}`,
+          name: 'todowrite',
+          input: { todos },
+          completed: true,
+          created: now,
+        };
+        entry.tools ??= [];
+        entry.tools.push(tool);
+        entry.parts ??= [];
+        entry.parts.push({ kind: 'tool', ...tool });
         break;
       }
       default:

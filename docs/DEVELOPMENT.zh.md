@@ -231,7 +231,7 @@ pnpm e2e:tui       # 真 opencode v2 TUI + tmux + 假 agent，驱动一个**完�
 ### 全绿证明了什么 —— 以及证明不了什么
 
 `pnpm verify` 就是门控，所以在你把一次全绿当成对改动的批准之前，先弄清它到底覆盖了什么。
-全绿意味着：类型检查通过；496 个单测通过（ACP 翻译层、HTTP 接口面的形状、
+全绿意味着：类型检查通过；单测套件全部通过且 0 跳过（ACP 翻译层、HTTP 接口面的形状、
 能力门控、版本策略、取消语义、SSE 全流程）；我们实现的**每条**路由都符合 opencode v2 **公开 OpenAPI**
 描述的形状（52 个探针；故意不同的地方登记在 `scripts/check-openapi.py` 的 `ALLOWED` 表里，而不是被无视）；
 20 场景 smoke 与单入口套件通过；以及 **真** opencode v2 TUI（在 tmux 里驱动）能重开一个会话并把它渲染出来。
@@ -247,8 +247,8 @@ opencode v2 版本能用（那要靠 `pnpm verify:version`，以及每个 releas
 ## 桥写的**唯一**一个文件
 
 `~/.opencode-acp-client/sessions.json`（用 `OPENCODE_ACP_CLIENT_SESSION_MAP` 改名/移位 ✓）；
-另外每进程还有一份 `daemons/<pid>.json`（启动写入、干净退出删除，`oc-acp-client service status` 用它列出
-存活/僵死的桥；用 `OPENCODE_ACP_CLIENT_DAEMONS` 改名）✓
+另外每进程还有一份 `daemons/<pid>.json`（启动写入、干净退出删除；这个分支上**没有**读它的命令
+—— 列/停桥的 `ps`/`stop` 随常驻桥那一批一起走，不在这里；用 `OPENCODE_ACP_CLIENT_DAEMONS` 改名）✓
 存的是：**会话 id**、它背后的 **agent id**、会话运行时的**目录**，以及可选的 **agent 标题** ✓ —— **不存消息内容、不存凭证** ✓，
 最多 500 条 ✓，读写出错**只记日志、绝不致命** ✓ —— 它是优化，不是存储 ✓。
 

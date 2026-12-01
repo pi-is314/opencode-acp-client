@@ -908,9 +908,9 @@ ok('reasoning → tool(input+output) → reply, in order')
 PY
 
 echo
-echo "▸ scenario 12: plan — the client logs it; opencode v2 has no surface for it"
+echo "▸ scenario 12: plan — emits a completed todowrite tool part for opencode v2.1+"
 
-start_bridge FAKE_ACP_SCENARIO=plan FAKE_ACP_REPLY='plan: nothing rendered'
+start_bridge FAKE_ACP_SCENARIO=plan FAKE_ACP_REPLY='plan: rendered'
 subscribe 25
 P_SESSION=$(new_session)
 [ -n "$P_SESSION" ] || fail "no session id returned (plan scenario)"
@@ -919,24 +919,19 @@ wait_for_event turn.idle || fail "the plan turn never settled (no turn.idle)"
 sleep 1
 kill "$SSE_PID" 2>/dev/null || true
 
-# Measured on opencode v2.0.28: a plan renders **nothing** at all (there is no
-# todo surface left in v2). So the expectation is not "a todo appeared" but "the
-# client emitted no plan/todo event and said so in its log".
-grep -qF '[bridge] ACP plan update (2 entries) has no opencode v2 surface' "$ERR" \
-  || fail "the plan update was not logged as having no opencode surface"
-
-check "plan: no plan event, no extra part, reply intact" <<'PY'
+check "plan: emits todowrite tool lifecycle, no todo.updated, reply intact" <<'PY'
 require('turn.idle')
 require('session.execution.succeeded')
-offenders = [t for t in types if t and ('plan' in t.lower() or 'todo' in t.lower())]
-if offenders:
-    fail('a plan produced an event (%s); opencode v2 has no todo surface' % offenders)
-tool_events = [t for t in types if t and t.startswith('session.tool.')]
-if tool_events:
-    fail('the plan turn produced tool events: %s' % tool_events)
-if 'plan: nothing rendered' not in text_deltas():
+if 'todo.updated' in types:
+    fail('unexpected todo.updated event emitted for v2')
+started = [e for e in events if e.get('type') == 'session.tool.input.started']
+if not started or (started[0].get('data') or {}).get('name') != 'todowrite':
+    fail('expected session.tool.input.started with name=todowrite, got: %r' % started)
+if 'session.tool.called' not in types or 'session.tool.success' not in types:
+    fail('expected tool.called and tool.success for plan update, got: %r' % types)
+if 'plan: rendered' not in text_deltas():
     fail('the reply after the plan never arrived: %r' % text_deltas()[:200])
-ok('no plan/todo event; reply intact')
+ok('todowrite tool events emitted; reply intact')
 PY
 
 python3 - "$PORT" "$P_SESSION" <<'PY' || exit 1
@@ -947,10 +942,21 @@ with urllib.request.urlopen('http://127.0.0.1:%s/api/session/%s/message' % (port
 assistants = [item for item in items if item.get('type') == 'assistant']
 if not assistants:
     print('  ✗ no assistant message was recorded'); raise SystemExit(1)
-kinds = [entry.get('type') for entry in assistants[-1].get('content') or []]
-if kinds != ['text']:
-    print('  ✗ a plan changed the projected content: %s' % kinds); raise SystemExit(1)
-print('  ✓ transcript has only the text part (%s)' % kinds)
+content = assistants[-1].get('content') or []
+kinds = [entry.get('type') for entry in content]
+if kinds != ['tool', 'text']:
+    print('  ✗ unexpected projected content kinds for plan: %s' % kinds); raise SystemExit(1)
+tool = content[0]
+expected_todos = [
+    {'content': 'first', 'status': 'completed'},
+    {'content': 'second', 'status': 'in_progress'},
+]
+if tool.get('name') != 'todowrite':
+    print('  ✗ expected tool name todowrite, got %r' % tool.get('name')); raise SystemExit(1)
+state = tool.get('state') or {}
+if state.get('status') != 'completed' or (state.get('input') or {}).get('todos') != expected_todos:
+    print('  ✗ unexpected todowrite state: %r' % state); raise SystemExit(1)
+print('  ✓ transcript carries completed todowrite tool (%s)' % kinds)
 PY
 
 echo

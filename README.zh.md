@@ -52,23 +52,21 @@ TUI 不在 `PATH` 上时，用 `$OPENCODE_BIN` 指过去；启动时会检查版
 ## 使用
 
 ```bash
-oc-acp-client -- dsh --profile acp     # 用 dsh 的内置 ACP profile
-oc-acp-client -- qwen --acp            # 用 qwen-code
-oc-acp-client -- opencode acp          # 用我们的桥把 opencode acp 转成 opencode 自己的 http 协议 :)
+oc-acp-client -- dsh --profile acp
+oc-acp-client -- opencode acp
+oc-acp-client -- agy acp
+oc-acp-client -- qwen --acp
 ```
 
-`--` 后面那条命令就是 agent，说 ACP、走 stdio 的东西都能用。一条命令起 TUI + 适配层；
-退出 TUI（或 Ctrl-C）会把 agent 一起停掉，不留残余进程。
-
-除上面几个，还能驱动很多实现了 ACP 的 agent，例如
-[gemini-cli](https://github.com/google-gemini/gemini-cli)（`gemini --acp`）、
-[Pi](https://github.com/badlogic/pi-mono)（经 [pi-acp](https://github.com/svkozak/pi-acp) 适配）、
-[GitHub Copilot](https://github.com/features/copilot)、
-[Kimi CLI](https://github.com/MoonshotAI/kimi-cli)、
-[Goose](https://block.github.io/goose/)、[Cursor](https://cursor.com/docs/cli/acp)、
-[Kiro CLI](https://kiro.dev/docs/cli/acp/)、[Cline](https://cline.bot/)、
-[OpenHands](https://docs.openhands.dev/openhands/usage/run-openhands/acp) 等。
-**更多 ACP agent 见这个列表**：<https://agentclientprotocol.com/get-started/agents>。
+除了这四个，测试脚本还跑过
+[codex-acp](https://github.com/agentclientprotocol/codex-acp)、
+[claude-acp](https://github.com/agentclientprotocol/claude-agent-acp)、
+[pi-acp](https://github.com/svkozak/pi-acp)、
+[gemini --acp](https://geminicli.com/)、
+[copilot --acp](https://docs.github.com/en/copilot/how-tos/copilot-cli)、
+[qodercli --acp](https://qoder.com/cli)（国内版 [qoder.cn/cli](https://qoder.cn/cli)）、
+[kimi acp](https://www.kimi.com/code)，等 7 个。理论上，其他 ACP 兼容的 agent 也能驱动，
+这里列出了所有兼容 ACP 的 agents：<https://agentclientprotocol.com/get-started/agents>
 
 **恢复会话**：
 

@@ -24,6 +24,9 @@
  *   FAKE_ACP_CALLBACK=fs/read_text_file   call back into the client
  *   FAKE_ACP_MODELS=1                session/new advertises a `model` config option
  *   FAKE_ACP_MODES=1                 session/new advertises a `mode` config option (`default|accept-edits|auto|plan`)
+ *   FAKE_ACP_LEGACY_MODES=1          session/new advertises ACP v1 `modes` only (`code|architect|ask`)
+ *   FAKE_ACP_LEGACY_MODES=both       ...and ALSO a `category: "mode"` config option, which is what
+ *                                    qwen 0.26.7 really sends. The two agree on the ids.
  *   FAKE_ACP_LEGACY_MODES=1          session/new/load/resume advertise ACP `modes` (`code|architect|ask`) + `session/set_mode`
  *   FAKE_ACP_MODE_IN_REPLY=1         include `[mode=<current>]` in prompt replies
  *   FAKE_ACP_MODE_UPDATE=<mode>      emit a `config_option_update` moving mode during a prompt
@@ -240,6 +243,15 @@ function defaultModeValue() {
 }
 
 function legacyModesState(currentModeId = defaultModeValue()) {
+  // `both` mirrors qwen 0.26.7: the SAME modes appear as a `category: "mode"` config option and
+  // as ACP v1 `modes.availableModes`, with identical ids. Measured on qwen: the config-option
+  // spelling of a switch is never answered, while `session/set_mode` is.
+  if (process.env.FAKE_ACP_LEGACY_MODES === 'both') {
+    return {
+      currentModeId: currentModeId === 'code' ? 'default' : currentModeId,
+      availableModes: VALID_MODES.map((id) => ({ id, name: id })),
+    };
+  }
   return {
     currentModeId,
     availableModes: [
@@ -287,7 +299,7 @@ function configOptionsFor(sessionId, overrides = {}) {
     list.push(modelOption(model))
     if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption())
   }
-  if (process.env.FAKE_ACP_MODES === '1') {
+  if (process.env.FAKE_ACP_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both') {
     list.push(modeOption(mode))
   }
   return list
@@ -300,6 +312,63 @@ function update(sessionId, u) {
 // Sessions whose first prompt the stale-prompt scenario rejected; a session/cancel
 // clears them, which is what the bridge's recovery path relies on.
 const staleCleared = new Set()
+
+function emitRichToolSet(sessionId, spec) {
+  const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
+  const tools = [
+    {
+      id: `${spec.prefix}-write`,
+      name: 'write_file',
+      title: `File ${spec.writeFile}`,
+      kind: 'edit',
+      rawInput: { Path: `${cwd}/${spec.writeFile}`, Content: spec.writeBody, Overwrite: true },
+      rawOutput: {},
+    },
+    {
+      id: `${spec.prefix}-edit`,
+      name: 'edit_file',
+      title: `File ${spec.editFile}`,
+      kind: 'edit',
+      rawInput: { Path: `${cwd}/${spec.editFile}`, Target: spec.oldText, Replacement: spec.newText },
+      rawOutput: {},
+    },
+    {
+      id: `${spec.prefix}-read`,
+      name: 'read_file',
+      title: `File ${spec.editFile}`,
+      kind: 'read',
+      rawInput: { Path: `${cwd}/${spec.editFile}`, StartLine: spec.startLine, EndLine: spec.endLine },
+      content: [{ type: 'content', content: { type: 'text', text: `line ${spec.startLine}` } }],
+    },
+    {
+      id: `${spec.prefix}-shell`,
+      name: 'run_command',
+      title: spec.command,
+      kind: 'execute',
+      rawInput: { CommandLine: spec.command },
+      content: [{ type: 'content', content: { type: 'text', text: spec.shellOut } }],
+    },
+  ]
+  for (const t of tools) {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: t.id,
+      ...(spec.includeName ? { name: t.name } : {}),
+      title: t.title,
+      kind: t.kind,
+      status: 'in_progress',
+      rawInput: t.rawInput,
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: t.id,
+      title: t.title,
+      status: 'completed',
+      ...(t.content ? { content: t.content } : {}),
+      ...(t.rawOutput ? { rawOutput: t.rawOutput } : {}),
+    })
+  }
+}
 
 function chunksOf(text) {
   const configured = process.env.FAKE_ACP_CHUNKS
@@ -622,6 +691,28 @@ async function runPrompt(sessionId, prompt) {
     })
   }
 
+  if (process.env.FAKE_ACP_CHECKLIST === '1') {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-checklist',
+      title: 'checklist_tool',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        steps: [
+          { title: 'Checklist done', status: 'done' },
+          { title: 'Checklist active', status: 'running' },
+        ],
+      },
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-checklist',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Updated checklist' } }],
+    })
+  }
+
   if (process.env.FAKE_ACP_CALLBACK) {
     // Deliberately call something we never advertised, to prove the bridge
     // answers with an explicit error instead of leaving the agent hanging.
@@ -812,6 +903,21 @@ async function runPrompt(sessionId, prompt) {
       // session — the bridge state alone would prove nothing about the agent.
       (process.env.FAKE_ACP_CWD_IN_REPLY === '1' ? ` (cwd: ${sessions.get(sessionId)?.cwd ?? 'unknown'})` : '') +
       (process.env.FAKE_ACP_MODE_IN_REPLY === '1' ? ` [mode=${sessions.get(sessionId)?.mode ?? defaultModeValue()}]` : '')
+  if (process.env.FAKE_ACP_RICH_TOOLS === '1') {
+    emitRichToolSet(sessionId, {
+      prefix: 'call-rich',
+      writeFile: 'hello.py',
+      writeBody: "def greet():\n    return 'WRITE_BODY_OK'\n",
+      editFile: 'app.ts',
+      oldText: 'const oldMarker = 1;',
+      newText: 'const newMarker = 2;',
+      startLine: 5,
+      endLine: 24,
+      command: 'echo SHELL_CMD_OK',
+      shellOut: 'SHELL_CMD_OK\n',
+      includeName: true,
+    })
+  }
   for (const chunk of chunksOf(reply)) {
     update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
   }
@@ -1016,7 +1122,9 @@ async function onMessage(msg) {
             }
           : undefined
       const standardModes =
-        process.env.FAKE_ACP_LEGACY_MODES === '1' ? legacyModesState(defaultModeValue()) : undefined
+        process.env.FAKE_ACP_LEGACY_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both'
+          ? legacyModesState(defaultModeValue())
+          : undefined
       respond(msg.id, {
         sessionId,
         ...(configOptions ? { configOptions } : {}),
@@ -1031,8 +1139,12 @@ async function onMessage(msg) {
         return
       }
       const value = msg.params?.modeId
-      if (typeof value !== 'string' || !VALID_LEGACY_MODES.includes(value)) {
-        respondError(msg.id, -32602, `Invalid params: modeId must be one of ${VALID_LEGACY_MODES.join(', ')}`)
+      // `both` advertises the config option's ids through `modes` as well, so those are the ones a
+      // client will send back (qwen does the same: one id space, two surfaces).
+      const accepted =
+        process.env.FAKE_ACP_LEGACY_MODES === 'both' ? VALID_MODES : VALID_LEGACY_MODES
+      if (typeof value !== 'string' || !accepted.includes(value)) {
+        respondError(msg.id, -32602, `Invalid params: modeId must be one of ${accepted.join(', ')}`)
         return
       }
       const session = sessions.get(msg.params?.sessionId)
@@ -1075,6 +1187,14 @@ async function onMessage(msg) {
         // 204 (measured with dsh: the TUI showed the picked model, the session kept the old
         // one, and the only trace was a log line).
         respondError(msg.id, -32602, 'Invalid params: model switch refused by the fixture')
+        return
+      }
+      if (process.env.FAKE_ACP_MODE_CONFIG_UNANSWERED === '1' && msg.params?.configId === 'mode') {
+        // ★ qwen 0.26.7, measured: it advertises `{category: "mode", id: "mode"}` AND `modes`, but
+        // NEVER answers `session/set_config_option` for that id — no result, no error. The request
+        // hangs, `session/prompt` is never sent, and the turn produces nothing at all. A client
+        // that offers the mode through the config option therefore looks frozen while the agent
+        // sits waiting. Answering nothing is the whole point of this switch.
         return
       }
       // ★ The effort option (`FAKE_ACP_EFFORT=1`) is a separate config id; accept only the
@@ -1254,6 +1374,59 @@ async function onMessage(msg) {
         update(sessionId, {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'all checked' },
+        })
+      }
+      if (process.env.FAKE_ACP_REPLAY_RICH_TOOLS === '1') {
+        update(sessionId, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'replay check' },
+        })
+        emitRichToolSet(sessionId, {
+          prefix: 'rep-rich',
+          writeFile: 'replay.py',
+          writeBody: "def replay():\n    return 'REPLAY_WRITE_OK'\n",
+          editFile: 'replay.ts',
+          oldText: 'const replayOldMarker = 1;',
+          newText: 'const replayNewMarker = 2;',
+          startLine: 12,
+          endLine: 31,
+          command: 'echo REPLAY_SHELL_OK',
+          shellOut: 'REPLAY_SHELL_OK\n',
+          includeName: false,
+        })
+        update(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'REPLAY_TOOLS_DONE' },
+        })
+      }
+      if (process.env.FAKE_ACP_REPLAY_PLAN === '1') {
+        update(sessionId, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'replay plan check' },
+        })
+        update(sessionId, {
+          sessionUpdate: 'plan',
+          entries: [
+            { content: 'Replay plan step', status: 'completed', priority: 'high' },
+            { content: 'Replay plan active', status: 'in_progress', priority: 'medium' },
+          ],
+        })
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'rep-checklist',
+          title: 'checklist_tool',
+          kind: 'other',
+          status: 'completed',
+          rawInput: {
+            steps: [
+              { title: 'Replay checklist done', status: 'done' },
+              { title: 'Replay checklist next', status: 'todo' },
+            ],
+          },
+        })
+        update(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'REPLAY_PLAN_DONE' },
         })
       }
       const loadModes =

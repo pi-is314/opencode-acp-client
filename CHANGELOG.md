@@ -7,6 +7,82 @@ deferred — live in [AGENTS.md](AGENTS.md) and [docs/](docs/); this file is for
 know what changed.
 
 ---
+---
+
+## v0.3.1
+
+### Highlights
+
+#### Tool cards actually show their contents
+
+Writing a file used to render an empty `1` line; an edit rendered a heading with no diff; a read
+dropped its `:start-end`; a shell command lost its `$ command` line — and after a restart the whole
+transcript collapsed into plain text rows. All of it is fixed for the agents that trigger it:
+anything sending PascalCase argument keys (`Path`, `Content`, `Target`, `Replacement`, …) or a
+standard ACP `diff` block, which is most agents other than opencode itself
+(PR #8, by [@poppyer9](https://github.com/poppyer9)).
+
+#### A mode switch can no longer freeze the session
+
+Picking `yolo` (or any mode) on `qwen --acp` left the session frozen. qwen advertises its modes
+**twice** — as ACP `modes` and as an opencode-shaped `configOptions` entry — and it never answers
+`session/set_config_option` for the second one. The bridge preferred the config option, so the
+request hung, `session/prompt` was never sent, and the turn produced nothing at all.
+
+Whenever an agent advertises `modes`, that is now the route taken (`session/set_mode`), with the
+config option kept as a fallback. Measured against the real agent: after switching to `yolo`, turns
+ran **2 tool calls with 0 permission requests**.
+
+#### An abandoned start no longer becomes a session
+
+`oc-acp-client -- qwen --acp`, type nothing, Ctrl-C — and `oc-acp-client ls` listed an empty
+session. Warm-starting the agent (so the model list is ready before the first prompt) creates a
+real ACP session, and that was being presented as a conversation you had.
+
+`ls` now omits a session that has never been typed into, judged by the timestamps it already kept:
+only an accepted prompt advances one. A session that was actually used still appears.
+
+#### A reasoning variant survives a restart
+
+`Ctrl+T` → `· max` stayed on the Home screen and vanished the moment a prompt was sent; reopening
+the session lost it again. The variant now travels with the session through creation, a model
+switch, and a restart (PR #11, by [@poppyer9](https://github.com/poppyer9)).
+
+#### The real-agent matrix covers eleven agents
+
+`agy`, `gemini`, `copilot`, `qoder` and `kimi` joined it. **11 agents × 5 TUI builds × 3 platforms
+= 165 cells, 0 failed.**
+
+### Other fixes
+
+- **the mode list** now names the mode the agent is actually in, first, with its real label
+- **model selection** reads the agent's `currentModelId`, not only a config option
+- **tool names** are rendered under the name the TUI knows, inferred from what the agent sent
+  (measured across seven agents)
+- **`/api/project`** carries `sandboxes`, without which the TUI's own `/open` dialog crashes
+
+### Removed
+
+- **`ps` and `stop`** — they exist to manage a resident bridge, which ships on its own branch
+- **`worktree` / `expanded` / `directory`** on `/api/project` — desktop-only additions the
+  published schema does not have
+
+### Documentation
+
+- the README names the **eleven agents** this repository has actually driven, each linked to its
+  own home page
+- `docs/AGENT-CAPABILITIES.md` covers all eleven, each with the detail that cost time to learn
+- `docs/ROADMAP.md` records ACP's **HTTP transport** as deliberately not supported, with the reasons
+
+### Known limits
+
+- **`agy` cannot be told which model to use over ACP.** Three routes were tried and none works;
+  it runs on its own default.
+- **The matrix does not grade the model name** — a cell proves three turns with intact history,
+  not that the model is the one requested.
+
+
+---
 
 ## v0.3.0
 

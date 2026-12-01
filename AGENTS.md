@@ -217,8 +217,8 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
                   #   `-s` resume (no replay). Archives the agent's test sessions; deliberately not in the gate.
 ```
 
-- **Test state (measured on this machine): 34 files / 496 passed / ★ 0 skipped.**
-  The README's status table is **hand-written**, so remember to sync it when you change the tests.
+- **Test invariant: the full unit suite (`pnpm test`) must pass with ★ 0 skipped.**
+  Run `pnpm test` for the current file and case counts rather than hardcoding totals in docs (which drift and cause merge conflicts across PRs).
 - ★ **Do not introduce skips again.** The 6 skips that once existed were all in `tests/server.test.ts`: under vitest, reading SSE
   through **`fetch` buffers**, so the read never returns. **The fix is to switch to `node:http`** (a real socket), not to mark them skipped ✗ —
   after the switch all 6 pass, and it **immediately exposed two real bugs**: ① a subscription is established asynchronously, so `openStream`
@@ -259,6 +259,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   beside it lists every method of the protocol, which also lets us assert that we only name methods
   that exist.
 - Before committing: `pnpm typecheck && pnpm test`; if you touched the HTTP/ACP surface, run `pnpm verify` as well (or at least `bash scripts/e2e-smoke.sh`).
+- **Commit author & `.githooks/pre-commit`**: `pnpm install` runs `scripts/prepare.mjs`, which sets `core.hooksPath` to `.githooks`. That hook rejects any email other than the maintainer's (`359395502+pi-is314@users.noreply.github.com`) to prevent accidental work-email leaks. **External contributors and fork agents must NOT change `user.email` to the maintainer's address or modify `.githooks/pre-commit` in a PR** — keep your own git identity and pass `git commit --no-verify`.
 - ★ **Match the gate to the change's size — never run it mechanically**:
   - **Small changes** (copy, comments, a single assertion, minor script fixes):
     `pnpm typecheck && pnpm test` is enough — **do NOT run the full `pnpm verify`**;
@@ -289,9 +290,16 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
 
 ### 5.1 Hard facts on the ACP and opencode v2 sides
 
-- **`session/update` has 14 variants** (ACP v1.25.0 schema): we **translate 9**, `plan`/`available_commands_update`/
-  `current_mode_update` are **logged only**, and `notice`/`compaction_update`/`compaction_summary_chunk` **never arrive at all**
+- **`session/update` has 14 variants** (ACP v1.25.0 schema): we **translate 10**, `available_commands_update` is
+  **logged only**, and `notice`/`compaction_update`/`compaction_summary_chunk` **never arrive at all**
   (we do not advertise `session.notices` / `session.compaction`, and opencode v2 has no surface to show them either).
+  ★ **`plan` is translated, but only v2.1+ can show it.** It becomes a completed `todowrite` tool call, which is
+  what the client renders `# Todos` and `<SidebarTodo>` from — and that surface **does not exist in v2.0**, which
+  removed todo outright (opencode PR #35989). So on a v2.0 client the event is emitted and rendered by nobody,
+  exactly as before this was translated. `MODE=todo` and `MODE=plan` both skip on v2.0 for the same reason.
+  ★ Do not confuse the two ways a todo list reaches the screen: an agent that really calls a **`todowrite` tool**
+  has always worked on v2.1+ (that is what `MODE=todo` proves, since 2026-11-22); translating the **`plan` update**
+  is the second door, added later, for agents that report a plan without calling that tool.
 - **Cancellation semantics**: `POST /api/session/:id/interrupt` (the older `/abort` is served too) answers
   `200 {interrupted: boolean}`; on cancel ① unfinished tools are closed into a terminal state ② pending permissions are answered `cancelled`
   ③ pending forms are settled as `cancel`. E2E scenario 7 asserts that the agent **really received** `cancelled`.
@@ -373,6 +381,59 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   should be asked what is on screen when it throws.
 
 ### 5.2 Pitfalls (all worth keeping)
+
+0. ★★ **Never commit an internal or private identifier — in a file or in a commit message.**
+
+   The categories that are barred, **named as categories because writing the words here would repeat
+   the mistake this rule exists to prevent** (the first draft of this entry listed them, and thereby
+   put them back into the repository it was protecting):
+
+   | Category | Use instead |
+   |---|---|
+   | the employer's internal product / provider / service names | `<provider>` |
+   | environment-variable names that point at a private service | `<key-env>` / a neutral name |
+   | internal IPs, gateway ports, internal hostnames | `<gateway>` |
+   | any real key or token **value** | `<key>`; read values from the environment, **never write them down** |
+
+   **Why this is a hard rule and not advice**: the matrix script once hard-coded a gateway address
+   and a key-variable name as defaults so that three agents would stop reporting BLOCKED. The tests
+   went green — and that commit carried the organisation's internal topology, its credential variable
+   name and its product naming into the repository. Two earlier documentation commits had done the
+   same. **A green test and a clean repository are two different things, and the first never pays for
+   the second.**
+
+   **Everywhere it applies**: code comments, documentation prose, test fixtures, commit messages,
+   issue and PR descriptions — and **this page**, which is why the table above holds categories rather
+   than names. To describe a gateway write `<gateway>`; to quote a measured model catalog write
+   `<provider>/<model>`; in a provider config example use `<provider>` as the key. **The findings
+   still get written down in full** — the model ran, how many turns, what failed — **only the
+   identifiers never do.**
+
+   **How the machine copes**: the matrix reads `ACP_E2E_GATEWAY` / `ACP_E2E_KEY` (or whatever the
+   caller already exported) and **defaults nothing**; when either is absent it returns `{}` and those
+   agents go back to an honest BLOCKED.
+
+   **Self-check before committing.** The list of banned patterns lives **outside version control**,
+   in `.git/info/private-names.txt` (one pattern per line — `.git/info/` is never committed), so no
+   document ever contains them:
+   ```bash
+   grep -rniFf .git/info/private-names.txt \
+     --include="*.ts" --include="*.mjs" --include="*.js" --include="*.md" --include="*.sh" \
+     --include="*.json" . | grep -vE "node_modules|^\./\.git|^\./\.artifacts|^\./dist"
+   ```
+   **It must be empty.** Ask the same question of the history (`git log -p -S'<pattern>'`), because a
+   commit message is part of the repository too.
+
+   ★ **When scrubbing a history, check `git log --all -p`, not `git log -S`.** Measured while doing
+   exactly this: `git log -S'<pattern>'` reported **0 commits** for four of the seven patterns that
+   were in fact present, because `-S` counts a change in the *number of occurrences*, not the
+   presence of the string. `grep -ci` over `git log --all -p` is the honest check.
+
+   ★ **`git-filter-repo --replace-text` rewrites file contents only.** Commit messages are untouched
+   by it — they need `--replace-message` (or a patched `_tweak_commit`). Three rounds were spent on
+   a pattern that "would not go away" while it was sitting in the commit subject the whole time.
+   Author names and emails are a third channel again, and only `--mailmap` touches those.
+
 
 1. ★ **The client's store does not handle `session.updated`**: the title/rename events we used to emit were **all silently no-ops** ✗.
    What actually works is **`session.renamed`** `{sessionID, title}`. Whenever "we emitted an event but the UI did not react", go and grep the

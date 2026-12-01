@@ -25,11 +25,10 @@
  * platforms: with the file PASS, without it BLOCKED. The alias does apply under ACP; an
  * earlier note claiming otherwise was wrong. See docs/AGENT-CAPABILITIES.md §2.6.
  *
- * The gateway PORT is per machine and the variable is therefore not defaulted here: macOS uses
- * <gateway-port>, the Linux box runs its gateway on <gateway-port> (`<gateway>`). Same path suffix, different
- * port — and a `curl` against the wrong one answers 404 on `/antigravity` while `/v1/models`
- * still says 200, which reads like "this proxy has no antigravity" when it is simply the wrong
- * port.
+ * The gateway PORT is per machine, so no default lives here: each host's gateway listens on a
+ * different port with the same path suffix. A `curl` against the wrong one answers 404 on
+ * `/antigravity` while `/v1/models` still says 200, which reads like "this proxy has no
+ * antigravity" when it is simply the wrong port.
  *
  * Two measured traps, both recorded in LOCAL-SETUP.md and both fixed here rather than left as
  * "BLOCKED" cells that read like dead agents:
@@ -265,6 +264,46 @@ function discoverAgents() {
  * directories; a process started from a shell script or a CI step sees a PATH without them, so
  * the agent dies with ENOENT at startup and the failure surfaces as "agent exited".
  */
+/**
+ * Credentials for the agents whose failures are about their own auth, not the bridge.
+ *
+ * ★ Nothing private lives here. If the caller has already exported `GOOGLE_GEMINI_BASE_URL` /
+ * `GEMINI_API_KEY` / `COPILOT_PROVIDER_*`, those are inherited untouched and this function does
+ * nothing. The optional pair below exists so ONE export can serve all three agents on a machine
+ * that has a shared gateway:
+ *
+ *   ACP_E2E_GATEWAY=http://host:port        # a base URL; /antigravity and /v1 are appended
+ *   ACP_E2E_KEY=<token>                     # the token those agents authenticate with
+ *
+ * Measured before any of this existed: `agy`, `gemini` and `copilot` came back BLOCKED on every
+ * cell of every platform — "Authentication required", "Gemini API key is missing" — which reads as
+ * three broken agents rather than three unconfigured ones.
+ *
+ * ★ A green matrix therefore does NOT prove "a user who follows the docs gets this working" — it
+ * proves the BRIDGE works with these agents. To check the former, export nothing and watch those
+ * three go back to BLOCKED, which is the correct shape for an agent's own credential problem.
+ */
+function agentCredentials() {
+  const rawGateway = process.env['ACP_E2E_GATEWAY'];
+  const key = process.env['ACP_E2E_KEY'];
+  if (!rawGateway || !key) return {};
+  const gateway = rawGateway.replace(/\/+$/, '');
+  const set = (name, value) => (process.env[name] === undefined ? { [name]: value } : {});
+  return {
+    // agy + gemini: the `/antigravity` route. Without it gemini-cli calls Google directly and
+    // answers 400 API_KEY_INVALID.
+    ...set('GOOGLE_GEMINI_BASE_URL', `${gateway}/antigravity`),
+    ...set('GEMINI_API_KEY', key),
+    // copilot: the legacy `COPILOT_PROVIDER_*` environment (see `copilot help providers-env`), NOT
+    // `~/.copilot/providers.json` — the file route answers "only Copilot Fusion mode is available on
+    // your plan" on an account without individual-model access.
+    ...set('COPILOT_PROVIDER_BASE_URL', `${gateway}/v1`),
+    ...set('COPILOT_PROVIDER_TYPE', 'openai'),
+    ...set('COPILOT_PROVIDER_API_KEY', key),
+    ...set('COPILOT_MODEL', process.env['ACP_E2E_MODEL'] ?? 'deepseek-flash'),
+  };
+}
+
 function withSystemBinaries(path) {
   // ★ The separator is the PLATFORM's, not a constant `:`. Splitting a Windows PATH on `:` turns
   // `C:\Program Files\nodejs;C:\Users\me\AppData\Roaming\npm` into fragments and rejoining
@@ -300,6 +339,11 @@ async function runCell(tui, agent) {
         // `initialize`, and the matrix reports a BLOCKED cell that looks like a dead agent.
         // Measured on macOS: `gemini --acp` works in a login shell and exits instantly here.
         PATH: withSystemBinaries(process.env.PATH),
+        // ★ The three agents that need credentials the matrix cannot invent. Without these they
+        // report BLOCKED — correctly, but it hides whether the BRIDGE works with them, which is
+        // what a matrix cell is for. Values come from the caller's environment when set, so a
+        // different gateway can be used without editing this file.
+        ...agentCredentials(),
         OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'),
         // OPENCODE_BIN is the TUI binary, NOT the agent's. Setting it here made the bridge
         // resolve a version and probe it while the agent was starting, which is work this cell

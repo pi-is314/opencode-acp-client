@@ -31,6 +31,27 @@ profile 名可以被改、被删、被指向别的实现。**判据是 `initiali
 
 ## 1. 总表（实测）
 
+### 1.0 覆盖到的 11 个 agent
+
+| agent | 命令 | 谁跑过它 | 深度 |
+|---|---|---|---|
+| dsh 官方 ACP | `dsh --profile acp` | `e2e:dsh-acp` + `e2e:matrix` | ✅ 全流程，反复跑 |
+| opencode | `opencode acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 端到端，多 TUI 版本 |
+| agy（Antigravity）| `agy acp` | `e2e:matrix` | ✅ macOS；Linux 卡在 agent 内部 |
+| qwen-code | `qwen --acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 端到端，3 平台 |
+| codex | `@agentclientprotocol/codex-acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 端到端 |
+| claude | `@agentclientprotocol/claude-agent-acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 端到端 |
+| pi | `pi-acp` | `e2e:matrix` | ✅ 3 平台全过 |
+| gemini | `gemini --acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 端到端（需 settings 文件）|
+| copilot | `copilot --acp` | `e2e:matrix` | ✅ 端到端 |
+| qoder（国内版）| `qoderclicn --acp` | `e2e:matrix` | ✅ 端到端 |
+| kimi | `kimi acp` | `e2e:matrix` | ✅ 端到端（有上游轮次 bug，见 2.11）|
+
+下面那张能力表只覆盖**逐个读过 `initialize` 回包**的前四个 —— 其余七个的原始回包没有逐字段记录，
+所以**不在这里填格子**，免得把"跑通了"写成"读过每一项能力"。
+
+### 1.1 能力表
+
 | 能力 | dsh 官方 ACP | opencode acp | claude-agent-acp | codex-acp |
 |---|---|---|---|---|
 | `loadSession`（恢复时**回放历史**） | **✗** | ✓ | ✓（①，E2E 待补） | ✓（①，E2E 待补） |
@@ -126,7 +147,7 @@ oc-acp-client -- npx -y @agentclientprotocol/codex-acp
 一模一样。
 
 Linux 上它同样需要 `~/.gemini/antigravity-cli/settings.json`（`modelProvider: "gemini"`），以及一个
-**真的提供 `/antigravity` 的 gateway** —— 那台 Linux 上的 `<gateway>`（端口 <gateway-port>）就是
+**真的提供 `/antigravity` 的 gateway** —— 那台 Linux 上的网关（同一端口）就是
 （`/v1/models` 与 `/antigravity` 都应答）。⚠️ 探错端口时 `/antigravity` 返回 404 而 `/v1/models`
 仍返回 200，看起来像「这代理没有 antigravity」，其实只是端口不对。
 
@@ -138,7 +159,7 @@ Linux 上它同样需要 `~/.gemini/antigravity-cli/settings.json`（`modelProvi
 `~/.pi/pi-acp/session-map.json` 重挂。
 
 用 `pnpm e2e:matrix --agents pi` 实测 —— **5 个 TUI 构建 × 3 平台，15/15 全 PASS**，每个细胞都
-报出真实目录 `<provider>/deepseek-v4-flash`（走内网代理），3 轮对话、历史完整：
+报出真实目录 `<provider>/<model>`（走内网代理），3 轮对话、历史完整：
 macOS 15.8.3、Debian 12、Windows 11。
 
 **有两个设置决定这个“通过”有没有意义。** 都在 `~/.pi/agent/settings.json`：
@@ -156,10 +177,10 @@ macOS 15.8.3、Debian 12、Windows 11。
   一个只看“有没有文本”的细胞会 **PASS**，同时引用了一堆没人问的路径；矩阵是**读了答案而不是
   数了答案**之后才发现的。
 - **`defaultProvider` 和 `defaultModel` 是两个字段。** `defaultModel` 是裸模型 id，不是
-  `provider/model`。写成 `"defaultModel": "<provider>/deepseek-v4-flash"` 时，ACP 的 `model`
+  `provider/model`。写成 `"defaultModel": "<provider>/<model>"` 时，ACP 的 `model`
   configOption 仍停在内置默认值（`anthropic/claude-opus-5-5`），于是在没有 Anthropic 凭据的
   机器上每个细胞都四秒内失败、既无文本也无工具调用 —— 而同一台机器上
-  `pi -p … --model <provider>/deepseek-v4-flash` 却是通的，这会让它看起来像适配器的 bug。
+  `pi -p … --model <provider>/<model>` 却是通的，这会让它看起来像适配器的 bug。
 
 provider 本身就是 `~/.pi/agent/models.json` 里一条普通的 OpenAI 兼容项：
 
@@ -250,6 +271,52 @@ ACP 帧显示的真实情况是：gemini-cli **每轮开头会先调一个内部
 ★ 每个平台还需要：给网关主机配 `NO_PROXY`、`GOOGLE_GEMINI_BASE_URL` 指向
 `<gateway>/antigravity`、36 位的 `GEMINI_API_KEY`，以及无头运行时加
 `GEMINI_CLI_TRUST_WORKSPACE=true` —— 否则 agent 会拒绝一个不受信任的目录。
+
+### 2.8 `qwen --acp`（qwen-code）
+
+`qwen` 自带 ACP 入口，不需要适配器包。**启动时先往 stderr 打一段噪声**（版本、配置加载），
+然后才开始说 JSON-RPC —— 桥只读 stdout，所以这不影响协议。
+
+**实测**（`e2e:matrix`，5 个 TUI 构建 × 3 平台）：全部 PASS，每个细胞都报出真实模型
+`acp/qwen4-max`，3 轮对话、历史完整。
+
+★ 一个已经踩过的坑：矩阵早期版本取 agent 命令时**把 `--acp` 丢了**，于是 qwen 以普通 CLI
+启动、从不说 ACP，每个细胞都超时等 `initialize`（实测每格挂 117–119 秒）——看起来像“agent 很慢”，
+实际是**参数丢了**。`discoverAgents` 现在明确把 caller 的 flags 透传。
+
+### 2.9 `copilot --acp`（GitHub Copilot CLI）
+
+BYOK 走的是**旧的 `COPILOT_PROVIDER_*` 环境变量**（见 `copilot help providers-env`），
+**不是** `~/.copilot/providers.json`：在没有 individual-model 权限的账号上，文件那条路会答
+`only Copilot Fusion mode is available on your plan`，而环境变量这条路可用，且**不需要 GitHub 登录**。
+
+四个变量从矩阵启动时的环境里读，所以**脚本里没有任何凭据**。
+
+**实测**：`e2e:matrix` 覆盖，端到端 PASS。
+
+### 2.10 `qoderclicn --acp`（Qoder CLI，国内版）
+
+国内 `qoderclicn` 和国际 `qodercli` 是**两个产品、两套账号**：CN token 会被国际版拒绝，
+反之亦然；CN 的配置在 `~/.qoder-cn/`。
+
+★ 认证只要一个变量、不用浏览器。但 **BYOK 模型必须写在 `~/.qoder-cn/settings.json` 的顶层**
+（`providers` + `model`）—— 二进制自己的 schema 里那个 `modelConfigs` 块**单独写不生效**。
+
+**实测**：`e2e:matrix` 覆盖，端到端 PASS。
+
+### 2.11 `kimi acp`（Kimi Code CLI）
+
+`kimi acp` 是官方文档里的 ACP 入口。provider 放在 `~/.kimi-code/config.toml`：
+`[providers.<name>]` 里 `type = "openai"`，`api_key_env` 指定**环境变量名**，所以 key 不必写进文件。
+
+★ 安装器把二进制放进 `~/.kimi-code/bin`，并且加到 **`.bashrc` 而不是 PATH** —— GUI 或脚本
+继承的环境里可能找不到它，矩阵因此直接调命令。
+
+★ **已知的上游 bug**：kimi 自己发起的轮次（autonomous turn）不发 `session/update`，这期间发进去
+的 prompt 会被立刻以空 `end_turn` 答复。上游 issue 与两个未合并的修复 PR 记在
+[docs/KNOWN-ISSUES.zh.md](KNOWN-ISSUES.zh.md)；**不是本桥的问题，桥只是把 ACP 上收到的原样转出**。
+
+**实测**：`e2e:matrix` 覆盖，端到端 PASS。
 
 ## 3. 通用映射：缺一个能力，用户看到什么
 

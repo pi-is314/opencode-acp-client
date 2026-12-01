@@ -74,4 +74,48 @@ describe('the inference does not read English into a tool name', () => {
     // `args` alone is an argument list passed to a tool, not the command line itself.
     expect(inferToolName('mytool', 'other', { args: ['-x'] })).toBe('mytool');
   });
+
+  it('classifies PascalCase input shapes regardless of prose title or generic kind', () => {
+    expect(inferToolName('File src/a.py', 'edit', { Path: 'src/a.py', Content: 'print(1)\n' })).toBe('write');
+    expect(inferToolName('File src/a.ts', 'other', { Path: 'src/a.ts', Target: 'a', Replacement: 'b' })).toBe('edit');
+    expect(inferToolName('File src/a.ts', 'other', { Path: 'src/a.ts', StartLine: 1, EndLine: 10 })).toBe('read');
+    expect(inferToolName('git status', 'other', { CommandLine: 'git status' })).toBe('shell');
+  });
+
+  it('infers todowrite from checklist-shaped inputs without hardcoding tool names', () => {
+    expect(inferToolName('todowrite', 'other', { todos: [] })).toBe('todowrite');
+    expect(
+      inferToolName('custom_checklist', 'other', {
+        steps: [{ title: 'Analyze', status: 'in_progress' }],
+      }),
+    ).toBe('todowrite');
+    expect(
+      inferToolName('custom_planner', 'other', {
+        explanation: 'next',
+        plan: [{ step: 'Build', status: 'pending' }],
+      }),
+    ).toBe('todowrite');
+    expect(
+      inferToolName('progress_tool', 'other', {
+        Entries: [{ Content: 'Ship', Status: 'done' }],
+      }),
+    ).toBe('todowrite');
+  });
+
+  it('does not falsely infer todowrite from non-checklist inputs', () => {
+    expect(inferToolName('mytool', 'other', { plan: 'write tests' })).toBe('mytool');
+    expect(inferToolName('mytool', 'other', { steps: 5 })).toBe('mytool');
+    expect(inferToolName('mytool', 'other', { steps: [] })).toBe('mytool');
+    expect(inferToolName('mytool', 'other', { steps: ['a', 'b'] })).toBe('mytool');
+    expect(
+      inferToolName('mytool', 'other', {
+        steps: [{ title: 'HTTP step', status: 'ok_200' }],
+      }),
+    ).toBe('mytool');
+    expect(
+      inferToolName('mytool', 'other', {
+        entries: [{ title: 'Missing status' }],
+      }),
+    ).toBe('mytool');
+  });
 });
