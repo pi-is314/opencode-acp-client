@@ -159,6 +159,8 @@ interface ParsedArgs {
   serverUrl?: string;
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
+  /** `pair --url <base>`: build the links against this origin instead of the server's own. */
+  pairUrl?: string;
   /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
   serviceMode: boolean;
   /** `serve --cors`: allowed origins; empty means `*` (the bridge's long-standing answer). */
@@ -465,6 +467,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let stdinLease = false;
   /** `serve --service`: the background service, not a foreground bridge. */
   let serviceMode = false;
+  /** `pair --url <base>`. */
+  let pairUrl: string | undefined;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
@@ -799,6 +803,30 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     // ★ `serve --service` — opencode's own spelling: its service command is built as
     //   `[...selfCommand(), "serve", "--service"]` (`packages/cli/src/services/service-config.ts`).
+    // ★ opencode's `pair` flags. `--url` we honour (a base to build the links from); `--remote` and
+    //   `-y` need a tunnel service this project has no counterpart for, so they are refused BY NAME
+    //   with the reason rather than swallowed — a flag that silently does nothing is worse than one
+    //   that says it cannot.
+    if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
+      pairUrl = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
+      continue;
+    }
+    if (bridgeCommand === 'pair' && (arg === '--remote' || arg === '--yes' || arg === '-y')) {
+      throw new Error(
+        `\`${arg}\` is not supported: it exposes the service through a tunnel provider, and this ` +
+          `tool has none. Pass \`--url <base>\` to build the links against an address you already ` +
+          `reach (a proxy, a tunnel you run yourself).`,
+      );
+    }
+    // ★ opencode's `serve --stdio` speaks the API over the process's own stdio instead of a port.
+    //   This bridge IS the HTTP surface the TUI talks to; a stdio transport would be a second one,
+    //   and nothing here implements it. Refused by name so a script gets a sentence, not silence.
+    if (arg === '--stdio') {
+      throw new Error(
+        '`--stdio` is not supported: this bridge serves the opencode v2 API over HTTP only. ' +
+          'Drop it and use `--port` / `--hostname`.',
+      );
+    }
     if (arg === '--service') {
       serviceMode = true;
       continue;
@@ -1023,6 +1051,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     noService,
     stdinLease,
     serviceMode,
+    pairUrl,
     serverUrl,
     serveCommand,
     standalone,
@@ -2080,6 +2109,10 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   }
   process.stdout.write(`\n  The service is at ${running.record.url}\n`);
   process.stdout.write(`  Password: ${password}\n`);
+  // ★ `pair --url <base>` — opencode's flag for "build the links against THIS address instead of
+  //   the one the server bound to": a reverse proxy, a tunnel, or another machine's view of this
+  //   host. The path and the token are ours; only the origin changes.
+  const base = args.pairUrl ? args.pairUrl.replace(/\/+$/, '') : undefined;
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
     const endpointPath = join(serviceDir(), 'agents');
@@ -2092,7 +2125,8 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
           port?: number;
         };
         if (endpoint.agent !== agent || !endpoint.port) continue;
-        process.stdout.write(`    ${agent}: http://${endpoint.host}:${endpoint.port}/?auth_token=${token}\n`);
+        const origin = base ?? `http://${endpoint.host}:${endpoint.port}`;
+        process.stdout.write(`    ${agent}: ${origin}/?auth_token=${token}\n`);
       } catch {
         /* a half-written record is not worth failing the whole command for */
       }
