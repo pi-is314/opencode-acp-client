@@ -119,7 +119,7 @@ const main = async () => {
   // URL is how this script first failed with `Failed to parse URL from true/agents`.
   let serviceUrl;
   const started = await waitFor(() => {
-    const match = /supervisor ready: (http:\/\/[^\s]+)/.exec(serviceLog);
+    const match = /service ready: (http:\/\/[^\s]+)/.exec(serviceLog);
     if (!match) return false;
     serviceUrl = match[1];
     return true;
