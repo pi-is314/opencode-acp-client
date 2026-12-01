@@ -576,7 +576,23 @@ export class BridgeServer {
       const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
       json({
         location: this.location,
-        data: sessionListQuery(this.state.all().map((r) => r.session), query),
+        // ★ Every row carries a `model`, even before one is known.
+        //
+        // `Session.Info.model` is a required reference, and clients decode it without a guard —
+        // docs/DESKTOP.md records the desktop failing on a row that lacked one. The bridge knows a
+        // real model only after the agent's catalog arrives; until then `/api/model` serves the
+        // placeholder, so a row that names the same placeholder resolves against the same catalog
+        // instead of being the one shape a client cannot read. `adoptCatalogModels()` replaces it
+        // as soon as the agent says what it is really using (the placeholder is not a "real model",
+        // so adoption still happens).
+        data: sessionListQuery(
+          this.state.all().map((r) =>
+            r.session.model
+              ? r.session
+              : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
+          ),
+          query,
+        ),
         cursor: {},
       });
       return;
