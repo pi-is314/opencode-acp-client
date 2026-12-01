@@ -5598,6 +5598,25 @@ export class BridgeServer {
               }
               replay.push(update);
             });
+            // ★ Wait for this directory's `session/list` discovery to finish BEFORE loading.
+            //
+            // Discovery runs on its OWN `AcpClient` — a second agent process — and a backend
+            // allows one writer per session. Measured, with dsh saying it plainly:
+            //
+            //     session "…" is already owned by an active write handle
+            //
+            // The discovery client does dispose itself in a `finally`, but the load here ran
+            // before that finished, so `-s` failed with `Internal error` and the bridge started a
+            // NEW conversation in place of the one the user asked for — after `discovery` had
+            // already imported it. Awaiting the in-flight promise (it is bounded by the discovery
+            // connection's own timeouts) closes the window instead of racing it.
+            const pendingDiscovery = this.discoveringSessionDirectories.get(
+              record.directory ?? this.options.directory,
+            );
+            if (pendingDiscovery) {
+              this.log(`[bridge] history: waiting for session/list discovery to release the session`);
+              await pendingDiscovery.catch(() => undefined);
+            }
             this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
             this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
             try {
