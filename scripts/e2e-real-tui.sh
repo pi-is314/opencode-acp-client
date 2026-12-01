@@ -549,11 +549,32 @@ if [ "$MODE" = "rich-tools" ]; then
       || fail "$label Edit card did not render diff lines ($old_marker/$new_marker)"
     printf '%s' "$pane" | grep -qE "${read_file}[^0-9]*${read_range}" && ok "$label Read card renders line range" \
       || fail "$label Read card did not render ${read_file} ${read_range}"
-    printf '%s' "$pane" | grep -q "$shell_cmd" && ok "$label Shell card renders command" \
+    # ★ Match against the pane with its WRAPPING removed.
+    #
+    # The TUI wraps a card's body at the pane width, so at 140 columns `echo SHELL_CMD_OK` is drawn
+    # as `… && echo SHE` / `LL_CMD_OK` and a literal grep misses a card that is rendered perfectly.
+    # That is what this assertion reported for a whole gate run. Joining the lines (and collapsing
+    # runs of spaces) reconstructs the row the way it was authored.
+    # A wrap can fall mid-token (`echo SHE` / `LL_CMD_OK`) or between words, so BOTH reconstructions
+    # are tried: lines glued back together with nothing between them, and with a single space.
+    local glued spaced
+    # Each line's OWN indent is trimmed before gluing: a continuation line starts with the card's
+    # gutter and padding (`  ┃  LL_CMD_OK`), and leaving them in would put five spaces inside a word
+    # that the renderer only broke because it ran out of columns.
+    glued="$(printf '%s' "$pane" | tr -d '┃' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n')"
+    spaced="$(printf '%s' "$pane" | tr -d '┃' | tr '\n' ' ' | tr -s ' ')"
+    matches() { printf '%s' "$glued" | grep -qF "$1" || printf '%s' "$spaced" | grep -qF "$1"; }
+    matches "$shell_cmd" && ok "$label Shell card renders command" \
       || fail "$label Shell card did not render $shell_cmd"
-    # Workdir normalization makes `<Shell>` draw `cd <workdir> && <command>`.
-    printf '%s' "$pane" | grep -qF "cd sub/proj && $shell_cmd" && ok "$label Shell card renders cd <workdir> && command" \
-      || fail "$label Shell card did not render the workdir prefix (cd … && $shell_cmd)"
+    # ★ The fixture sends `Cwd` as an ABSOLUTE path (`<session cwd>/sub/proj`, see
+    # `fake-acp-agent.mjs`'s `shellCwd: 'session-sub'`), because that is what a real agent sends and
+    # what the workdir normalization has to keep. Asserting the RELATIVE `cd sub/proj` was asserting
+    # the fixture's absence rather than the card's content — it could never pass once the fixture
+    # used a session-relative marker.
+    { printf '%s' "$spaced" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)" \
+      || printf '%s' "$glued" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)"; } \
+      && ok "$label Shell card renders cd <workdir> && command" \
+      || fail "$label Shell card did not render the workdir prefix (cd …/sub/proj && $shell_cmd)"
     printf '%s' "$pane" | grep -qF "$glob_pattern" && ok "$label Glob card renders input.pattern" \
       || fail "$label Glob card did not render the pattern $glob_pattern (stuck on Finding files…?)"
     printf '%s' "$pane" | grep -qF "$search_query" && ok "$label WebSearch card renders input.query" \
@@ -586,7 +607,7 @@ if [ "$MODE" = "rich-tools" ]; then
   for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
 
   tmux new-session -d -s "$BRIDGE" -x 140 -y 50 \
-    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
 
@@ -703,7 +724,7 @@ if [ "$MODE" = "plan" ]; then
   for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
 
   tmux new-session -d -s "$BRIDGE" -x 160 -y 42 \
-    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
 
@@ -1882,8 +1903,8 @@ if [ "$MODE" = "variant" ]; then
   sleep 1
 
   tmux new-session -d -s "$BRIDGE" -x 120 -y 36 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK \
+     -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
   ok "restarted the bridge"
