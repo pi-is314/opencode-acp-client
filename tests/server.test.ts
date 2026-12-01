@@ -267,6 +267,8 @@ describe('SSE-driven flows', () => {
       (await fetch(`${url}/api/session`)).json(),
       (await fetch(`${url}/api/session`)).json(),
     ]);
+    // Two concurrent reads of a SETTLED session must be byte-identical — that is the claim, and
+    // `prompt()` above is what makes it hold (it waits for the turn, not for the HTTP response).
     expect(JSON.stringify(one)).toBe(JSON.stringify(two));
     expect((one as { data: Array<{ id: string }> }).data[0].id).toBe(session);
   });
@@ -551,12 +553,33 @@ async function createSession(url: string): Promise<string> {
   return body.data.id;
 }
 
+/**
+ * Send a prompt and wait until the TURN is over, not just the HTTP response.
+ *
+ * The response to `POST …/prompt` is a placeholder that comes back when the turn starts — the
+ * agent is still working. Reading session state right after it therefore races the turn's own
+ * writes: `outcome` and `time.idle` appear a moment later, and two reads a few milliseconds apart
+ * disagree. Measured: "answers every client from the same session state" failed one run in three
+ * because one read landed before the turn closed and one after.
+ */
 async function prompt(url: string, sessionId: string, text: string): Promise<void> {
   await fetch(`${url}/api/session/${sessionId}/prompt`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parts: [{ type: 'text', text }] }),
   });
+  // ★ A turn that stops for PERMISSION or a FORM never settles without help, and several tests
+  // here rely on exactly that — so this waits only briefly and never fails. It is enough for the
+  // case it exists for: a turn that runs to completion settles in milliseconds, and the tests that
+  // block on a dialog were already waiting on it through their own stream.
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const body = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+      data?: { outcome?: unknown };
+    };
+    if (body.data?.outcome !== undefined) return;
+    await new Promise((done) => setTimeout(done, 20));
+  }
 }
 
 describe('session.interrupt', () => {

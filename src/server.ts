@@ -343,8 +343,6 @@ export class BridgeServer {
   /** Forms the TUI is showing and the agent is still waiting on, by form id. */
   private readonly pendingForms = new Map<string, PendingForm>();
   /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
-  private readonly discoveredSessionDirectories = new Set<string>();
-  private readonly discoveringSessionDirectories = new Map<string, Promise<void>>();
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
   private listenUrl = '';
@@ -561,7 +559,6 @@ export class BridgeServer {
       // knows the agent's id and (when supplied) its title. Import titled entries once per
       // workspace so old conversations get a stable visible alias, their agent id is saved in
       // SessionMap, and clicking them can call session/load instead of inventing a blank tab.
-      await this.discoverAgentSessions(envelopeDirectory);
       // ★ The query the client sends is part of the contract, not decoration. This route
       // used to answer with every session it held whatever was asked, which is invisible
       // while there is one session per workspace and wrong as soon as there are more: the
@@ -3314,21 +3311,6 @@ export class BridgeServer {
   }
 
   /**
-   * Import the agent's own sessions for a directory (`session/list`), so the
-   * client's session list shows them and `-c`/`--continue` can pick the latest.
-   *
-   * The public entry for the launcher's `--continue`: the TUI's -c asks
-   * `GET /api/session?limit=1&order=desc` and navigates to the first row —
-   * without the import the answer is empty on a fresh bridge (it holds nothing
-   * in memory), so "continue the last session" opened a blank conversation
-   * instead. Importing up front is the same discovery GET /api/session already
-   * does lazily; this just makes it happen before the TUI asks.
-   */
-  discoverSessions(directory: string): Promise<void> {
-    return this.discoverAgentSessions(directory);
-  }
-
-  /**
    * The session the user actually PROMPTED this run, for the launcher's exit
    * epilogue — read from memory, not over HTTP.
    *
@@ -3517,12 +3499,6 @@ export class BridgeServer {
   }
 
   /**
-   * The last session the client read or focused, for the exit epilogue's
-   * fallback tier. Kept separate from `promptedSessionId()` so the ranking lives
-   * in one readable place (`epilogueSessionId` in the launcher) instead of
-   * hiding inside an accessor.
-   */
-  /**
    * Append a non-conversation notice to a session's transcript.
    *
    * Projected as the client's `Session.Message.System`, which the TUI renders as a
@@ -3550,123 +3526,14 @@ export class BridgeServer {
     return this.lastViewedSessionId;
   }
 
-  private async discoverAgentSessions(directory: string): Promise<void> {
-    if (this.discoveredSessionDirectories.has(directory)) return;
-    const inFlight = this.discoveringSessionDirectories.get(directory);
-    if (inFlight) return inFlight;
 
-    const discover = (async () => {
-      const agent = new AcpClient({
-        command: this.options.command,
-        args: this.options.args ?? [],
-        cwd: directory,
-        env: this.options.env,
-        onLog: (line) => this.log(`[acp:session-list] ${line}`),
-      });
-      try {
-        // initialize spawns the agent — and the agent may create a shell
-        // session right on startup (measured: dsh's session/new on init). So
-        // the "before" snapshot must come AFTER initialize but BEFORE any
-        // list... which is impossible when the shell is born by initialize
-        // itself. What IS observable: the sessions that appear between two
-        // consecutive lists done by THIS connection, minus nothing — the
-        // shell dsh creates on initialize exists already by the first list.
-        // So a snapshot cannot separate "born by us" from "born earlier".
-        //
-        // The workable rule, measured on dsh's store: a shell session has NO
-        // messages (≤8 journal lines: session header + presets + policies).
-        // The list result carries no counts, but a subsequent session/load of
-        // a shell replays ZERO updates — and load is how -c's pick gets its
-        // history anyway. Sessions that load empty are therefore filtered at
-        // the point that matters: they are not IMPORTED, so they never reach
-        // the TUI's list, so -c cannot pick them.
-        await agent.initialize();
-        if (!agent.capabilities.listSessions) {
-          this.log('[bridge] session/list unavailable: agent did not advertise sessionCapabilities.list');
-          return;
-        }
-        const sessions = await agent.listSessions(directory);
-        const location: Location = {
-          directory,
-          project: { id: projectIdFor(directory), directory, canonical: directory },
-        };
-        let imported = 0;
-        for (const session of sessions) {
-          // An untitled list of every backend UUID would make the tab bar worse. Import the
-          // conversations the backend has named; newly-created bridge sessions are already in
-          // state and become titled through the normal session_info_update path.
-          const title = session.title?.trim();
-          if (!title || session.cwd !== directory) continue;
-          // A session the agent titled but whose LAST conversation predates
-          // this map is still a real one. But a session that is titled YET
-          // unknown to the map AND born this very second is this discovery
-          // connection's own shell (dsh creates one on initialize; measured:
-          // 37 empty shells in one workspace from successive probes) — and
-          // that shell, "newest" by creation time, is what -c kept picking
-          // over the real conversation. The map is written only on real use,
-          // so an unmapped session titled milliseconds after the connection
-          // spawned is a shell with near-certainty. Skip it: it never reaches
-          // the TUI's list, so -c cannot pick it.
-          // ★ The map decides, and ONLY the map.
-          //
-          // The `?? \`ses_acp_${…}\`` fallback gave an alias to EVERY titled session the
-          // agent listed, so the agent's own private conversations were adopted as this
-          // bridge's. Measured with one third-party dsh ACP profile: `session/list` returns 22
-          // sessions for one directory, 21 of them titled "You are a careful implementer."
-          // — dsh's internal ones. Every one became a map row, a TUI tab and a
-          // `session.created` event; `-c` then restored them beside the conversation the
-          // user wanted, and the ghost tab was frequently the one focused.
-          //
-          // This runs on `GET /api/session`, which the TUI issues at startup, so the
-          // pollution re-appeared on every launch and survived cleaning the map — the only
-          // fix is to stop inventing ids. A session the map does not pair was never created
-          // through this bridge, and ACP gives no way to tell a user's conversation from an
-          // agent's own, so adopting either means adopting both.
-          const visibleId = this.sessionMap.visibleIdFor(session.sessionId, directory);
-          if (!visibleId) continue;
-          const time = resolveSessionTime(session.updatedAt, this.sessionMap.timesFor(visibleId));
-          const record = this.state.createSession(location, title, visibleId, time);
-          if (record.messages.length === 0 && !record.history && time?.updated !== undefined) {
-            record.session.time.updated = time.updated;
-            record.session.time.created = time.created ?? time.updated;
-          }
-          record.directory = directory;
-          record.acpSessionId = session.sessionId;
-          record.session.acpSessionId = session.sessionId;
-          record.session.title = title;
-          this.restoreRememberedSession(record, visibleId);
-          this.sessionMap.rememberBoth(
-            visibleId,
-            session.sessionId,
-            directory,
-            title,
-            this.agentBinding(),
-          );
-          // The TUI's tab store is event-driven. Returning this row in GET /api/session alone
-          // does not add a newly discovered backend conversation to its tab bar; the same
-          // session.created shape used for normal POST creation makes the titled tab visible.
-          this.hub.emit({
-            type: EVENT.sessionCreated,
-            data: { sessionID: record.session.id, session: record.session },
-            location,
-          });
-          imported += 1;
-        }
-        this.sessionMap.flush();
-        if (imported > 0) this.log(`[bridge] session/list imported ${imported} titled session(s) for ${directory}`);
-      } catch (err) {
-        // Discovery is additive. A generic agent may not support it, may be slow or may have
-        // a broken store; the bridge's own new-session path must remain usable either way.
-        this.log(`[bridge] session/list discovery failed for ${directory}: ${String(err)}`);
-      } finally {
-        this.discoveredSessionDirectories.add(directory);
-        this.discoveringSessionDirectories.delete(directory);
-        await agent.dispose().catch(() => undefined);
-      }
-    })();
-    this.discoveringSessionDirectories.set(directory, discover);
-    return discover;
-  }
+  /**
+   * The last session the client read or focused, for the exit epilogue's
+   * fallback tier. Kept separate from `promptedSessionId()` so the ranking lives
+   * in one readable place (`epilogueSessionId` in the launcher) instead of
+   * hiding inside an accessor.
+   */
+
 
   private ensureSession(requestedDirectory?: string | null): SessionRecord {
     const existing = this.state.all()[0];
@@ -5598,25 +5465,6 @@ export class BridgeServer {
               }
               replay.push(update);
             });
-            // ★ Wait for this directory's `session/list` discovery to finish BEFORE loading.
-            //
-            // Discovery runs on its OWN `AcpClient` — a second agent process — and a backend
-            // allows one writer per session. Measured, with dsh saying it plainly:
-            //
-            //     session "…" is already owned by an active write handle
-            //
-            // The discovery client does dispose itself in a `finally`, but the load here ran
-            // before that finished, so `-s` failed with `Internal error` and the bridge started a
-            // NEW conversation in place of the one the user asked for — after `discovery` had
-            // already imported it. Awaiting the in-flight promise (it is bounded by the discovery
-            // connection's own timeouts) closes the window instead of racing it.
-            const pendingDiscovery = this.discoveringSessionDirectories.get(
-              record.directory ?? this.options.directory,
-            );
-            if (pendingDiscovery) {
-              this.log(`[bridge] history: waiting for session/list discovery to release the session`);
-              await pendingDiscovery.catch(() => undefined);
-            }
             this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
             this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
             try {

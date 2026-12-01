@@ -18,7 +18,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-import { deriveAgentName } from './agent-identity.js';
+import { agentCommandKey } from './agent-identity.js';
 
 export interface AgentBinding {
   command: string;
@@ -40,7 +40,10 @@ export interface AgentBinding {
  * find the package that owns it, so it is the one source of truth for "what is this agent called".
  */
 export function agentBindingLabel(binding: AgentBinding): string {
-  return [basename(binding.command), ...binding.args].join(' ');
+  // The command exactly as the user typed it, whitespace-normalised BETWEEN tokens. Not
+  // `basename(command)`: `dsh` and a resolved `…/lib/bin.js` would then read differently for one
+  // program, which is the drift that made `-s` refuse a session created by the same agent.
+  return agentCommandKey(binding.command, binding.args);
 }
 
 /**
@@ -59,7 +62,7 @@ export function agentBindingLabel(binding: AgentBinding): string {
  * display.
  */
 export function agentBindingKey(binding: AgentBinding): string {
-  return deriveAgentName({ command: binding.command, args: binding.args });
+  return agentCommandKey(binding.command, binding.args);
 }
 
 /**

@@ -78,65 +78,51 @@ export function resolveCommand(command: string, env: NodeJS.ProcessEnv = process
 }
 
 /**
- * A name that is safe as a directory component and readable in `ps`.
+ * The agent's IDENTITY, from the command the user actually typed.
  *
- * The program's basename loses its extension (`.exe`/`.cmd` on Windows say nothing about which
- * agent this is), and the args are folded in so `qwen --acp` and `qwen --other` stay apart. The
- * result is deliberately short: it goes in a path under the user's home and in a terminal column.
- */
-/**
- * Entry-point file names that say nothing about WHICH agent they start.
+ * ★ This is the one string that decides "is this the same agent?", so it is derived from the INPUT
+ * and never from a resolved path. `dsh` and `…/@deepseek-ai/dsh/lib/bin.js` are one program, but
+ * resolving the first into the second and then naming the agent after the RESOLVED form made one
+ * command produce two identities: a session written under `dsh` was refused by a bridge started
+ * under `dsh --profile fish`'s resolved path, with the agent's own words —
  *
- * `dsh` runs `…/@deepseek-ai/dsh/lib/bin.js`; npx shims land on `cli.js`; plenty of tools ship
- * `index.js`. Naming an agent after one of those produced `bin-profile-fish` — a name that
- * identifies a file layout, not an agent — and every one of them collides with every other tool
- * shaped the same way.
+ *     refusing '…': it belongs to 'bin.js fish', this bridge drives 'dsh --profile fish'
+ *
+ * — and `-s` exited without a TUI. The user typed `dsh fish`; that is the name.
+ *
+ * ★ Whitespace is normalised BETWEEN tokens and only there. The argv the user typed is already
+ * split into `command` and `args`, so an argument that legitimately contains spaces
+ * (`--name "hello    world"`) is one element of `args` and is left exactly as it is — collapsing
+ * inside it would silently rename the agent the day someone passed a padded value.
  */
-const GENERIC_ENTRY = new Set(['bin', 'cli', 'main', 'index', 'run', 'start', 'app', 'server', 'entry']);
-
-/** Path segments that say where a file sits, never which tool it belongs to. */
-const STRUCTURAL = new Set([
-  'opt', 'usr', 'etc', 'var', 'tmp', 'home', 'users', 'root', 'local', 'share', 'tools',
-  'program files', 'program files (x86)', 'appdata', 'roaming', 'packages',
-]);
+export function agentCommandKey(command: string, args: readonly string[]): string {
+  // The COMMAND is one token in a shell, so any run of whitespace inside it is a typo and is
+  // collapsed. An ARGUMENT is one argv element: only its edges are trimmed. `--name "hello    world"`
+  // is a single element whose interior spaces are part of the value, and rewriting them would give
+  // the same launch two identities depending on how obnoxiously it was typed.
+  const commandToken = command.trim().replace(/\s+/g, ' ');
+  return [commandToken, ...args.map((argument) => argument.trim())].join(' ').trim();
+}
 
 export function deriveAgentName(binding: AgentBinding): string {
-  const parts = binding.command.split(/[\\/]/).filter((part) => part.length > 0);
-  const base = parts.pop() ?? binding.command;
-  let program = base.replace(/\.(exe|cmd|bat|js|mjs|cjs)$/i, '') || 'agent';
-  // ★ A generic entry file names a LAYOUT, not an agent: walk up to the nearest directory that
-  //   does, skipping the ones packaging tools add (`lib`, `dist`, `build`, `bin`, `src`). The walk
-  //   is bounded by the path itself, so a bare `bin.js` with nothing above it keeps its own name.
-  if (GENERIC_ENTRY.has(program.toLowerCase())) {
-    const packaging = new Set(['lib', 'dist', 'build', 'bin', 'src', 'out', 'esm', 'cjs', 'node_modules']);
-    for (let i = parts.length - 1; i >= 0; i -= 1) {
-      const candidate = parts[i]!.replace(/^@/, '');
-      if (candidate.length === 0 || packaging.has(candidate.toLowerCase())) continue;
-      // ★ Only a directory that could plausibly name a TOOL is taken. A short or structural one
-      // (`opt`, `usr`, `a`) is a filesystem path segment, not an identity — `/opt/lib/cli.js`
-      // would otherwise be announced as `opt`, which is worse than the honest `cli`.
-      if (candidate.length >= 2 && !STRUCTURAL.has(candidate.toLowerCase())) {
-        program = candidate;
-      }
-      break;
-    }
-  }
-  // ★ Args are folded in so `qwen --acp` and `qwen --other` stay apart, but they are FILTERED
-  //   first: a path-shaped arg (`node /Users/.../agent.mjs`) is not an identity, it is a location,
-  //   and letting it through produced a 48-character name made of a home directory (measured).
-  //   Flags and plain words are what actually distinguish one agent from another; the order is
-  //   kept, and the whole thing is capped.
-  const meaningful = binding.args
-    .filter((arg) => !arg.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(arg) && !arg.includes('/'))
-    .map((arg) => arg.replace(/^--?/, ''))
-    .filter((arg) => arg.length > 0);
-  const slug = meaningful
-    .join('-')
-    .replace(/[\\/:*?"<>|]/g, '-')
-    .replace(/\s+/g, '-')
-    .slice(0, 40);
-  return slug ? `${program}-${slug}` : program;
+  // ★ ONE rule, no derivation: the agent is named after the command the user typed.
+  //
+  // It used to be a slug walked back from the RESOLVED path (`dsh` → `…/lib/bin.js` → `dsh`), and
+  // that produced two identities for one launch — the bug where `-s` refused a session with
+  // "it belongs to 'bin.js fish', this bridge drives 'dsh --profile fish'". Everything downstream
+  // (the map key, the state directory, the service's agent list) hangs off this one string, so it
+  // has to be the string the user control.
+  //
+  // Readability is kept where it is safe: `agentSlug` turns this into a directory component, and
+  // every surface that shows it to a person shows the command they typed.
+  return agentCommandKey(binding.command, binding.args);
 }
+
+/** The display form of a binding: the command exactly as typed, whitespace-normalised. */
+export function deriveCommandLabel(binding: AgentBinding): string {
+  return agentCommandKey(binding.command, binding.args);
+}
+
 
 /**
  * The identity of a launch: the resolved binding plus the name everything else keys on.
@@ -149,9 +135,17 @@ export function agentIdentity(
   args: string[],
   options: { name?: string; env?: NodeJS.ProcessEnv } = {},
 ): AgentIdentity {
+  // ★ TWO things, deliberately different:
+  //   - `command` is the path to EXECUTE, so it is resolved (`dsh` → the file on PATH).
+  //   - `name` is the IDENTITY, so it comes from the command the user TYPED. Naming the agent after
+  //     the resolved path is what gave one launch two identities — a session written under `dsh`
+  //     was then refused by a bridge that had resolved it to `…/@deepseek-ai/dsh/lib/bin.js`, with
+  //     the agent's own words: "it belongs to 'bin.js fish', this bridge drives 'dsh --profile
+  //     fish'". The user typed `dsh fish`; that is the agent.
   const resolved: AgentBinding = { command: resolveCommand(command, options.env), args: [...args] };
+  const spelled: AgentBinding = { command, args: [...args] };
   const explicit = options.name?.trim();
-  return { ...resolved, name: explicit && explicit !== '' ? explicit : deriveAgentName(resolved) };
+  return { ...resolved, name: explicit && explicit !== '' ? explicit : deriveAgentName(spelled) };
 }
 
 /** Whether two identities are the same agent. */
@@ -171,7 +165,14 @@ export function sameAgent(a: AgentIdentity, b: AgentIdentity): boolean {
  * that sanitise to the same string apart instead of silently sharing a directory.
  */
 export function agentSlug(identity: AgentIdentity): string {
-  const safe = identity.name.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '') || 'agent';
+  // One dash per separator: `dsh --profile fish` must become `dsh-profile-fish`, not
+  // `dsh---profile-fish` — the doubled dashes come from replacing a space AND keeping the two that
+  // already start the flag.
+  const safe =
+    identity.name
+      .replace(/[^A-Za-z0-9._-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'agent';
   return safe.slice(0, 64);
 }
 

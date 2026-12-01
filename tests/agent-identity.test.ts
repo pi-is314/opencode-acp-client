@@ -63,65 +63,47 @@ describe('resolving the agent command', () => {
 });
 
 describe('naming the agent', () => {
-  it('prefixes the program and folds in the args', () => {
-    expect(deriveAgentName({ command: '/usr/local/bin/qwen', args: ['--acp'] })).toBe('qwen-acp');
-    expect(deriveAgentName({ command: '/usr/bin/npx', args: [] })).toBe('npx');
+  it('is the command the user typed, not a shape derived from it', () => {
+    // ★ The whole point: one launch, one name. Deriving it from the RESOLVED path gave one program
+    // two identities (`dsh` vs `…/@deepseek-ai/dsh/lib/bin.js` → `dsh` vs `bin.js`), and that is
+    // how `-s` came to refuse a session with "it belongs to 'bin.js fish', this bridge drives
+    // 'dsh --profile fish'" and exit without a TUI.
+    expect(deriveAgentName({ command: 'dsh', args: ['fish'] })).toBe('dsh fish');
+    expect(deriveAgentName({ command: 'qwen', args: ['--acp'] })).toBe('qwen --acp');
+    expect(deriveAgentName({ command: '/usr/local/bin/qwen', args: ['--acp'] })).toBe(
+      '/usr/local/bin/qwen --acp',
+    );
   });
 
-  it('does not build a name out of a path argument', () => {
-    // Measured: `node /Users/…/fake-agent.mjs` derived a 48-character name that was mostly a home
-    // directory. A path is where a program lives, not which agent it is.
-    expect(deriveAgentName({ command: '/usr/bin/node', args: ['/home/me/agent.mjs'] })).toBe('node');
-    expect(deriveAgentName({ command: '/usr/bin/npx', args: ['-y', '@scope/agent-acp'] })).toBe('npx-y');
+  it('treats a different spelling as a different agent, which is the honest answer', () => {
+    // `dsh fish` and `dsh --profile fish` mean the same thing to dsh, but nothing at the ACP layer
+    // says so, and guessing would be an agent-specific rule in a project that must not have any.
+    expect(deriveAgentName({ command: 'dsh', args: ['fish'] })).not.toBe(
+      deriveAgentName({ command: 'dsh', args: ['--profile', 'fish'] }),
+    );
+    expect(deriveAgentName({ command: 'dsh', args: ['fish'] })).not.toBe(
+      deriveAgentName({ command: '/usr/bin/dsh', args: ['fish'] }),
+    );
   });
 
-  it('drops an executable extension that says nothing about the agent', () => {
-    expect(deriveAgentName({ command: 'C:\\tools\\qwen.exe', args: [] })).toBe('qwen');
+  it('normalises whitespace between tokens and leaves a value alone', () => {
+    // Between tokens: a double space is a typo and one space is the same command.
+    expect(deriveAgentName({ command: '  dsh  ', args: ['  fish '] })).toBe('dsh fish');
+    // INSIDE an argument: that argument is one argv element, and its interior spaces are part of
+    // the value. Collapsing them would rename the agent the day someone padded a value.
+    expect(deriveAgentName({ command: 'qwen', args: ['--name', 'hello    world'] })).toBe(
+      'qwen --name hello    world',
+    );
   });
 
-  it('walks up past a generic entry file to the package that owns it', () => {
-    // ★ Measured on the owner's machine: `oc-acp-client -- dsh --profile fish` announced a bridge
-    // for `bin-profile-fish`, because dsh's entry point is `…/@deepseek-ai/dsh/lib/bin.js` and the
-    // name was taken from the FILE. "bin" identifies a file layout, not an agent — and every tool
-    // shaped that way (`cli.js`, `index.js`, `main.js`) would have collided on the same names.
-    expect(
-      deriveAgentName({
-        command: '/Users/x/.nvm/versions/node/v24/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
-        args: ['--profile', 'fish'],
-      }),
-    ).toBe('dsh-profile-fish');
-    expect(deriveAgentName({ command: '/opt/tool/lib/index.js', args: ['--acp'] })).toBe('tool-acp');
-    expect(deriveAgentName({ command: '/opt/tool/dist/cli.mjs', args: [] })).toBe('tool');
-    // The scope prefix is packaging, not a name.
-    expect(deriveAgentName({ command: '/opt/node_modules/@scope/app/bin/main.js', args: [] })).toBe('app');
-  });
-
-  it('keeps a bare generic name when there is nothing above it', () => {
-    // A relative `bin.js` has no directory to fall back to; inventing one would be worse than
-    // keeping the honest (if uninformative) name the user typed.
-    expect(deriveAgentName({ command: 'bin.js', args: [] })).toBe('bin');
-    expect(deriveAgentName({ command: '/opt/lib/cli.js', args: [] })).toBe('cli');
-  });
-
-  it('produces a name a directory can hold', () => {
-    const name = deriveAgentName({
-      command: '/bin/agent',
-      args: ['--url', 'http://x/y', 'a b'],
-    });
-    expect(name).not.toMatch(/[\\/:*?"<>|]/);
-  });
-
-  it('prefers an explicit name, which is how a wrapper and its target are declared one agent', () => {
-    const named = agentIdentity('/bin/echo', ['--acp'], { name: 'qwen' });
-    expect(named.name).toBe('qwen');
-    const other = agentIdentity('/other/npx', ['qwen', '--acp'], { name: 'qwen' });
-    // No string normalisation could conclude these are the same; `--name` is the user saying so.
-    expect(other.name).toBe(named.name);
-  });
-
-  it('sanitises a slug for the state directory without losing the name', () => {
-    const identity = agentIdentity('/bin/echo', [], { name: 'my agent/one' });
-    expect(identity.name).toBe('my agent/one');
-    expect(agentSlug(identity)).toBe('my-agent-one');
+  it('keeps a directory-safe slug beside the name', () => {
+    const slugOf = (command: string, args: string[]): string =>
+      agentSlug(agentIdentity(command, args, { env: {} }));
+    expect(slugOf('dsh', ['fish'])).toBe('dsh-fish');
+    expect(slugOf('dsh', ['--profile', 'fish'])).toBe('dsh-profile-fish');
+    expect(slugOf('/usr/bin/dsh', ['fish'])).toBe('usr-bin-dsh-fish');
+    // One dash per separator, never a run of them.
+    expect(slugOf('qwen', ['--acp'])).toBe('qwen-acp');
+    expect(slugOf('qwen', ['--acp'])).not.toContain('--');
   });
 });

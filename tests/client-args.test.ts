@@ -392,7 +392,9 @@ describe('TUI state isolation from a native opencode install', () => {
     try {
       expect(() =>
         resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/launch-agent', args: [] }),
-      ).toThrow(/belongs to 'other-agent acp'/);
+        // ★ The label is the command as recorded, not its basename: two spellings of one program
+        // must not be two agents, so nothing here reduces a path to its last segment.
+      ).toThrow(/belongs to '\/usr\/bin\/other-agent acp'/);
       // The owner may resume it; the id resolves to the agent's own id.
       expect(
         resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/other-agent', args: ['acp'] }),

@@ -1152,15 +1152,15 @@ describe('resuming on an agent that advertises session/resume', () => {
     // the command they typed after `--`, the only part they can act on. The label is the
     // binding's basename plus its arguments (`dsh --profile acp`), which is what this test's
     // agent is: `node <path>/fake-acp-agent.mjs`.
-    // The binding is the whole command as it was launched — `agentBindingLabel` takes the
-    // command's BASENAME and the arguments verbatim, and the notice prints that.
+    // The binding is the whole command as it was launched — `agentBindingLabel` is the command
+    // plus its arguments, verbatim. It is NOT reduced to a basename any more: one program spelled
+    // two ways must not become two agents, which is the bug that made `-s` refuse its own session.
     //
-    // ★ Derived, not hard-coded. This suite starts the bridge with `process.execPath`, whose
-    // basename is `node` on macOS/Linux and `node.exe` on Windows — and a literal `"node …"`
-    // passed here for exactly as long as CI happened to run on Linux. The assertion is the whole
-    // sentence, built from the same rule the bridge applies, so a change to either half still
-    // fails here.
-    const launched = basename(process.execPath);
+    // ★ Derived, not hard-coded: this suite starts the bridge with `process.execPath`, which is an
+    // absolute path on every platform, and a literal `"node …"` would only pass where that path
+    // happens to be `node`. The assertion is the whole sentence, built from the same rule the
+    // bridge applies, so a change to either half still fails here.
+    const launched = process.execPath;
     const expected =
       `Resumed without showing history: this agent "${launched} ${FAKE_AGENT}" ` +
       'has no session/load capability';
@@ -4209,176 +4209,6 @@ describe('the session map file', () => {
 });
 
 
-describe('titled sessions discovered from stable ACP session/list', () => {
-  it('does not adopt a titled agent session the map has never paired', async () => {
-    // The list is still REQUESTED — a resumed session needs it to find its agent id — but
-    // nothing is adopted: every launch used to re-import the agent's own sessions as
-    // `ses_acp_…` ghosts, so a restore showed tabs nobody opened.
-    const url = await start('rich-turn', {
-      FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-      FAKE_ACP_CAPS_LOAD_SESSION: '1',
-    });
-    // ★ Wait for the thing being asserted about, not for a duration. A fixed 400 ms is a guess
-    // about how long `session/list` takes, and on a loaded machine it loses — this pair of tests
-    // failed intermittently for exactly that reason. What we need is for the discovery to have RUN,
-    // which is visible as the agent's own title appearing in its list; the assertion is that it
-    // never reaches `GET /api/session` under an alias.
-    // ★ Wait for `session/list` to have RUN, not for the absence of something. The previous version
-    // asked "is the ghost absent?" and answered yes immediately when the list was still empty — so
-    // the test passed without having observed anything, and failed only when it happened to check
-    // after the import (intermittently, on a loaded machine). That is a false green, which is worse
-    // than a flaky red.
-    //
-    // What is observable: the bridge logs the import ONLY when it imported something, so a quiet log
-    // proves nothing. The list is the signal — startup pre-creates a record, and discovery happens
-    // afterwards — so wait until the list is non-empty, then assert on it after a settled read.
-    const listed = await waitForCondition(async () => {
-      const body = (await (await fetch(`${url}/api/session`)).json()) as {
-        data: Array<{ id: string; title?: string; acpSessionId?: string }>;
-      };
-      return body.data.length > 0 ? body : undefined;
-    }, 5_000);
-    expect(listed, 'the session list never became observable').toBeDefined();
-    // Re-read AFTER the wait so the assertion sees the state discovery left behind; `listed` is only
-    // the proof that discovery had something to leave behind.
-    const settled = (await (await fetch(`${url}/api/session`)).json()) as {
-      data: Array<{ id: string; title?: string; acpSessionId?: string }>;
-    };
-    // The title is the fixture's own: `session/list` offered it with that name, and the
-    // bridge used to adopt it under a `ses_acp_…` alias.
-    expect(settled.data.find((session) => session.title === 'Imported old conversation')).toBeUndefined();
-  });
-
-  it('preserves ACP session/list updatedAt on GET /api/session', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-list-time-'));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    const acpUpdatedAt = '2026-01-15T10:00:00Z';
-    writeFileSync(
-      mapPath,
-      JSON.stringify({
-        ses_old_listed: {
-          acpSessionId: 'listed-agent-session-1',
-          directory: process.cwd(),
-          title: 'Imported old conversation',
-          updatedAt: Date.parse('2026-01-10T08:00:00Z'),
-          createdAt: Date.parse('2026-01-09T08:00:00Z'),
-        },
-      }),
-      'utf8',
-    );
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      const url = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-        FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
-      });
-      const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const row = listed.data.find((session) => session.id === 'ses_old_listed');
-      expect(row).toBeDefined();
-      expect(row!.time.updated).toBe(Date.parse(acpUpdatedAt));
-      expect(row!.time.created).toBe(Date.parse('2026-01-09T08:00:00Z'));
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  });
-
-  it('falls back to SessionMap timestamps when ACP session/list omits or sends invalid updatedAt', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-list-fallback-time-'));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    const mapCreated = Date.parse('2026-02-01T09:00:00Z');
-    const mapUpdated = Date.parse('2026-02-03T14:30:00Z');
-    writeFileSync(
-      mapPath,
-      JSON.stringify({
-        ses_map_dated: {
-          acpSessionId: 'listed-agent-session-1',
-          directory: process.cwd(),
-          title: 'Imported old conversation',
-          createdAt: mapCreated,
-          updatedAt: mapUpdated,
-        },
-      }),
-      'utf8',
-    );
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      const urlInvalid = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-        FAKE_ACP_LIST_UPDATED_AT: 'not-a-date',
-      });
-      const listedInvalid = (await (await fetch(`${urlInvalid}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const rowInvalid = listedInvalid.data.find((session) => session.id === 'ses_map_dated');
-      expect(rowInvalid).toBeDefined();
-      expect(rowInvalid!.time.created).toBe(mapCreated);
-      expect(rowInvalid!.time.updated).toBe(mapUpdated);
-
-      const urlOmitted = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-      });
-      const listedOmitted = (await (await fetch(`${urlOmitted}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const rowOmitted = listedOmitted.data.find((session) => session.id === 'ses_map_dated');
-      expect(rowOmitted).toBeDefined();
-      expect(rowOmitted!.time.created).toBe(mapCreated);
-      expect(rowOmitted!.time.updated).toBe(mapUpdated);
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  });
-
-  it('clamps created to updated when ACP updatedAt is earlier than SessionMap createdAt', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-list-clamp-time-'));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    const acpUpdatedAt = '2026-01-05T10:00:00Z';
-    writeFileSync(
-      mapPath,
-      JSON.stringify({
-        ses_clamped: {
-          acpSessionId: 'listed-agent-session-1',
-          directory: process.cwd(),
-          title: 'Imported old conversation',
-          createdAt: Date.parse('2026-02-01T09:00:00Z'),
-          updatedAt: Date.parse('2026-02-03T14:30:00Z'),
-        },
-      }),
-      'utf8',
-    );
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      const url = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-        FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
-      });
-      const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const row = listed.data.find((session) => session.id === 'ses_clamped');
-      expect(row).toBeDefined();
-      expect(row!.time.updated).toBe(Date.parse(acpUpdatedAt));
-      expect(row!.time.created).toBe(Date.parse(acpUpdatedAt));
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  });
-});
 
 describe('remembered session timestamps on adoption and resume', () => {
   it('preserves SessionMap createdAt and updatedAt on GET /api/session/:id adoption and pre-created resume', async () => {
