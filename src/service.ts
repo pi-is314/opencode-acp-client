@@ -18,7 +18,7 @@ import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.j
  *
  *   - **owns the children it started** (`daemon` per agent, and the web-UI helper), so a clean stop
  *     is one SIGTERM to it and a SIGKILL cannot orphan anything: the children die with it;
- *   - **is the only thing that writes `<root>/service.json`**, so "is there a supervisor" is one
+ *   - **is the only thing that writes `<root>/service.json`**, so "is there a service" is one
  *     file read rather than a `ps` parse;
  *   - **holds the credential the web UI shares** (see `web-password.ts`), which is what lets the
  *     browser page and this machine's other clients agree on one door.
@@ -70,7 +70,7 @@ export interface ServiceEntry {
   file: string;
 }
 
-/** The supervisor's state directory; `OPENCODE_ACP_CLIENT_STATE` relocates it for tests. */
+/** The service's state directory; `OPENCODE_ACP_CLIENT_STATE` relocates it for tests. */
 export function serviceDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env['OPENCODE_ACP_CLIENT_STATE'];
   return override && override.trim() !== ''
@@ -85,7 +85,7 @@ export function servicePath(env: NodeJS.ProcessEnv = process.env): string {
 /**
  * The running service, or `undefined`.
  *
- * ★ A record whose pid is gone is removed rather than reported: the supervisor is a single long
+ * ★ A record whose pid is gone is removed rather than reported: the service is a single long
  * lived process and its file is the only trace of it, so a stale file is exactly the "it died
  * without cleaning up" signal. Anything reading this can therefore trust a non-undefined answer.
  */
@@ -108,14 +108,14 @@ export function findService(env: NodeJS.ProcessEnv = process.env): ServiceEntry 
   return { record, alive: true, file };
 }
 
-/** Write the record for THIS process. Called once by the supervisor after it is listening. */
+/** Write the record for THIS process. Called once by the service after it is listening. */
 export function registerService(
   record: Omit<ServiceRecord, 'pid'>,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   const directory = serviceDir(env);
   mkdirSync(directory, { recursive: true });
-  // ★ 0600: this file carries the web password in the clear. It is a token the supervisor itself
+  // ★ 0600: this file carries the web password in the clear. It is a token the service itself
   // minted (not the user's `--web-password`), but anyone who can read it can open the page — and
   // `~/.opencode-acp-client` may well be group- or world-readable. Windows ignores the mode, which
   // is why the docs say the protection is a Unix one.
@@ -124,7 +124,7 @@ export function registerService(
   });
 }
 
-/** Remove the record — only if it is ours, so a second supervisor cannot delete the first. */
+/** Remove the record — only if it is ours, so a second service cannot delete the first. */
 export function unregisterService(env: NodeJS.ProcessEnv = process.env): void {
   const file = servicePath(env);
   try {
@@ -140,7 +140,7 @@ export function unregisterService(env: NodeJS.ProcessEnv = process.env): void {
   }
 }
 
-/** One agent a supervisor is driving. */
+/** One agent a service is driving. */
 export interface ManagedDaemon {
   identity: AgentIdentity;
   /** The HTTP port the daemon listens on. */
@@ -148,7 +148,7 @@ export interface ManagedDaemon {
   /** The directory it was started for — a session's workspace. */
   directory: string;
   child?: ChildProcess;
-  /** The supervisor's own endpoint file for this agent, once it is listening. */
+  /** The service's own endpoint file for this agent, once it is listening. */
   endpoint?: string;
   startedAt: number;
 }
@@ -156,7 +156,7 @@ export interface ManagedDaemon {
 /**
  * Where a daemon advertises itself so a client can attach without guessing a port.
  *
- * One file per agent, named by the agent's slug, inside the supervisor's directory. A client that
+ * One file per agent, named by the agent's slug, inside the service's directory. A client that
  * wants "the daemon for this agent" reads this instead of parsing `ps` output, which is the one
  * lookup that works the same way on three platforms.
  */
@@ -197,9 +197,9 @@ export function readAgentEndpoint(
 }
 
 /**
- * Ask the supervisor to make sure an agent is running, and answer where it is.
+ * Ask the service to make sure an agent is running, and answer where it is.
  *
- * The negotiation is a plain HTTP POST to the supervisor's own port: the supervisor owns ports and
+ * The negotiation is a plain HTTP POST to the service's own port: the service owns ports and
  * child lifetimes, so it — not the client — decides whether this is a new daemon or an existing
  * one. Doing that in a shared file instead would mean two clients racing to start the same agent.
  */
@@ -236,7 +236,7 @@ export async function requestAgent(
 }
 
 /**
- * Ask the supervisor to make sure the web-UI helper is running, and answer where it is.
+ * Ask the service to make sure the web-UI helper is running, and answer where it is.
  *
  * ★ Lazy on purpose. The helper is a second `opencode serve` (~150 MB measured) and most runs never
  * open a browser; starting it with every daemon would pay for a feature nobody used. The first
@@ -258,7 +258,7 @@ export async function requestWebHelper(
   });
   if (!response.ok) {
     throw new Error(
-      `the supervisor could not start the web-UI helper (${response.status}): ${(await response.text()).slice(0, 200)}`,
+      `the service could not start the web-UI helper (${response.status}): ${(await response.text()).slice(0, 200)}`,
     );
   }
   return (await response.json()) as { host: string; port: number };
@@ -270,7 +270,7 @@ export function identityFor(command: string, args: string[], name?: string): Age
 }
 
 /**
- * Whether a path exists and is a file — used by the supervisor before spawning a program it was
+ * Whether a path exists and is a file — used by the service before spawning a program it was
  * handed over HTTP, so a bad request fails cleanly instead of producing a `spawn ENOENT` in a
  * child that has already been recorded.
  */

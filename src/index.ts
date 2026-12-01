@@ -660,10 +660,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         // and the flag it used to be spelled with — `--bridge-port` — keeps working as an alias with
         // a warning. Renaming outright would break every script and systemd unit that pins a port;
         // keeping both silently would leave two names for one thing in the docs forever.
-        // ★ `daemon` used to be `serve` under an internal name, for the service to spawn one bridge
-        // at a time. The service no longer spawns anything — it builds each `BridgeServer` in its
-        // own process — so the word had no caller left, and opencode has neither it nor
-        // `supervisor`. Both are gone; `serve` is the only spelling.
+        // ★ `serve` is the only spelling. opencode has no `daemon` and no `supervisor`, and neither
+        // do we: the service builds each `BridgeServer` in its own process, so there is nothing for
+        // a per-agent child command to do.
         if (arg === 'serve') {
           serveCommand = true;
           // ★ This IS the first bare word, and saying so is what lets the directory argument
@@ -798,9 +797,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       stdinLease = true;
       continue;
     }
-    // ★ `serve --service` — opencode's spelling (its service command is built as
-    //   `serve --service`). It replaces our old internal `supervisor` subcommand, which described a
-    //   design where the parent spawned a child per agent; nothing spawns children now.
+    // ★ `serve --service` — opencode's own spelling: its service command is built as
+    //   `[...selfCommand(), "serve", "--service"]` (`packages/cli/src/services/service-config.ts`).
     if (arg === '--service') {
       serviceMode = true;
       continue;
@@ -2175,9 +2173,9 @@ function signalOne(pid: number): void {
 }
 
 /**
- * The agents the running supervisor is driving, from the endpoint files it writes.
+ * The agents the running service is driving, from the endpoint files it writes.
  *
- * Reading the files rather than asking the supervisor keeps `ps` usable when the supervisor is being
+ * Reading the files rather than asking the service keeps a listing usable when the service is being
  * restarted, and costs one directory listing.
  */
 function readSupervisedAgents(): string[] {
@@ -2433,7 +2431,7 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
 /**
  * Get a daemon for this agent from the service, then start the TUI against it.
  *
- * The supervisor owns the daemon, so this process can exit whenever the user closes the TUI and the
+ * The service owns the bridge, so this process can exit whenever the user closes the TUI and the
  * desktop or the browser keeps working. The TUI is started exactly as before — same environment,
  * same state roots — with one difference: the URL is the daemon's.
  *
@@ -2457,10 +2455,10 @@ async function attachThroughService(
   const service = await ensureService({
     version: PACKAGE_VERSION,
     // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
-    // the TUI starts, everything works, and nobody knows the previous supervisor was replaced.
+    // the TUI starts, everything works, and nobody knows the previous service was replaced.
     onLog: (line) => {
       // Only what the user needs to see: a restart they did not ask for, and an upgrade that stopped
-      // bridges from an older build. Everything else is the supervisor's own log.
+      // bridges from an older build. Everything else is the service's own log.
       if (line.includes('restarting') || line.includes('->') || line.startsWith('[upgrade]')) {
         process.stderr.write(`  ${line.replace('[service] ', '')}\n`);
       }
@@ -2557,7 +2555,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   });
 
   const args = parseArgs(process.argv.slice(2));
-  // Set when a supervisor already owns the bridge for this agent: skip starting one here, and
+  // Set when the service already owns the bridge for this agent: skip starting one here, and
   // point the TUI at the daemon's URL.
   const attachedUrl = options.attachTo;
 
@@ -2721,7 +2719,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     ? `${clientVersion.major}.${clientVersion.minor}.${clientVersion.patch}`
     : undefined;
   // ★ `oc-acp-client -- <agent>` with no explicit port no longer starts a bridge inside this
-  // process: it asks the supervisor for one and points the TUI at it. That is what lets the desktop
+  // process: it asks the service for one and points the TUI at it. That is what lets the desktop
   // and the browser stay connected after the terminal closes — the daemon is not this process's
   // child, so this process exiting says nothing about it.
   //
@@ -2733,10 +2731,10 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   );
   // A `--bridge-port` launch is already `server-only` (`launch` is false for it), so `args.launch`
   // alone is the question "does the user want a TUI"; if they do, the bridge belongs to the
-  // supervisor unless they pointed us at one.
+  // service unless they pointed us at one.
   // ★ `attachedUrl` is the re-entry guard: `main()` calls itself with the daemon's URL, and the
   //   argv it re-parses still looks exactly like "start a TUI for this agent". Without this the
-  //   second pass asked the supervisor again — measured as the same daemon announced three times.
+  //   second pass asked the service again — measured as the same daemon announced three times.
   // ★ With `--standalone` the bridge IS this process, so the TUI exiting takes it down — which is
   // what the flag promises and what a user who asked for a private bridge expects. Nothing else is
   // needed: this process already owns the TUI child and its own lifetime.
@@ -2744,7 +2742,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     log('[bridge] --standalone: this process owns the bridge; it ends when the TUI does');
   }
 
-  // ★ `-s` / `-c` reach the supervisor like any other launch, and the reason is simple: the
+  // ★ `-s` / `-c` reach the service like any other launch, and the reason is simple: the
   // launcher has ALREADY backfilled `agentCommand` from the session map by this point (see the
   // `-s`/`-c` block above). Nothing extra is needed to know the agent — only the SESSION it should
   // attach, which used to travel nowhere and left `-c` starting an empty bridge in this process.
@@ -2761,7 +2759,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     !args.noService &&
     !alreadyAttached &&
     !attachedUrl &&
-    // ★ `--standalone` is the explicit opposite of "use the supervisor's daemon". Routing it there
+    // ★ `--standalone` is the explicit opposite of "use the service's daemon". Routing it there
     // would silently ignore the flag — the same class of mistake as dropping it.
     !args.standalone
   ) {
@@ -2780,8 +2778,8 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     resumeVisibleSessionId: args.session,
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
     webProxy: args.webProxy,
-    // ★ A daemon does not run the helper — the supervisor owns it — so it asks on first use. The
-    //   flag turns the page ON; where its bytes come from is the supervisor's answer.
+    // ★ A daemon does not run the helper — the service owns it — so it asks on first use. The
+    //   flag turns the page ON; where its bytes come from is the service's answer.
     ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
       ? {
           webProxyResolver: async (): Promise<string | undefined> => {
@@ -2807,7 +2805,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     onLog: log,
   });
 
-  // ★ When a supervisor already runs this agent's bridge, this process starts no server at all:
+  // ★ When a service already runs this agent's bridge, this process starts no server at all:
   //   it only launches the TUI. `server` stays unlistened, and the shutdown path tolerates that —
   //   that is what makes closing the terminal leave the daemon (and the desktop, and the browser)
   //   completely untouched.
@@ -2837,9 +2835,9 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     agentArgs: args.agentArgs ?? [],
     url,
     version: productVersion(),
-    // ★ `--supervisor-port` is present exactly when a supervisor started us (the supervisor passes
-    // it down). That is what makes this bridge the supervisor's to stop — a `serve` or
-    // `--standalone` run must not be stopped by a supervisor that starts later.
+    // ★ `--service-port` is present exactly when the service started us (it passes the flag
+    // down). That is what makes this bridge the service's to stop — a `serve` or `--standalone`
+    // run must not be stopped by a service that starts later.
     ...(args.servicePort !== undefined && !args.noService ? { supervised: true } : {}),
   });
 

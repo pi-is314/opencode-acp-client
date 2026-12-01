@@ -239,7 +239,7 @@ export interface BridgeServerOptions {
    *
    * ★ Lazy because the helper is a second `opencode serve` (~150 MB measured) and most runs never
    * open a browser. The first `GET /` is the signal that somebody wants the page; nothing pays for
-   * it before that. The daemon does not start the helper itself — the supervisor owns it — so this
+   * it before that. The daemon does not start the helper itself — the service owns it — so this
    * is a resolver rather than a URL, keeping the whole feature "ask the parent".
    */
   webProxyResolver?: () => Promise<string | undefined>;
@@ -352,7 +352,7 @@ export class BridgeServer {
 
   /**
    * The helper's base URL once resolved. `undefined` = not asked yet; `null` = asked and unavailable
-   * (so a broken helper does not cost a supervisor round trip on every asset).
+   * (so a broken helper does not cost a service round trip on every asset).
    */
   private resolvedWebProxy: string | null | undefined;
 
@@ -1516,7 +1516,7 @@ export class BridgeServer {
     // answer the shaped empty envelope the clients expect. The web UI's page and assets are the
     // only things taken from elsewhere, and they live outside `/api/`. See docs/WEB-UI.md.
     // ★ Either half of the web-UI configuration turns the page on: a URL someone named, or a
-    //   resolver that will ask the supervisor for one on first use. Checking only the URL made a
+    //   resolver that will ask the service for one on first use. Checking only the URL made a
     //   daemon answer `404` for the page while its resolver sat unused (measured).
     if (!path.startsWith('/api/') && (this.options.webProxy || this.options.webProxyResolver)) {
       await this.serveWebUi(req, res, method, path);
@@ -1549,7 +1549,7 @@ export class BridgeServer {
     path: string,
   ): Promise<void> {
     // Resolve once and remember: a page load is dozens of asset requests, and asking the
-    // supervisor each time would be a round trip per file for an answer that only changes when the
+    // service each time would be a round trip per file for an answer that only changes when the
     // helper dies — and then the fetch fails and the next request resolves again.
     if (this.resolvedWebProxy === undefined && this.options.webProxyResolver) {
       try {

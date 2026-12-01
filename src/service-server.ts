@@ -346,7 +346,7 @@ export class Service {
     // the CLI injects for ITS managed service, not for us — could change it. A desktop or a browser
     // is worse off still.
     //
-    // So a supervisor restart must bring the daemon back on the same port. `previousPort` is read
+    // So a service restart must bring the bridge back on the same port. `previousPort` is read
     // from the record the last run left behind; `freePort()` is the fallback when it is taken.
     const port = (await reusablePort(endpointFile)) ?? (await freePort());
     mkdirSync(dirname(endpointFile), { recursive: true });
@@ -436,9 +436,9 @@ export class Service {
     if (this.#helper && isAlive(this.#helper.child.pid ?? 0)) {
       return { host: this.options.host, port: this.#helper.port };
     }
-    // ★ Resolve it here rather than requiring a flag: the supervisor already lives in the same
+    // ★ Resolve it here rather than requiring a flag: the service already lives in the same
     //   install, and `resolveOpenCodeBinary` is the single place that answers "which opencode is
-    //   this". A user who starts the supervisor by hand must not get a web UI that cannot find the
+    //   this". A user who starts the service by hand must not get a web UI that cannot find the
     //   binary that is plainly on their PATH (measured: exactly that 500).
     const binary = this.options.opencodeBinary ?? resolveOpenCodeBinary().path;
     if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
@@ -499,7 +499,7 @@ export class Service {
   }
 
   /**
-   * Stop everything this supervisor started.
+   * Stop every bridge this service started.
    *
    * ★ SIGTERM, then a bounded wait, then SIGKILL — the same shape as the bridge's own agent
    * handling. A daemon gets the chance to close its agent; if it does not, the agent would linger
@@ -579,9 +579,9 @@ export class Service {
 }
 
 /**
- * Find the running supervisor or start one, then return its record.
+ * Find the running service or start one, then return its record.
  *
- * ★ The supervisor is spawned detached with its own stdio, so the terminal that triggered it can
+ * ★ The service is spawned detached with its own stdio, so the terminal that triggered it can
  * close without taking it down — that is the whole reason it exists. Its readiness is confirmed by
  * the record file appearing, not by the spawn call returning.
  */
@@ -595,12 +595,12 @@ export async function ensureService(options: {
   const { findService } = await import('./service.js');
   const running = findService();
   if (running) {
-    // ★ A package upgrade replaces the code on disk; the supervisor already running is still the
+    // ★ A package upgrade replaces the code on disk; the service already running is still the
     // old one, and every daemon it starts inherits that. Silently keeping it means a user upgrades,
     // sees no change, and cannot tell why — so a version mismatch restarts the tree.
     //
     // The shutdown is the ordinary one (SIGTERM, children get it, the endpoint files are removed),
-    // and it is awaited: two supervisors fighting over the same agents is a worse failure than a
+    // and it is awaited: two services fighting over the same agents is a worse failure than a
     // slow restart.
     if (running.record.version !== options.version) {
       options.onLog?.(`[service] ${running.record.version} -> ${options.version}; restarting`);
@@ -613,9 +613,7 @@ export async function ensureService(options: {
   const port = await freePort();
   // ★ `serve --service`, which is opencode's own spelling for exactly this: its service
   //   configuration builds the command as `[...selfCommand(), "serve", "--service"]`
-  //   (`packages/cli/src/services/service-config.ts`). It has no `supervisor` subcommand, and neither
-  //   do we any more — that word described a design where the parent spawned a child per agent, and
-  //   nothing spawns children now.
+  //   (`packages/cli/src/services/service-config.ts`).
   const child = spawn(
     process.execPath,
     [
@@ -640,9 +638,9 @@ export async function ensureService(options: {
 }
 
 /**
- * Stop a running supervisor and wait for it to be gone.
+ * Stop a running service and wait for it to be gone.
  *
- * ★ SIGTERM and wait, because the supervisor's own shutdown is what disposes the daemons' agents
+ * ★ SIGTERM and wait, because the service's own shutdown is what disposes each agent's connection
  * and removes their endpoint files. Killing it outright would leave both behind, which is the
  * orphan-holds-the-workspace-lock failure this project has already paid for three times.
  *
@@ -681,7 +679,7 @@ export async function stopService(
  * Stop bridges recorded by a DIFFERENT version of this package.
  *
  * ★ Their records are the only evidence: a bridge from 0.3.0 registered itself, and a plain
- * `--bridge-port` run is indistinguishable from a supervisor's daemon in the process table. The
+ * `--bridge-port` run is indistinguishable from a service-hosted bridge in the process table. The
  * registry already carries the version for exactly this question — it was written down as "for
  * spotting entries from an older install" and nothing had used it yet.
  *
