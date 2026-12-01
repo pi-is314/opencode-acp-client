@@ -1201,7 +1201,7 @@ export function printHelp(): void {
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
         ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
-        ['--standalone', 'Run with a private bridge in this process, instead of the supervisor\'s'],
+        ['--standalone', 'Run with a private bridge in this process, instead of the background service'],
         ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
         ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
         ['--version, -v', "Show this package's version"],
@@ -1219,8 +1219,8 @@ export function printHelp(): void {
         // read as "the sessions it started".
         ['session list', 'History: conversations this tool remembers, newest first'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
-        ['service <a>', 'start | stop | status the background supervisor that owns the daemons'],
-        ['pair', 'Print the supervisor password and a tokenised link for each running agent'],
+        ['service <a>', 'start | stop | status the background server (opencode\'s wording: Manage the background server)'],
+        ['pair', 'Print the service password and a tokenised link for each running agent'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
@@ -1943,44 +1943,48 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   if (!action) {
     throw new Error('service needs an action: start, stop, or status');
   }
+  // ★★ The output contract is opencode's, and it is deliberately small:
+  //
+  //     service start   -> the URL, one line
+  //     service status  -> the URL, one line; `stopped` when nothing runs
+  //     service stop    -> nothing
+  //
+  // Measured against the real binary: `opencode service status` prints `http://127.0.0.1:49374` or
+  // the single word `stopped`, `start` prints the URL, and `stop` prints nothing at all. Nobody
+  // parsing that output has to know what a "supervisor" is, because it never says the word.
+  //
+  // ★ The one addition is the agent list under `status`, and it is not decoration: OUR service
+  // serves several agents on several ports, so "which agents, where" is a question opencode's
+  // single background server never has to answer. Without this list the only ways to find out are
+  // `pair` (which hands out a password and tokens to answer a question nobody asked it) or reading
+  // `service.json` by hand — and `ps` shows one pid for every agent, so the process table cannot
+  // tell them apart either. It sits BELOW the first line so `service status | head -1` still
+  // behaves exactly like opencode's.
   if (action === 'start') {
     const record = await ensureService({
       version: PACKAGE_VERSION,
-      onLog: (line) => process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`),
+      onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
       ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     });
-    process.stdout.write(`  service ${record.pid} listening on ${record.url}\n`);
+    process.stdout.write(`${record.url}\n`);
     return;
   }
   const running = findService();
   if (action === 'stop') {
-    if (!running) {
-      process.stdout.write('  no supervisor is running\n');
-      return;
-    }
+    if (!running) return;
     await stopService(running.record, 'service stop');
-    process.stdout.write(`  supervisor ${running.record.pid} stopped\n`);
     return;
   }
   // status
   if (!running) {
-    process.stdout.write('  no supervisor is running\n');
+    process.stdout.write('stopped\n');
     process.exitCode = 1;
     return;
   }
-  // ★ `status` is where a person answers "what is this background service serving, and where".
-  // That is the whole of what `ps` used to show — with one daemon per agent, the service IS the
-  // agent list — so the answer belongs here rather than in a command opencode does not have.
-  const record = running.record;
-  process.stdout.write(`  service ${record.pid}  ${record.url}  (${record.version})\n`);
-  const endpoints = readSupervisedEndpoints();
-  if (endpoints.length === 0) {
-    process.stdout.write('  no agents yet; one starts with the first client\n');
-    return;
-  }
-  for (const endpoint of endpoints) {
+  process.stdout.write(`${running.record.url}\n`);
+  for (const endpoint of readSupervisedEndpoints()) {
     process.stdout.write(
-      `  agent ${endpoint.agent}  pid ${endpoint.pid}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
+      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  (pid ${endpoint.pid})  ${endpoint.directory}\n`,
     );
   }
 }
@@ -2040,11 +2044,11 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   const { findService } = await import('./service.js');
   const running = findService();
   if (!running) {
-    throw new Error('no supervisor is running; start one with `oc-acp-client service start`');
+    throw new Error('no service is running; start one with `oc-acp-client service start`');
   }
   const password = running.record.password;
   if (!password) {
-    throw new Error('the running supervisor has no web password; restart it to generate one');
+    throw new Error('the running service has no web password; restart it to generate one');
   }
   const token = Buffer.from(`opencode:${password}`).toString('base64');
   const wanted = args.agentCommand
@@ -2084,7 +2088,7 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
   const { findService } = await import('./service.js');
   const running = findService();
   if (running && running.record.pid !== process.pid) {
-    process.stdout.write(`  a supervisor is already running (pid ${running.record.pid})\n`);
+    process.stdout.write(`  a service is already running (pid ${running.record.pid})\n`);
     return;
   }
   const password =
@@ -2110,7 +2114,7 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
     onLog: (line) => process.stdout.write(`${line}\n`),
   });
   const address = await supervisor.listen();
-  process.stdout.write(`  supervisor ready: http://${address.host}:${address.port} (pid ${process.pid})\n`);
+  process.stdout.write(`  service ready: http://${address.host}:${address.port} (pid ${process.pid})\n`);
 
   const stop = (reason: string): void => {
     void supervisor.shutdown(reason).then(() => process.exit(0));
@@ -2450,7 +2454,7 @@ async function attachThroughService(
       // Only what the user needs to see: a restart they did not ask for, and an upgrade that stopped
       // bridges from an older build. Everything else is the supervisor's own log.
       if (line.includes('restarting') || line.includes('->') || line.startsWith('[upgrade]')) {
-        process.stderr.write(`  ${line.replace('[supervisor] ', '')}\n`);
+        process.stderr.write(`  ${line.replace('[service] ', '')}\n`);
       }
     },
     ...(password ? { webPassword: password } : {}),
@@ -2532,6 +2536,18 @@ async function probeExistingBridge(url: string): Promise<{ version?: string }> {
 }
 
 async function main(options: { attachTo?: string } = {}): Promise<void> {
+  // ★ A closed stdout is normal, not an error: `service status | head -1` (the spelling that gives
+  // the URL and nothing else, exactly like opencode) closes the pipe after one line, and the next
+  // write throws EPIPE — which took the whole process down with a stack trace. `status` prints one
+  // line per agent now, so the situation is easy to reach. opencode never hits it because its
+  // output fits in the pipe buffer; "it cannot happen upstream" is not a reason to crash here.
+  //
+  // The work still finishes; only writing to a reader that went away is dropped.
+  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE') process.exit(0);
+    throw error;
+  });
+
   const args = parseArgs(process.argv.slice(2));
   // Set when a supervisor already owns the bridge for this agent: skip starting one here, and
   // point the TUI at the daemon's URL.

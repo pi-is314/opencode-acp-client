@@ -230,7 +230,7 @@ export async function requestAgent(
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
-    throw new Error(`the supervisor answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
+    throw new Error(`the service answered ${response.status}: ${(await response.text()).slice(0, 200)}`);
   }
   return (await response.json()) as AgentEndpoint;
 }

@@ -630,7 +630,7 @@ export async function ensureService(options: {
     if (maybe) return maybe.record;
     await new Promise((done) => setTimeout(done, 200));
   }
-  throw new Error('the supervisor did not come up; run `oc-acp-client supervisor` to see why');
+  throw new Error('the service did not come up; run `oc-acp-client service start` to see why');
 }
 
 /**
@@ -668,7 +668,7 @@ export async function stopService(
     if (!isAlive(record.pid)) return;
     await new Promise((done) => setTimeout(done, 150));
   }
-  throw new Error(`the supervisor (pid ${record.pid}) did not stop for "${reason}"`);
+  throw new Error(`the service (pid ${record.pid}) did not stop for "${reason}"`);
 }
 
 /**
