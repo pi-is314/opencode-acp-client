@@ -20,9 +20,9 @@ import {
 } from './service.js';
 
 /**
- * The supervisor's own loop: a small HTTP surface plus the children it owns.
+ * The service's own loop: a small HTTP surface plus the bridges it holds.
  *
- * Everything the supervisor does is a consequence of one decision: **it owns processes so nobody
+ * Everything the service does is a consequence of one decision: **it hosts every agent's bridge so nobody
  * else has to scan the process table.** Starting a daemon for an agent, starting the web-UI helper
  * once for all of them, and tearing all of it down on the way out are all "ask the parent".
  *
@@ -72,7 +72,7 @@ interface ManagedAgent {
  * The port a previous run of this agent used, if it is still free.
  *
  * ★ Free-or-nothing on purpose. Rebinding a port somebody else took now would fail inside the
- * daemon, where the error reads as "the supervisor could not start it" rather than "the port is
+ * bridge, where the error reads as "the service could not start it" rather than "the port is
  * gone" — and a port that changed is a client that cannot find us anyway, so a clean fallback is
  * the honest answer.
  */
@@ -218,8 +218,8 @@ export class Service {
   }
 
   async listen(): Promise<{ host: string; port: number }> {
-    // ★ Every supervisor start passes through here — the client's `ensureService` and a hand-run
-    // `oc-acp-client supervisor` alike — so the cleanup belongs here, not in the spawn path.
+    // ★ Every service start passes through here — the client's `ensureService` and a hand-run
+    // `oc-acp-client serve --service` alike — so the cleanup belongs here, not in the spawn path.
     //
     // Bridges left by an OLDER build hold their agent's backend, and a backend has one writer: a new
     // bridge asking for the same session gets `Internal error`, which reads as a bug in the new
@@ -563,13 +563,13 @@ export class Service {
     // ★ The endpoint files are NOT removed here, and that is the whole point of keeping them.
     //
     // They are two things at once: "this agent is at <port>" for a client that wants to attach, and
-    // "this agent was at <port>" for the next supervisor. `readAgentEndpoint` already treats a dead
+    // "this agent was at <port>" for the next service. `readAgentEndpoint` already treats a dead
     // pid as absent, so a stale file cannot mislead a client — but deleting it here threw away the
     // one record that lets the next run bring the daemon back on the SAME port, which is what keeps
     // an already-connected TUI, desktop or browser working (they retry their old url; nothing tells
     // them a new one).
     //
-    // Measured before this: restart the supervisor, and the agent came back on a different port.
+    // Measured before this: restart the service, and the agent came back on a different port.
     await new Promise<void>((done) => {
       if (!this.#server) return done();
       this.#server.close(() => done());
@@ -611,12 +611,18 @@ export async function ensureService(options: {
   }
 
   const port = await freePort();
+  // ★ `serve --service`, which is opencode's own spelling for exactly this: its service
+  //   configuration builds the command as `[...selfCommand(), "serve", "--service"]`
+  //   (`packages/cli/src/services/service-config.ts`). It has no `supervisor` subcommand, and neither
+  //   do we any more — that word described a design where the parent spawned a child per agent, and
+  //   nothing spawns children now.
   const child = spawn(
     process.execPath,
     [
       process.argv[1] ?? '',
-      'supervisor',
-      '--supervisor-port', String(port),
+      'serve',
+      '--service',
+      '--service-port', String(port),
       ...(options.webPassword ? ['--web-password', options.webPassword] : []),
       ...(options.opencodeBinary ? ['--opencode-bin', options.opencodeBinary] : []),
     ],
@@ -748,7 +754,7 @@ async function readHelperVersion(
   }
 }
 
-/** A bound on how long a client waits for the supervisor to hand back an agent endpoint. */
+/** A bound on how long a client waits for the service to hand back an agent endpoint. */
 export const AGENT_REQUEST_TIMEOUT_MS = 120_000;
 
 export { requestAgent };

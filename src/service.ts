@@ -14,11 +14,11 @@ import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.j
  * `stop --all`, and what happens to an agent when its daemon dies. Without a parent, each of those
  * is a process-table scan with a different answer on each platform.
  *
- * So there is one supervisor. It:
+ * So there is one service. It:
  *
  *   - **owns the children it started** (`daemon` per agent, and the web-UI helper), so a clean stop
  *     is one SIGTERM to it and a SIGKILL cannot orphan anything: the children die with it;
- *   - **is the only thing that writes `<root>/supervisor.json`**, so "is there a supervisor" is one
+ *   - **is the only thing that writes `<root>/service.json`**, so "is there a supervisor" is one
  *     file read rather than a `ps` parse;
  *   - **holds the credential the web UI shares** (see `web-password.ts`), which is what lets the
  *     browser page and this machine's other clients agree on one door.
@@ -27,9 +27,9 @@ import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.j
  * browser points at a URL and gets exactly that agent — the same shape a user had with one bridge
  * per agent, which is the point.
  *
- * ★ A daemon started with `--no-supervisor` works alone. The supervisor is the happy path, not a
- * prerequisite: a crash in it must leave a usable product, and the daemons it started simply exit
- * with it rather than being adopted by something else.
+ * ★ A bridge started with `--no-service` works alone. The service is the happy path, not a
+ * prerequisite: a crash in it must leave a usable product, and the bridges it hosts go with it
+ * rather than being adopted by something else.
  */
 
 export interface ServiceRecord {
@@ -83,7 +83,7 @@ export function servicePath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * The running supervisor, or `undefined`.
+ * The running service, or `undefined`.
  *
  * ★ A record whose pid is gone is removed rather than reported: the supervisor is a single long
  * lived process and its file is the only trace of it, so a stale file is exactly the "it died
@@ -204,7 +204,7 @@ export function readAgentEndpoint(
  * one. Doing that in a shared file instead would mean two clients racing to start the same agent.
  */
 export async function requestAgent(
-  supervisor: ServiceRecord,
+  service: ServiceRecord,
   request: {
     command: string;
     args: string[];
@@ -222,7 +222,7 @@ export async function requestAgent(
   },
   timeoutMs = 30_000,
 ): Promise<AgentEndpoint> {
-  const url = `${supervisor.url}/agents`;
+  const url = `${service.url}/agents`;
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -242,15 +242,15 @@ export async function requestAgent(
  * open a browser; starting it with every daemon would pay for a feature nobody used. The first
  * request for the page is the signal that somebody does want it.
  *
- * ★ It is shared by every daemon under this supervisor, because what it serves — the page and its
+ * ★ It is shared by every daemon under this service, because what it serves — the page and its
  * assets — has nothing to do with which agent is driving the session, only with the opencode
  * version installed.
  */
 export async function requestWebHelper(
-  supervisor: ServiceRecord,
+  service: ServiceRecord,
   timeoutMs = 120_000,
 ): Promise<{ host: string; port: number }> {
-  const response = await fetch(`${supervisor.url}/web-helper`, {
+  const response = await fetch(`${service.url}/web-helper`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: '{}',

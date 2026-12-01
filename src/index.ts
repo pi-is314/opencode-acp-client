@@ -145,12 +145,12 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'sessions' | 'upgrade' | 'daemon' | 'supervisor' | 'service' | 'pair';
+  bridgeCommand?: 'sessions' | 'upgrade' | 'service' | 'pair';
   /** `service start|stop|status`. */
   serviceAction?: 'start' | 'stop' | 'status';
   /** `--agent-name <name>`: the identity this daemon answers to. */
   agentName?: string;
-  /** `--no-supervisor`: run standalone, without the shared service. */
+  /** `--no-service`: run alone, without the shared service. */
   noService: boolean;
   /** `--stdin-lease`: this bridge dies when its stdin pipe closes. Unused since the service merged
    *  the daemons into one process; kept because third-party launchers may still pass it. */
@@ -159,16 +159,22 @@ interface ParsedArgs {
   serverUrl?: string;
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
+  /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
+  serviceMode: boolean;
   /** `serve --cors`: allowed origins; empty means `*` (the bridge's long-standing answer). */
   corsOrigins: string[];
   /** `--standalone`: a private bridge owned by this process. */
   standalone: boolean;
-  /** `--supervisor-port <n>`: the port the service itself listens on (opencode calls it `serve --port`). */
-  supervisorPort?: number;
+  /**
+   * `--service-port <n>`: the port the SERVICE listens on. Internal — set by `ensureService` when it
+   * starts the background service, never typed by a user. opencode spells the same idea
+   * `serve --service`; the port is still `serve --port`.
+   */
+  servicePort?: number;
   /** `--opencode-bin <path>`: what the web-UI helper is started from. */
   opencodeBin?: string;
   /**
-   * `--resume-agent-session <id>`: the AGENT's own session id, set by the supervisor when a client
+   * `--resume-agent-session <id>`: the AGENT's own session id, set by the service when a client
    * asked for `-s`/`-c`. Not a user flag: `--session` means the visible `ses_…` id and is refused
    * alongside `-- <agent>`, which a daemon always has.
    */
@@ -453,23 +459,25 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let webPassword: string | undefined;
   /** `--agent-name`: the identity a daemon answers to, and what a client attaches by. */
   let agentName: string | undefined;
-  /** `--no-supervisor`: this process is a daemon owned by a supervisor, or deliberately alone. */
+  /** `--no-service`: this process is deliberately alone, not owned by the background service. */
   let noService = false;
-  /** `--stdin-lease`: the supervisor holds our stdin open; EOF on it means it is gone. */
+  /** `--stdin-lease`: the service holds our stdin open; EOF on it means it is gone. */
   let stdinLease = false;
+  /** `serve --service`: the background service, not a foreground bridge. */
+  let serviceMode = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
   let serveCommand = false;
   /** `serve --cors <origin>`: repeatable, and an empty list means the permissive default. */
   const corsOrigins: string[] = [];
-  /** `--standalone`: a private bridge that dies with this process, not the supervisor's. */
+  /** `--standalone`: a private bridge that dies with this process, not the service's. */
   let standalone = false;
-  /** `--supervisor-port`: where the supervisor itself listens. */
-  let supervisorPort: number | undefined;
+  /** `--service-port`: where the service itself listens. */
+  let servicePort: number | undefined;
   /** `--opencode-bin`: the binary the web-UI helper is started from. */
   let opencodeBin: string | undefined;
-  /** `--resume-agent-session`: the agent's own id, from the supervisor. */
+  /** `--resume-agent-session`: the agent's own id, from the service. */
   let resumeAgentSession: string | undefined;
   // The bridge's workspace: the FIRST bare positional (opencode's own
   // `opencode [flags] [<directory>]` spelling), defaulting to the cwd.
@@ -502,14 +510,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
-  let bridgeCommand:
-    | 'sessions'
-    | 'upgrade'
-    | 'daemon'
-    | 'supervisor'
-    | 'service'
-    | 'pair'
-    | undefined;
+  let bridgeCommand: 'sessions' | 'upgrade' | 'service' | 'pair' | undefined;
   /** The next bare word after `service` is its subcommand. */
   let lastWasService = false;
   /** `session` was typed, so its next word (`list`) belongs to it. */
@@ -630,7 +631,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       // corrupt. Everything before `--` forwards untouched.
       if (!sawFirstBare) {
         sawFirstBare = true;
-        // ★ `ps` and `stop` are GONE. With the supervisor owning every daemon, the service IS the
+        // ★ `ps` and `stop` are GONE. With the service hosting every bridge, it IS the
         // agent list, so `service status` answers what `ps` did and `service stop` does what `stop
         // --all` did. Neither word exists in opencode, and keeping a second name for a job that
         // already has one is how a command surface doubles in size for nothing.
@@ -655,27 +656,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
               `service is running, and \`oc-acp-client service stop\` stops it (with every daemon it owns)`,
           );
         }
-        // ★ `daemon` and `supervisor` are ours. `daemon` runs one bridge in the foreground for a
-        // supervisor to own; `supervisor` is the parent that starts daemons and the web-UI helper.
-        if (arg === 'daemon') {
-          bridgeCommand = 'daemon';
-          lastWasForwardedFlag = false;
-          continue;
-        }
-        if (arg === 'supervisor') {
-          bridgeCommand = 'supervisor';
-          lastWasForwardedFlag = false;
-          continue;
-        }
         // ★ `serve` is the name this behaviour has in opencode ("Start the v2 API and web server"),
         // and the flag it used to be spelled with — `--bridge-port` — keeps working as an alias with
         // a warning. Renaming outright would break every script and systemd unit that pins a port;
         // keeping both silently would leave two names for one thing in the docs forever.
-        // ★ `daemon` is `serve` under an internal name (the service used to spawn it; it survives
-        // for debugging one bridge by hand). It sets the SAME flag rather than pushing `--no-tui`
-        // onto argv later, which is what turned the removed flag into a stray word and made the
-        // agent `node-no-tui`.
-        if (arg === 'serve' || arg === 'daemon') {
+        // ★ `daemon` used to be `serve` under an internal name, for the service to spawn one bridge
+        // at a time. The service no longer spawns anything — it builds each `BridgeServer` in its
+        // own process — so the word had no caller left, and opencode has neither it nor
+        // `supervisor`. Both are gone; `serve` is the only spelling.
+        if (arg === 'serve') {
           serveCommand = true;
           // ★ This IS the first bare word, and saying so is what lets the directory argument
           // through: without it the next bare word re-entered this branch and was forwarded as an
@@ -686,7 +675,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           continue;
         }
         // ★ `service` and `pair` are opencode's words for "manage the background server" and
-        // "print a link to it". Both now mean the same here, over the supervisor.
+        // "print a link to it". Both now mean the same here, over the service.
         if (arg === 'service') {
           bridgeCommand = 'service';
           lastWasForwardedFlag = false;
@@ -801,7 +790,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       agentName = arg === '--agent-name' ? String(argv[++index]) : arg.slice('--agent-name='.length);
       continue;
     }
-    if (arg === '--no-supervisor') {
+    if (arg === '--no-service') {
       noService = true;
       continue;
     }
@@ -809,9 +798,16 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       stdinLease = true;
       continue;
     }
-    if (arg === '--supervisor-port' || arg.startsWith('--supervisor-port=')) {
-      supervisorPort = Number(
-        arg === '--supervisor-port' ? argv[++index] : arg.slice('--supervisor-port='.length),
+    // ★ `serve --service` — opencode's spelling (its service command is built as
+    //   `serve --service`). It replaces our old internal `supervisor` subcommand, which described a
+    //   design where the parent spawned a child per agent; nothing spawns children now.
+    if (arg === '--service') {
+      serviceMode = true;
+      continue;
+    }
+    if (arg === '--service-port' || arg.startsWith('--service-port=')) {
+      servicePort = Number(
+        arg === '--service-port' ? argv[++index] : arg.slice('--service-port='.length),
       );
       continue;
     }
@@ -911,7 +907,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // opencode refuses this pair in as many words: one says "use mine", the other "use that one".
     throw new Error('--server and --standalone cannot be combined');
   }
-  if (serveCommand) {
+  // ★ `serve --service` is NOT a foreground bridge: it is the background service, which has no
+  //   agent of its own (it hosts one bridge per agent). Everything below about "be the server, serve
+  //   the page, name a port" belongs to the foreground case, and applying it here made the command
+  //   fall through to "serve needs an agent" and print the help page.
+  if (serveCommand && !serviceMode) {
     // `serve` means "be the server"; it does not require a pinned port (a free one is fine, and the
     // ready line names it).
     portSpecified = true;
@@ -993,7 +993,9 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     !bridgeCommand &&
     !session &&
     !continueSession &&
-    !serverUrl
+    !serverUrl &&
+    // `serve --service` hosts every agent's bridge itself; it is not one agent's launch.
+    !serviceMode
   ) {
     printHelp();
     throw new Error('missing agent command (put it after --)');
@@ -1022,12 +1024,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     agentName,
     noService,
     stdinLease,
+    serviceMode,
     serverUrl,
     serveCommand,
     standalone,
     corsOrigins,
     serviceAction,
-    supervisorPort,
+    servicePort,
     opencodeBin,
     resumeAgentSession,
     agentCommand,
@@ -1918,7 +1921,7 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
 }
 
 /**
- * `oc-acp-client supervisor`
+ * `oc-acp-client serve --service`
  *
  * The parent of every daemon and the web-UI helper on this machine. It is started detached by
  * whichever command needs an agent first, and it is the only process that knows what it started —
@@ -1931,7 +1934,7 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
  * `oc-acp-client service start|stop|status`
  *
  * opencode's word for managing its background server, and the same three answers here — over the
- * supervisor, which is what owns the daemons.
+ * service, which is what owns the daemons.
  *
  * ★ `status` is the one that earns its keep: with several agents it is the only place a person can
  * see WHICH agents are being served and on what port, without reading `ps` output.
@@ -1951,7 +1954,7 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   //
   // Measured against the real binary: `opencode service status` prints `http://127.0.0.1:49374` or
   // the single word `stopped`, `start` prints the URL, and `stop` prints nothing at all. Nobody
-  // parsing that output has to know what a "supervisor" is, because it never says the word.
+  // parsing that output has to know what our internals are called, because it never says the words.
   //
   // ★ The one addition is the agent list under `status`, and it is not decoration: OUR service
   // serves several agents on several ports, so "which agents, where" is a question opencode's
@@ -1995,7 +1998,7 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
 }
 
 /**
- * The daemons the running supervisor owns, read from the endpoint files it writes.
+ * The bridges the running service holds, read from the endpoint files it writes.
  *
  * A dead pid is skipped: the file of a daemon that crashed outlives it (it is also the port memory
  * the next start reuses), and a `status` that lists a process nobody can talk to is worse than one
@@ -2088,7 +2091,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write('\n');
 }
 
-async function runServiceDaemon(args: ParsedArgs): Promise<void> {
+async function runServiceMode(args: ParsedArgs): Promise<void> {
   const { Service } = await import('./service-server.js');
   const { findService } = await import('./service.js');
   const running = findService();
@@ -2105,9 +2108,9 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
   const serviceClientVersion = await readOpenCodeVersion(
     resolveOpenCodeBinary(args.opencodeBin ? { OPENCODE_BIN: args.opencodeBin } : undefined),
   );
-  const supervisor = new Service({
+  const service = new Service({
     host: '127.0.0.1',
-    port: args.supervisorPort ?? 0,
+    port: args.servicePort ?? 0,
     version: PACKAGE_VERSION,
     ...(serviceClientVersion
       ? {
@@ -2118,11 +2121,11 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
     ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     onLog: (line) => process.stdout.write(`${line}\n`),
   });
-  const address = await supervisor.listen();
+  const address = await service.listen();
   process.stdout.write(`  service ready: http://${address.host}:${address.port} (pid ${process.pid})\n`);
 
   const stop = (reason: string): void => {
-    void supervisor.shutdown(reason).then(() => process.exit(0));
+    void service.shutdown(reason).then(() => process.exit(0));
   };
   process.on('SIGTERM', () => stop('SIGTERM'));
   process.on('SIGINT', () => stop('SIGINT'));
@@ -2136,7 +2139,7 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
 /**
  * `oc-acp-client daemon -- <agent>`
  *
- * One bridge, in the foreground, for a supervisor to own — or, with `--no-supervisor`, on its own.
+ * One bridge, in the foreground, for the service to own — or, with `--no-service`, on its own.
  * It is what `--bridge-port` already was, plus the identity it answers to and the credentials it
  * shares with the rest of the machine.
  */
@@ -2428,7 +2431,7 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
 }
 
 /**
- * Get a daemon for this agent from the supervisor, then start the TUI against it.
+ * Get a daemon for this agent from the service, then start the TUI against it.
  *
  * The supervisor owns the daemon, so this process can exit whenever the user closes the TUI and the
  * desktop or the browser keeps working. The TUI is started exactly as before — same environment,
@@ -2451,7 +2454,7 @@ async function attachThroughService(
   const { agentIdentity } = await import('./agent-identity.js');
 
   const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
-  const supervisor = await ensureService({
+  const service = await ensureService({
     version: PACKAGE_VERSION,
     // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
     // the TUI starts, everything works, and nobody knows the previous supervisor was replaced.
@@ -2474,7 +2477,7 @@ async function attachThroughService(
     ...(args.agentName ? { name: args.agentName } : {}),
   });
   const endpoint = await requestAgent(
-    supervisor,
+    service,
     {
       command: identity.command,
       args: identity.args,
@@ -2575,8 +2578,8 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     await runPairCommand(args);
     return;
   }
-  if (args.bridgeCommand === 'supervisor') {
-    await runServiceDaemon(args);
+  if (args.serviceMode) {
+    await runServiceMode(args);
     return;
   }
 
@@ -2783,9 +2786,9 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       ? {
           webProxyResolver: async (): Promise<string | undefined> => {
             const { findService, requestWebHelper } = await import('./service.js');
-            const supervisor = findService();
-            if (supervisor) {
-              const helper = await requestWebHelper(supervisor.record);
+            const service = findService();
+            if (service) {
+              const helper = await requestWebHelper(service.record);
               return `http://${helper.host}:${helper.port}`;
             }
             // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
@@ -2837,7 +2840,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     // ★ `--supervisor-port` is present exactly when a supervisor started us (the supervisor passes
     // it down). That is what makes this bridge the supervisor's to stop — a `serve` or
     // `--standalone` run must not be stopped by a supervisor that starts later.
-    ...(args.supervisorPort !== undefined && !args.noService ? { supervised: true } : {}),
+    ...(args.servicePort !== undefined && !args.noService ? { supervised: true } : {}),
   });
 
   // Shutdown discipline. Installed before anything that can take real time:

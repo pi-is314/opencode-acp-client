@@ -5,11 +5,11 @@
  * ★ Why this exists. `verify.sh` drives thirteen real-TUI modes and every one of them talks to a
  * `serve` or a `--standalone` bridge — a single server in a single process. All thirteen would have
  * stayed green if the service were broken outright, because none of them goes near it. This script
- * is the missing half: a real `oc-acp-client supervisor` process, real ports, real HTTP, and a check
+ * is the missing half: a real `oc-acp-client serve --service` process, real ports, real HTTP, and a check
  * that one agent's death does not take the other's.
  *
  * ★ It is deliberately a NODE script, not a bash one: the Windows gate has no bash, and this is the
- * one gate step where "several agent processes under one supervisor" is the thing being tested.
+ * one gate step where "several agents served by one process" is the thing being tested.
  *
  * What it asserts, in order:
  *   1. one process holds two agents on two different ports;
@@ -100,17 +100,17 @@ process.on('SIGINT', () => {
 const main = async () => {
   process.stdout.write('▸ e2e: the service — one process, one bridge per agent, several clients\n');
 
-  const supervisor = spawn(process.execPath, [ENTRY, 'supervisor', '--supervisor-port', '0'], {
+  const service = spawn(process.execPath, [ENTRY, 'serve', '--service', '--service-port', '0'], {
     cwd: ROOT,
     env: { ...process.env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  children.push(supervisor);
+  children.push(service);
   let serviceLog = '';
-  supervisor.stdout.on('data', (chunk) => {
+  service.stdout.on('data', (chunk) => {
     serviceLog += String(chunk);
   });
-  supervisor.stderr.on('data', (chunk) => {
+  service.stderr.on('data', (chunk) => {
     serviceLog += String(chunk);
   });
 
@@ -144,7 +144,7 @@ const main = async () => {
   const alpha = await ask('alpha', WORK);
   const beta = await ask('beta', WORK2);
   check('two agents were given two DIFFERENT ports', alpha.port !== beta.port, `${alpha.port} / ${beta.port}`);
-  check('both bridges are owned by one process', alpha.pid === beta.pid && alpha.pid === supervisor.pid, String(alpha.pid));
+  check('both bridges are owned by one process', alpha.pid === beta.pid && alpha.pid === service.pid, String(alpha.pid));
 
   const bridge = (endpoint) => `http://${endpoint.host}:${endpoint.port}`;
   check('agent alpha answers', (await get(bridge(alpha), '/api/health')).healthy === true);
@@ -218,7 +218,7 @@ const main = async () => {
     );
   };
 
-  const alphaAgent = await childOf(supervisor.pid, 'fake-acp-agent.mjs');
+  const alphaAgent = await childOf(service.pid, 'fake-acp-agent.mjs');
   if (alphaAgent !== undefined) {
     process.kill(alphaAgent, 'SIGKILL');
     ok(`killed one agent's ACP child (pid ${alphaAgent})`);
@@ -229,7 +229,7 @@ const main = async () => {
   await sleep(1500);
   const betaAfter = await get(bridge(beta), '/api/health').catch(() => undefined);
   check('the OTHER agent still answers after one died', betaAfter?.healthy === true);
-  check('the service process is still alive', supervisor.exitCode === null && !supervisor.killed);
+  check('the service process is still alive', service.exitCode === null && !service.killed);
 
   // ── 6. stop takes the whole tree ────────────────────────────────────────
   const stopped = spawn(process.execPath, [ENTRY, 'service', 'stop'], {
