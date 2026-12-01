@@ -1981,10 +1981,15 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  // ★ The first line is opencode's, byte for byte, and nothing is added to it: a script that runs
+  //   `service status | head -1` gets exactly what `opencode service status` prints. The pid belongs
+  //   to the SERVICE, not to any one agent — every line below would repeat the same number — so it
+  //   is not printed at all. `service stop` is how a person stops it; a pid is for `kill`, which is
+  //   not something this output should invite.
   process.stdout.write(`${running.record.url}\n`);
   for (const endpoint of readSupervisedEndpoints()) {
     process.stdout.write(
-      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  (pid ${endpoint.pid})  ${endpoint.directory}\n`,
+      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
     );
   }
 }
