@@ -59,6 +59,12 @@ if [ -z "${PORT:-}" ]; then
 fi
 PORT="${PORT:-4811}"
 MODE="${MODE:-history}"
+# Ignore boolean sentinel values (e.g. AGENT=1) exported by outer tool environments; this
+# script's documented override is AGENT="<command>".
+if [ "${AGENT:-}" = "1" ] || [ "${AGENT:-}" = "true" ] || [ "${AGENT:-}" = "yes" ]; then
+  echo "! ignoring ambient AGENT=${AGENT} (not an agent command); pass AGENT=\"<command>\" to drive a real agent" >&2
+  unset AGENT
+fi
 # Cancel mode needs a turn that never ends by itself, or the client's interrupt
 # command is disabled and no gesture can produce a request. (Getting this wrong is
 # how an earlier version of this script "proved" that Escape does nothing.)
