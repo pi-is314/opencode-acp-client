@@ -221,25 +221,57 @@ The Windows VM still has v1 installed, so its web-UI run reports 8 of 11 — **t
 and the environment is not**. The same bridge, the same page and the same assertions pass on macOS
 (15/15) and Linux (15/15), where v2 is installed. Re-run it after installing opencode v2 there.
 
-## 5.6 Windows: the bridge is fine, the page's own navigation is not
+## 5.6 Windows once "showed no project row" — that was the ERROR screen, not an empty state
 
-Measured on Windows 11 with headless Edge. The bridge passed everything the harness asks of it —
-the helper served the page, every asset came from our origin, `/api/*` was answered here, and
-`/api/project` listed the directory the run had asked for. What failed was the page:
+**The bridge was never at fault, and there is no per-platform difference in the page. What was
+wrong is one URL the harness handed the browser.**
 
-- at `/` it rendered the **empty state** (`添加项目` / "add a project"), with no project row to click
-  and therefore no composer;
-- at `/project/<dir>` it rendered **nothing clickable at all**.
+A long-standing conclusion said that on Windows `/` rendered an empty state and `/project/<dir>`
+rendered nothing clickable, and therefore that this was **an interactive check that cannot be
+completed headless**. That conclusion was wrong, and the reason is something whose text we never
+read:
 
-`OC_ACP_CLIENT_E2E_DEBUG=1` prints exactly this, which is how it was diagnosed after four wrong
-guesses (the launcher, `which`, path separators, `realpath`) — every one of which looked plausible
-and none of which was the cause.
+The page carries its own error screen. `错误详情` ("error details") is a `<label>`, and the stack
+trace is the `value` of the `<textarea>` under it — read through `.innerText` it is **empty**, and
+that one mistake is the whole of "the details were not there". Read properly:
 
-**So the Windows web-UI e2e is an interactive check that cannot be completed headless**, and the
-harness reports 8 of 11 rather than pretending. It is NOT a bridge limitation: the same bridge, the
-same page and the same assertions pass on macOS (15/15) and Linux (15/15). Whether a person driving
-Edge by hand sees the row is **unverified** — that needs a real desktop session, the same gap the
-daemon has on Windows (see [DAEMON.md](DAEMON.md)).
+```
+Error: Unrecognised route!
+    at ml (.../_assets/current-pI1oTbKy.js:3:25484)     <- the bundle's router
+```
+
+**The page was on its own error screen, not an empty state.**
+
+### The cause: an encoding mistake
+
+The harness opened, on Windows only,
+
+```js
+`${bridgeUrl}/project/${encodeURIComponent(workDir)}`
+```
+
+`encodeURIComponent` turns the whole directory into **one path segment** (`%2FUsers%2Fpoet%2F…`), and
+the bundle's router wants real segments: `/project/<dir>` is a route it accepts, the `%2F`-encoded
+form is not.
+
+**The product is identical on both platforms.** Measured against a real `opencode serve` (v2.4.3):
+`/`, `/project/<dir>` and an **invented** path all answer the **same 9401 bytes** — the SPA fallback,
+where the path is read by the router *inside* the document and never by the server. Our bridge
+forwards those paths byte-identically.
+
+`scripts/e2e-web.mjs` now opens `/` on every platform and opens the conversation the way the page
+does, instead of typing a route at it.
+
+### Three hypotheses it disproved, each by measurement
+
+| Hypothesis | Result |
+|---|---|
+| backslash / drive-letter spelling | NO — the page normalises separators itself (`replaceAll`) |
+| the shape of `/api/project` | NO — correct; `canonical` is a real Windows path |
+| headless cannot do it | NO — the same headless Chrome renders home → session row → composer and round-trips a prompt |
+
+**The lesson worth keeping**: the stack trace under `错误详情` is in the `<textarea>`'s `.value`. When
+a page "draws nothing", read that before reaching for a platform difference.
 
 ## 6. What was measured, and with what
 

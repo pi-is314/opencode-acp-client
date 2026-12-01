@@ -388,13 +388,20 @@ async function main() {
       consoleLines.push(`[log.${event.entry?.level}] ${event.entry?.text ?? ''}`.slice(0, 300));
     });
     await cdp.send('Runtime.enable');
-    // ★ On Windows the web UI's `/` renders the "add a project" empty state while the bridge
-    // lists the project fine (measured: rows were only 添加项目/设置/帮助). `/project/<dir>` names
-    // it explicitly, which is what a person would click through anyway.
-    const pageUrl =
-      process.platform === 'win32'
-        ? `${bridgeUrl}/project/${encodeURIComponent(workDir)}`
-        : `${bridgeUrl}/`;
+    // ★ `/` on every platform. A previous version sent Windows to
+    // `/project/${encodeURIComponent(workDir)}` because `/` looked like an "add a project" empty
+    // state there; it was not an empty state at all — the page was on its own ERROR screen
+    // (`Error: Unrecognised route!`), and the stack was sitting in the `<textarea>` under
+    // `错误详情`, which is a `.value` and reads as empty through `.innerText`.
+    //
+    // The URL was the cause: `encodeURIComponent` turns the whole directory into ONE path segment
+    // (`%2FUsers%2Fpoet%2F…`), and the bundle's router wants real segments — `/project/<dir>` is a
+    // route it accepts, `%2F`-encoded is not. Nothing about the product differs by platform here:
+    // `opencode serve` answers `/`, `/project/<dir>` and an invented path with the same 9401 bytes.
+    //
+    // ★ A person starts at `/`, so that is what this drives. The conversation is opened the way the
+    // page opens it (see `openSession` below), not by typing a route at it.
+    const pageUrl = `${bridgeUrl}/`;
     await cdp.send('Page.navigate', { url: pageUrl });
     const painted = await waitFor(async () => {
       const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
