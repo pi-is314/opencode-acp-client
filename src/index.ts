@@ -2945,14 +2945,27 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   const resumeTarget = args.session;
   // Kept in a named binding because the close handler below (which owns the
   // epilogue rewrite) needs the same closure.
-  const epilogueTarget = () =>
-    firstResolvableSessionId(
-      epilogueSessionCandidates({
-        prompted: server.promptedSessionId(),
-        intent: resumeTarget,
-        viewed: server.viewedSessionId(),
-      }),
-    );
+  // ★ In SERVICE mode the `server` above is a husk: the TUI talks to the bridge inside the
+  //   service, so this process's BridgeServer answered no traffic and both ids stayed undefined —
+  //   measured, the epilogue then fell back to the native `opencode -s …` line, which is the exact
+  //   failure the rewrite exists to prevent. `attachedUrl` is the bridge that actually served, so
+  //   ask THAT one; the in-process server is still the answer when we are the one serving.
+  // ★ In SERVICE mode the `server` above is a husk: the TUI talks to the bridge inside the
+  //   service, so this process's BridgeServer answered no traffic and both ids stayed undefined —
+  //   measured, the epilogue then fell back to the native `opencode -s …` line, which is exactly
+  //   the failure the rewrite exists to prevent.
+  //
+  //   The ids are fetched ONCE, when the child exits, from the bridge that actually served them
+  //   (`/api/info` carries them as a registered superset). They are kept in this binding because
+  //   `epilogueTarget` is synchronous by contract — the close handler calls it while the terminal
+  //   is still ours.
+  let remoteIds: { prompted?: string; viewed?: string } = {};
+  const epilogueTarget = () => {
+    const sources = attachedUrl
+      ? { prompted: remoteIds.prompted, intent: resumeTarget, viewed: remoteIds.viewed }
+      : { prompted: server.promptedSessionId(), intent: resumeTarget, viewed: server.viewedSessionId() };
+    return firstResolvableSessionId(epilogueSessionCandidates(sources));
+  };
   client = await handleClient(
     args,
     url,
@@ -2972,7 +2985,21 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     // ★ 'close' (stdio drained), not 'exit': the epilogue is written by the TUI's
     // own scrollback writer, and rewriting on 'exit' interleaved with it —
     // measured: the first wordmark row was lost and the block shifted up by one.
-    client.on('close', (code) => {
+    client.on('close', async (code) => {
+      // ★ Fetch the ids the bridge actually recorded BEFORE rewriting. In service mode the ids
+      //   live in the service's process, not here, and the epilogue is written while the terminal
+      //   is still ours — so this is the one moment to ask.
+      if (attachedUrl) {
+        try {
+          const info = (await (await fetch(`${attachedUrl}/api/info`, { signal: AbortSignal.timeout(2000) })).json()) as {
+            prompted?: string;
+            viewed?: string;
+          };
+          remoteIds = { ...(info.prompted ? { prompted: info.prompted } : {}), ...(info.viewed ? { viewed: info.viewed } : {}) };
+        } catch {
+          /* the bridge is gone; the intent tier still decides */
+        }
+      }
       rewriteEpilogue(epilogueTarget, log);
       void shutdown('the TUI exited', code ?? 0);
     });

@@ -862,6 +862,9 @@ export class BridgeServer {
         pid: process.pid,
         urls: [this.url()],
         paths: { tmp: tmpdir() },
+        // ★ A registered superset (see scripts/check-openapi.py's ALLOWED table). The launcher
+        // needs it at TUI exit, and in service mode this process is the only one that knows.
+        ...this.epilogueIds(),
       });
       return;
     }
@@ -3264,6 +3267,22 @@ export class BridgeServer {
    * shutdown was quick. The launcher holds the server object, so it can just
    * ask the memory the prompt path wrote.
    */
+  /**
+   * The two ids the exit epilogue ranks, as plain data.
+   *
+   * ★ Needed because in SERVICE mode the launcher's own `BridgeServer` never sees a request: the
+   * TUI talks to the bridge inside the service, so `promptedSessionId()` there stayed `undefined`
+   * and the epilogue fell through to the native `opencode -s …` line — the one thing that line
+   * exists to prevent. `/api/info` carries them (a registered superset), and the launcher reads
+   * them from the URL it is attached to.
+   */
+  epilogueIds(): { prompted?: string; viewed?: string } {
+    return {
+      ...(this.lastPromptedSessionId ? { prompted: this.lastPromptedSessionId } : {}),
+      ...(this.lastViewedSessionId ? { viewed: this.lastViewedSessionId } : {}),
+    };
+  }
+
   promptedSessionId(): string | undefined {
     return this.lastPromptedSessionId;
   }
