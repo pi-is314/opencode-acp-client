@@ -9,6 +9,10 @@
 ★ **把一处差异当 bug 报之前先读这一页**，并且在**有意引入**一处差异时补一行。一行里如果既没有
 实测也没有理由，那不是决定，是漂移。
 
+★ **常设的审计表在这一页最下面** —— opencode v2.4.1 的每一个子命令和参数，各自只有三种结果之一：
+对齐、按名拒绝、不存在。opencode 出新版本时，拿那张表对着 `--help` 重跑一遍就行：它是清单，上面
+那张编号登记表只是清单里值得展开的部分。
+
 ---
 
 ## 所有差异的共同来源
@@ -56,6 +60,53 @@ opencode 的后台 server **本身就是那个 agent** —— 会话在一个 SQ
 
 ---
 
+## 完整审计：逐个命令
+
+opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来、再和我们对照的。每一行只允许三种
+结果，而其中只有一种可以不出声：
+
+- **对齐** —— 同一个词，同一个含义；
+- **按名拒绝，并说明原因** —— 我们不实现它，说出来就是答案；
+- **不存在** —— opencode 有，我们没有，这条命令在这里根本没有。
+
+### 子命令
+
+| opencode | 我们 | 结果 | 为什么 |
+|---|---|---|---|
+| `upgrade` / `update` | ✅ | 对齐 | — |
+| `serve` | ✅ | 对齐 | 含 `--service`，opencode 就是这样起自己的后台 server 的 |
+| `service start` / `restart` / `status` / `stop` | ✅ | 对齐 | `restart` 就是 stop 再 start |
+| `service get` / `set` / `unset` | ❌ 拒绝 | 不实现 | 它们读写的是 **opencode 的** service 配置，这里没有对应物 |
+| `session list` | ✅ | 对齐 | — |
+| `session delete` / `export` / `import` | ❌ 拒绝 | 不实现 | 它们管理的是 **opencode 的**会话存储，不是 agent 的 |
+| `pair` | ✅ | 对齐 | 每个 agent 打印一个链接，因为我们服务多个 |
+| `acp`、`api`、`debug`、`auth`、`mcp`、`plugin`、`models`、`stats`、`mini`、`run`、`reload`、`machine`、`uninstall` | — | 不存在 | 它们全都作用于 opencode 自己的 server 和数据，而这个产品两者都没有 |
+
+**"拒绝"和"不存在"不是一回事。** opencode 有、我们没有的名字，会得到一句说明；另一种做法——转发
+给 opencode——等于让另一个产品拿**它自己的** server 去回答一个没人问过的问题。
+
+### 参数
+
+| opencode | 我们 | 结果 | 为什么 |
+|---|---|---|---|
+| `--standalone`、`--server`、`--auto`、`-c`、`-s`、`--prompt` | ✅ | 对齐 | — |
+| `--log-level`、`--print-logs` | ✅ | 对齐 | 原版的 `--print-logs` 也要求 `--standalone` |
+| `serve --service` | ✅ | 对齐 | 后台 service 就是这样启动的 |
+| `serve --stdio` | ❌ 拒绝 | 不实现 | 它把 API 走在 stdio 上；而这个桥**就是** TUI 说的那个 HTTP 接口面，第二种传输没有实现 |
+| `pair --url <base>` | ✅ | 已加 | 用你**够得到**的地址生成链接（一个代理、你自己跑的隧道） |
+| `pair --remote`、`--yes` / `-y` | ❌ 拒绝 | 不实现 | 它们通过隧道服务把 server 暴露出去，这个项目没有 |
+| `--wizard`、`--completions` | ❌ 拒绝 | 不实现 | 那是 opencode 自己的 CLI 工具，不是 TUI 的 |
+
+### 文件布局
+
+| | opencode | 我们 | 说明 |
+|---|---|---|---|
+| 日志 | `<data>/log/<时间戳>.log` | `<state>/log/<时间戳>.log` | 同一个思路：每次运行一个文件，名字可排序，`ls -t \| head -1` 就是最新的。我们在自己的状态目录里，因为会话映射表也在那儿 |
+| service 记录 | `service.json` | `service.json` | opencode 的五个字段一字不差，加上 `agents` —— 见上面的登记表 |
+| 配置 | `XDG_CONFIG_HOME` | **同一批文件** | 故意不重定向：一个 TUI 设置改一次就对两个客户端同时生效 |
+
+---
+
 ## 看着像差异、其实不是
 
 - **`-- <agent>`**。原版没有这个 flag，因为它的 agent 是内建的。除此之外，每个词、每个含义都和
@@ -70,6 +121,11 @@ opencode 的后台 server **本身就是那个 agent** —— 会话在一个 SQ
 ## 怎么加一行
 
 一行要有三样东西，否则它不是决定：
+
+0. ★ **对着源码核，不是对着记忆核。** 上面那七条是**枚举真实二进制（v2.4.1）每个子命令的
+   `--help`**、并读 `packages/cli/src/` 里 help 不打印的部分（它的 service 怎么起 —— `serve
+   --service`；它有哪些 `Mode`）之后核出来的。凭记忆写差异，就是 `supervisor` 在这里活了好几个月、
+   而 opencode 从来没用过这个词的原因；
 
 1. **opencode 的行为**，且是**实测**的 —— 贴命令和输出，或者源码行；
 2. **我们的行为**，以及这处差异为什么是**被迫**的（不是偏好）；

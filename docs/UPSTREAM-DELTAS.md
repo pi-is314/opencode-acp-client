@@ -10,6 +10,11 @@ this page holds only the deltas, so "is this a bug or a decision?" has one answe
 ★ **Read this before reporting a divergence as a bug**, and add a row here whenever one is
 introduced on purpose. An entry that has no measurement or no reason is not a decision, it is drift.
 
+★ **The standing audit lives at the bottom of this page** — every subcommand and flag of opencode
+v2.4.1, each with one of three outcomes: aligned, refused by name, or absent. When opencode ships a
+new release, that table is what to re-run against `--help`; it is the checklist, and the numbered
+register above is only the interesting part of it.
+
 ---
 
 ## The one structural cause
@@ -61,6 +66,54 @@ parameters — the service uses them to tell each bridge where the page comes fr
 
 ---
 
+## The full audit, subcommand by subcommand
+
+opencode v2.4.1's surface was enumerated with `--help` on every subcommand and compared with ours.
+Three outcomes are possible per row, and only one of them is allowed to be silent:
+
+- **aligned** — same word, same meaning;
+- **refused by name, with the reason** — we do not implement it, and saying so is the answer;
+- **absent** — opencode has it and we do not, and the command does not exist here at all.
+
+### Subcommands
+
+| opencode | us | Outcome | Why |
+|---|---|---|---|
+| `upgrade` / `update` | ✅ | aligned | — |
+| `serve` | ✅ | aligned | incl. `--service`, which is how opencode starts its own background server |
+| `service start` / `restart` / `status` / `stop` | ✅ | aligned | `restart` is stop-then-start |
+| `service get` / `set` / `unset` | ❌ refused | not implemented | they read and write **opencode's** service configuration; there is no counterpart here |
+| `session list` | ✅ | aligned | — |
+| `session delete` / `export` / `import` | ❌ refused | not implemented | they manage **opencode's** session store, not the agent's |
+| `pair` | ✅ | aligned | prints one link per agent, because we serve several |
+| `acp`, `api`, `debug`, `auth`, `mcp`, `plugin`, `models`, `stats`, `mini`, `run`, `reload`, `machine`, `uninstall` | — | absent | every one of them operates on opencode's own server and data; this product has neither |
+
+**Refused is not the same as absent.** A name opencode ships and we do not is answered with a
+sentence saying so — the alternative, forwarding it, would have opencode answer about *its* server,
+which is a different product answering a question nobody asked.
+
+### Flags
+
+| opencode | us | Outcome | Why |
+|---|---|---|---|
+| `--standalone`, `--server`, `--auto`, `-c`, `-s`, `--prompt` | ✅ | aligned | — |
+| `--log-level`, `--print-logs` | ✅ | aligned | the latter requires `--standalone` upstream too |
+| `serve --service` | ✅ | aligned | how the background service is started |
+| `serve --stdio` | ❌ refused | not implemented | speaks the API over stdio; this bridge **is** the HTTP surface the TUI talks to, and a second transport is not implemented |
+| `pair --url <base>` | ✅ | added | builds the links against an address you reach (a proxy, your own tunnel) |
+| `pair --remote`, `--yes` / `-y` | ❌ refused | not implemented | they expose the server through a tunnel provider; this project has none |
+| `--wizard`, `--completions` | ❌ refused | not implemented | opencode's own CLI tooling, not the TUI's |
+
+### Layout
+
+| | opencode | us | Note |
+|---|---|---|---|
+| log files | `<data>/log/<timestamp>.log` | `<state>/log/<timestamp>.log` | same idea: one file per run, the name sorts, `ls -t \| head -1` is the newest. Ours lives in a temp-adjacent state dir because it holds our session map too |
+| service record | `service.json` | `service.json` | opencode's five fields verbatim, plus `agents` — see the register above |
+| configuration | `XDG_CONFIG_HOME` | **the same files** | deliberately NOT redirected: a TUI setting is one edit away from applying to both clients |
+
+---
+
 ## Things that look like deltas but are not
 
 - **`-- <agent>`.** opencode has no such flag because its agent is built in. Everywhere else the
@@ -76,6 +129,12 @@ parameters — the service uses them to tell each bridge where the page comes fr
 ## Adding a row
 
 A new row needs three things, or it is not a decision:
+
+0. ★ **checked against the source, not against memory.** The numbered rows were audited by
+   enumerating `--help` on every subcommand of the real binary (v2.4.1) and reading
+   `packages/cli/src/` for the parts help does not print — how its service is started
+   (`serve --service`), what `Mode` it has. A remembered difference is how `supervisor` survived
+   here for months while opencode had never had the word;
 
 1. **the opencode behaviour**, measured — quote the command and its output, or the source line;
 2. **ours**, and why the difference is forced (not preferred);
