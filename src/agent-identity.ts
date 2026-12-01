@@ -84,9 +84,43 @@ export function resolveCommand(command: string, env: NodeJS.ProcessEnv = process
  * agent this is), and the args are folded in so `qwen --acp` and `qwen --other` stay apart. The
  * result is deliberately short: it goes in a path under the user's home and in a terminal column.
  */
+/**
+ * Entry-point file names that say nothing about WHICH agent they start.
+ *
+ * `dsh` runs `…/@deepseek-ai/dsh/lib/bin.js`; npx shims land on `cli.js`; plenty of tools ship
+ * `index.js`. Naming an agent after one of those produced `bin-profile-fish` — a name that
+ * identifies a file layout, not an agent — and every one of them collides with every other tool
+ * shaped the same way.
+ */
+const GENERIC_ENTRY = new Set(['bin', 'cli', 'main', 'index', 'run', 'start', 'app', 'server', 'entry']);
+
+/** Path segments that say where a file sits, never which tool it belongs to. */
+const STRUCTURAL = new Set([
+  'opt', 'usr', 'etc', 'var', 'tmp', 'home', 'users', 'root', 'local', 'share', 'tools',
+  'program files', 'program files (x86)', 'appdata', 'roaming', 'packages',
+]);
+
 export function deriveAgentName(binding: AgentBinding): string {
-  const base = binding.command.split(/[\\/]/).pop() ?? binding.command;
-  const program = base.replace(/\.(exe|cmd|bat|js|mjs|cjs)$/i, '') || 'agent';
+  const parts = binding.command.split(/[\\/]/).filter((part) => part.length > 0);
+  const base = parts.pop() ?? binding.command;
+  let program = base.replace(/\.(exe|cmd|bat|js|mjs|cjs)$/i, '') || 'agent';
+  // ★ A generic entry file names a LAYOUT, not an agent: walk up to the nearest directory that
+  //   does, skipping the ones packaging tools add (`lib`, `dist`, `build`, `bin`, `src`). The walk
+  //   is bounded by the path itself, so a bare `bin.js` with nothing above it keeps its own name.
+  if (GENERIC_ENTRY.has(program.toLowerCase())) {
+    const packaging = new Set(['lib', 'dist', 'build', 'bin', 'src', 'out', 'esm', 'cjs', 'node_modules']);
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      const candidate = parts[i]!.replace(/^@/, '');
+      if (candidate.length === 0 || packaging.has(candidate.toLowerCase())) continue;
+      // ★ Only a directory that could plausibly name a TOOL is taken. A short or structural one
+      // (`opt`, `usr`, `a`) is a filesystem path segment, not an identity — `/opt/lib/cli.js`
+      // would otherwise be announced as `opt`, which is worse than the honest `cli`.
+      if (candidate.length >= 2 && !STRUCTURAL.has(candidate.toLowerCase())) {
+        program = candidate;
+      }
+      break;
+    }
+  }
   // ★ Args are folded in so `qwen --acp` and `qwen --other` stay apart, but they are FILTERED
   //   first: a path-shaped arg (`node /Users/.../agent.mjs`) is not an identity, it is a location,
   //   and letting it through produced a 48-character name made of a home directory (measured).

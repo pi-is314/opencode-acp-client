@@ -79,6 +79,30 @@ describe('naming the agent', () => {
     expect(deriveAgentName({ command: 'C:\\tools\\qwen.exe', args: [] })).toBe('qwen');
   });
 
+  it('walks up past a generic entry file to the package that owns it', () => {
+    // ★ Measured on the owner's machine: `oc-acp-client -- dsh --profile fish` announced a bridge
+    // for `bin-profile-fish`, because dsh's entry point is `…/@deepseek-ai/dsh/lib/bin.js` and the
+    // name was taken from the FILE. "bin" identifies a file layout, not an agent — and every tool
+    // shaped that way (`cli.js`, `index.js`, `main.js`) would have collided on the same names.
+    expect(
+      deriveAgentName({
+        command: '/Users/x/.nvm/versions/node/v24/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+        args: ['--profile', 'fish'],
+      }),
+    ).toBe('dsh-profile-fish');
+    expect(deriveAgentName({ command: '/opt/tool/lib/index.js', args: ['--acp'] })).toBe('tool-acp');
+    expect(deriveAgentName({ command: '/opt/tool/dist/cli.mjs', args: [] })).toBe('tool');
+    // The scope prefix is packaging, not a name.
+    expect(deriveAgentName({ command: '/opt/node_modules/@scope/app/bin/main.js', args: [] })).toBe('app');
+  });
+
+  it('keeps a bare generic name when there is nothing above it', () => {
+    // A relative `bin.js` has no directory to fall back to; inventing one would be worse than
+    // keeping the honest (if uninformative) name the user typed.
+    expect(deriveAgentName({ command: 'bin.js', args: [] })).toBe('bin');
+    expect(deriveAgentName({ command: '/opt/lib/cli.js', args: [] })).toBe('cli');
+  });
+
   it('produces a name a directory can hold', () => {
     const name = deriveAgentName({
       command: '/bin/agent',

@@ -35,6 +35,19 @@ export interface ServiceOptions {
   readonly host: string;
   readonly port: number;
   readonly version: string;
+  /**
+   * ★ The version to answer `/api/info` with — the OPENCODE binary's, not this package's.
+   *
+   * `serve` already resolves it (`clientVersionLabel`) because the TUI compares `/api/info`'s
+   * version against ITS OWN and warns when they differ ("Server at … has version X; this client is
+   * Y"). A bridge started by the service passed nothing, fell back to `CLIENT_VERSION_HINT`
+   * (`'2.1.0'`, a constant from 2024), and every service user got that warning on every launch —
+   * measured: `{"version": "2.1.0"}` from a bridge whose machine runs opencode 2.4.1.
+   *
+   * Left optional so a caller that cannot resolve opencode (no binary) still starts; the hint is
+   * then the honest answer, and it is the same answer `serve` gives in that case.
+   */
+  readonly clientVersion?: string;
   /** The password the web UI requires; generated once and shared by every daemon here. */
   readonly webPassword?: string;
   /** The opencode binary to borrow the web UI's static files from, when one is asked for. */
@@ -365,6 +378,7 @@ export class Service {
       port,
       host: this.options.host,
       env: { ...process.env },
+      ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
       ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
       ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
       ...(request.resume?.agentSessionId

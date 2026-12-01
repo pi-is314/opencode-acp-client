@@ -2079,10 +2079,22 @@ async function runServiceDaemon(args: ParsedArgs): Promise<void> {
   }
   const password =
     args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
+  // ★ The version every bridge answers `/api/info` with is OPENCODE's, resolved here once because
+  // the TUI compares it against its own and warns on a mismatch. `serve` already did this; the
+  // service did not, so its bridges fell back to a hardcoded `'2.1.0'` and every service user saw
+  // "Server at … has version 2.1.0; this client is 2.4.1" on every launch.
+  const serviceClientVersion = await readOpenCodeVersion(
+    resolveOpenCodeBinary(args.opencodeBin ? { OPENCODE_BIN: args.opencodeBin } : undefined),
+  );
   const supervisor = new Service({
     host: '127.0.0.1',
     port: args.supervisorPort ?? 0,
     version: PACKAGE_VERSION,
+    ...(serviceClientVersion
+      ? {
+          clientVersion: `${serviceClientVersion.major}.${serviceClientVersion.minor}.${serviceClientVersion.patch}`,
+        }
+      : {}),
     webPassword: password,
     ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     onLog: (line) => process.stdout.write(`${line}\n`),

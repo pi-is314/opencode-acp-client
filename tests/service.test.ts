@@ -46,11 +46,18 @@ function isolate(): void {
 }
 
 async function startService(): Promise<{ service: Service; url: string }> {
+  return startServiceWithClientVersion(undefined);
+}
+
+async function startServiceWithClientVersion(
+  clientVersion: string | undefined,
+): Promise<{ service: Service; url: string }> {
   isolate();
   const service = new Service({
     host: '127.0.0.1',
     port: 0,
     version: '0.0.0-test',
+    ...(clientVersion ? { clientVersion } : {}),
     onLog: () => undefined,
   });
   services.push(service);
@@ -123,6 +130,34 @@ describe('one service, several agents', () => {
     const first = await askForAgent(url, 'alpha', dir);
     const second = await askForAgent(url, 'alpha', dir);
     expect(second.port).toBe(first.port);
+  });
+
+  it('answers /api/info with the client version the service was given, not the fallback', async () => {
+    // ★ Measured on the owner's machine: `oc-acp-client -- dsh --profile fish` printed
+    // "Server at … has version 2.1.0; this client is 2.4.1" — every launch, for every service user.
+    // `serve` passes the OPENCODE version it resolved (the TUI compares it against its own), but a
+    // bridge the service started passed nothing and fell back to `CLIENT_VERSION_HINT`, a `'2.1.0'`
+    // constant from 2024. `routes.test.ts` already pins the `serve` path; this is the service path,
+    // which had no test at all and therefore drifted.
+    const { url } = await startServiceWithClientVersion('9.9.9');
+    const alpha = await askForAgent(url, 'alpha', scratch('oac-alpha-'));
+    const info = (await (await fetch(`http://${alpha.host}:${alpha.port}/api/info`)).json()) as {
+      version?: unknown;
+    };
+    expect(info.version).toBe('9.9.9');
+  });
+
+  it('falls back to the hint only when no version was supplied', async () => {
+    // The fallback is honest when nothing better is known (a machine with no opencode), and it is
+    // what `serve` answers in the same situation — but it must be REACHED deliberately, never by
+    // forgetting to pass the version through.
+    const { url } = await startService();
+    const alpha = await askForAgent(url, 'alpha', scratch('oac-alpha-'));
+    const info = (await (await fetch(`http://${alpha.host}:${alpha.port}/api/info`)).json()) as {
+      version?: string;
+    };
+    expect(typeof info.version).toBe('string');
+    expect(info.version?.length).toBeGreaterThan(0);
   });
 
   it('keeps two agents on one service apart — separate workspaces, separate sessions', async () => {
