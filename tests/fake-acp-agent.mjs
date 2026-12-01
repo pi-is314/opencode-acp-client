@@ -225,10 +225,15 @@ function effortOption() {
     category: 'other',
     type: 'select',
     currentValue: effortValue,
+    // ★ dsh's effort picker has a `default` entry (measured: `off`/`high`/`max`/… plus `default`),
+    // and the bridge's "go back to default" path keys off its presence. A fixture without it made
+    // that path unreachable, so a regression that reset the agent to `default` on every re-post
+    // passed the suite while the real client showed `Switched variant to high → default → high`.
     options: [
       { value: 'off', name: 'off' },
       { value: 'high', name: 'high' },
       { value: 'max', name: 'max' },
+      { value: 'default', name: 'default' },
     ],
   }
 }
@@ -1255,7 +1260,10 @@ async function onMessage(msg) {
       // values it advertised, and answer with the full state carrying the new value — which
       // is what lets a test assert the agent really moved, not just that a request was sent.
       if (msg.params?.configId === 'effort') {
-        const levels = ['off', 'high', 'max']
+        // Must match `effortOption()`'s list exactly — a value the option advertises but the
+        // handler refuses is a fixture bug that reads like a bridge bug (a `default` reset came
+        // back as `Invalid params: effort must be one of off, high, max`).
+        const levels = ['off', 'high', 'max', 'default']
         if (!levels.includes(msg.params?.value)) {
           respondError(msg.id, -32602, `Invalid params: effort must be one of ${levels.join(', ')}`)
           return

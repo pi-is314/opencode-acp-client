@@ -2764,8 +2764,16 @@ export class BridgeServer {
           this.log(
             `[bridge] /model: ${providerID}/${modelID} is already this session's model; not switching mid-turn`,
           );
-          if (nextVariant !== previousVariant) {
-            record.pendingVariant = nextVariant ?? 'default';
+          // ★ `undefined` means "the TUI did not mention a variant", NOT "back to default".
+          //
+          // The client re-posts agent + model before EVERY prompt. When that re-post carries no
+          // `variant`, coercing it to `'default'` schedules an effort reset the user never asked
+          // for, and the transcript shows the switch they did not make — measured on a dsh session
+          // with effort `high`: the row read `Switched variant to high`, then `… to default`, then
+          // `… to high` again around the first prompt. Only an EXPLICIT variant is remembered; a
+          // prompt that omits it leaves the session on the effort it already has.
+          if (nextVariant !== undefined && nextVariant !== previousVariant) {
+            record.pendingVariant = nextVariant;
           }
           this.setSessionModel(record, nextModel);
           if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
@@ -3438,13 +3446,18 @@ export class BridgeServer {
     const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
     const option = effortOptions.find(isEffortOption);
     if (!targetVariant) {
-      if (!previousVariant || !option) return;
-      const choices = modeChoicesOf(option);
-      if (choices.some((choice) => choice.value === 'default') && option.currentValue !== 'default') {
-        const configId = String(option.id ?? option.configId);
-        await agent.setConfig(acpSessionId, configId, 'default');
-        this.log(`[bridge] ${configId} -> default`);
-      }
+      // ★ An omitted variant is "the caller has no opinion", NOT "go back to default".
+      //
+      // Measured, and this is the whole of the "the variant flickers three times" report: the
+      // client re-posts agent + model before every prompt, and that re-post carries no `variant`.
+      // For the SAME model the bridge takes the "already selected" short path (below), which calls
+      // this method with `undefined` — and this branch used to see `previousVariant === 'high'`,
+      // find a `default` choice in the picker, and tell the agent to reset. The transcript showed
+      // `Switched variant to high` → `… to default` → `… to high` around the first prompt, none of
+      // which the user asked for.
+      //
+      // A deliberate reset still works: it arrives as the literal value `default`, which is a
+      // truthy target variant and takes the normal path below.
       return;
     }
     if (!option) {

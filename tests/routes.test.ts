@@ -242,7 +242,11 @@ describe('the reasoning-effort option reaches the model picker', () => {
       data: Array<{ providerID?: string; variants?: Array<{ id: string }> }>;
     };
     const real = models.data.find((model) => model.providerID !== 'acp');
-    expect(real?.variants?.map((variant) => variant.id)).toEqual(['off', 'high', 'max']);
+    // `default` is part of the fixture on purpose: dsh's real effort picker has one, and the
+    // bridge's "go back to default" path keys off its presence — a fixture without it made that
+    // path unreachable, which is how a regression that reset the agent on every model re-post
+    // passed the suite while the real client showed the variant flicker.
+    expect(real?.variants?.map((variant) => variant.id)).toEqual(['off', 'high', 'max', 'default']);
   });
 });
 

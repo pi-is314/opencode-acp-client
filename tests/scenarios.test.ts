@@ -4525,6 +4525,69 @@ describe('restored from main while resolving the Windows merge', () => {
     });
     expect(logs.join('\n')).not.toMatch(/\[fake\] set effort=/);
   })
+
+  it('does not schedule a default effort when a mid-turn re-post omits the variant', async () => {
+    // ★ Measured on a dsh session: the transcript read `Switched variant to high`, then
+    // `… to default`, then `… to high` around the first prompt. The client re-posts agent + model
+    // before EVERY prompt, and while a turn runs the bridge takes a short path that REMEMBERS the
+    // requested variant for later. That path coerced an omitted variant to the literal `'default'`
+    // — an effort reset the user never asked for, applied as soon as the turn ended.
+    //
+    // The agent hangs on purpose so the turn is genuinely running when the re-post arrives; that
+    // is the only state in which this branch is reachable.
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: process.cwd(),
+      port: 0,
+      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_EFFORT: '1', FAKE_ACP_HANG: '1' },
+      onLog: (line) => logs.push(line),
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+    const created = (await (
+      await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ location: { directory: process.cwd() } }),
+      })
+    ).json()) as { data: { id: string } };
+    const session = created.data.id;
+    await fetch(`${url}/api/session/${session}/message`).catch(() => undefined);
+
+    // Put the session on `high` first, so a reset to `default` is observable.
+    await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1', variant: 'high' } }),
+    });
+    expect(logs.join('\n')).toMatch(/\[fake\] set effort=high/);
+
+    // A prompt that never finishes, so the next model post lands mid-turn.
+    void fetch(`${url}/api/session/${session}/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ parts: [{ type: 'text', text: 'hang' }] }),
+    }).catch(() => undefined);
+    await new Promise((done) => setTimeout(done, 600));
+
+    logs.length = 0;
+    // The shape the client actually sends: the same model, no `variant` field at all.
+    const response = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'fake', id: 'model-1' } }),
+    });
+    expect([204, 200]).toContain(response.status);
+    // Resume the hung turn so the session can be torn down cleanly.
+    await fetch(`${url}/api/session/${session}/interrupt`, { method: 'POST' }).catch(() => undefined);
+    await new Promise((done) => setTimeout(done, 400));
+
+    // ★ The assertion: an omitted variant is "no opinion", not "back to default". Nothing may be
+    // recorded for later application, and nothing may reach the agent.
+    expect(logs.join('\n')).not.toMatch(/set effort=default|-> default/);
+  })
 });
 
 describe('startup /api/model race and fallback catalog', () => {
