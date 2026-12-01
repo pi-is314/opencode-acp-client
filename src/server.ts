@@ -1155,6 +1155,50 @@ export class BridgeServer {
       located(wanted.length === 0 || wanted.includes('chat') ? models : []);
       return;
     }
+    if (path === '/api/model/default' && method === 'GET') {
+      // ★ `data` is ONE `Model.Info` or null (the spec's shape), never a list.
+      //
+      // Falling through to the catch-all answered `{location, data: []}` — a well-shaped envelope
+      // with an EMPTY ARRAY where the schema promises an object — so the TUI got no default at all
+      // and fell back to the first entry of `/api/model`. Measured with dsh: the agent's own
+      // `configOptions.model` was `codemaker/deepseek-flash` (the session's `model` said so too),
+      // while the TUI showed `deepseek-official/DeepSeek-V4.1-Flash` — the list's first row. Every
+      // new session therefore STARTED on one model and DISPLAYED another.
+      //
+      // The answer is the focused session's own model when it has one (a resumed or adopted
+      // session carries the agent's real choice), else the catalog's first real entry.
+      // ★ This is the FIRST request the TUI makes — before any session exists — so the catalog is
+      //   still the `acp/default` placeholder and every lookup below fails. `/api/model` already
+      //   starts the agent for exactly this reason; without doing it here the answer is a truthful
+      //   `null` that the TUI reads as "no default" and replaces with the LIST'S FIRST ROW.
+      const focused = this.focusRecord();
+      if (this.modelCatalog(focused).models.every((m) => !this.isRealModel(m))) {
+        await this.ensureCatalogSession(focused, asked, 'the default model');
+      }
+      // Any session that carries a model will do: one bridge drives one agent, so they agree. The
+      // order of `state.all()` is not the order sessions were touched, so "the last one" is not a
+      // safe way to pick — the first with a real model is.
+      const catalog = this.modelCatalog().models;
+      const findEntry = (p?: string, m?: string): Record<string, unknown> | undefined =>
+        p && m
+          ? catalog.find(
+              (model) =>
+                String(model['providerID'] ?? '') === p &&
+                String(model['modelID'] ?? model['id'] ?? '') === m,
+            )
+          : undefined;
+      let entry: Record<string, unknown> | undefined;
+      for (const record of this.state.all()) {
+        entry = findEntry(record.model?.providerID, record.model?.modelID);
+        if (entry) break;
+      }
+      if (!entry) {
+        const fallback = this.defaultModel();
+        entry = findEntry(fallback?.providerID, fallback?.modelID);
+      }
+      located(entry ?? null);
+      return;
+    }
     if (path === '/api/provider') {
       located(this.modelCatalog().providers);
       return;
