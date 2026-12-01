@@ -399,7 +399,7 @@ export class Service {
     }
 
     // ★ Advertise the endpoint so a client that knows only the agent's NAME can find it without
-    //   asking the service again — `oc-acp-client ps` shows the name, and "attach to the daemon
+    //   asking the service again — `oc-acp-client service status` shows the name, and "attach to the daemon
     //   for `qwen`" is the natural next thing a person or a script wants to do.
     try {
       writeFileSync(endpointFile, `${JSON.stringify(endpoint, undefined, 2)}\n`);

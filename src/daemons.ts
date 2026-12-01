@@ -8,7 +8,7 @@
  * and the next restore fails with "Internal error" while our own log looks
  * healthy. There is no way to list "the bridges I started" from the process
  * table alone (a manually started `dsh --profile acp` looks identical), so each
- * bridge records itself here and the `ps` command reports it.
+ * bridge records itself here and `service status` reports it.
  *
  * The file is per-process (`<pid>.json`) and removed on a clean shutdown, so a
  * stale entry IS the signal: the process is gone without cleaning up. Nothing
@@ -35,7 +35,8 @@ export interface DaemonRecord {
   /**
    * True when the service started this bridge, so the service may stop it.
    *
-   * ★ `serve` and `--standalone` register here too — they are bridges, and `ps` should show them —
+   * ★ `serve` and `--standalone` register here too — they are bridges, and a status listing
+   *   should show them —
    * but their lifetime belongs to whoever started them, not to a service that happens to start
    * later. opencode draws the same line: its `ensure` only ever looks at the one record in
    * `service.json`, and a standalone server (a private child of one TUI) is invisible to it.
@@ -85,7 +86,7 @@ export function registerDaemon(record: Omit<DaemonRecord, 'pid' | 'startedAt'>, 
     const full: DaemonRecord = { ...record, pid, startedAt: Date.now() };
     writeFileSync(join(dir, `${pid}.json`), `${JSON.stringify(full, undefined, 2)}\n`, 'utf8');
   } catch {
-    /* the bridge works without it; `ps` simply will not list this run */
+    /* the bridge works without it; a status listing simply will not show this run */
   }
 }
 
@@ -102,7 +103,7 @@ export function unregisterDaemon(pid = process.pid): void {
  * Every recorded bridge, newest first, each checked for liveness at call time.
  *
  * A malformed file is skipped rather than thrown: a half-written record must not
- * make `ps` unusable exactly when the user is trying to clean up.
+ * make the listing unusable exactly when the user is trying to clean up.
  */
 export function listDaemons(env: NodeJS.ProcessEnv = process.env): DaemonEntry[] {
   const dir = daemonsDir(env);

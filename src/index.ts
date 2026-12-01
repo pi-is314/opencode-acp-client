@@ -1806,7 +1806,10 @@ function productVersion(): string {
 }
 
 /**
- * `oc-acp-client ps` — every bridge this tool recorded, newest first.
+ * Every bridge this tool recorded, newest first — the data `service status` reads.
+ *
+ * (The `ps` command that used to print it was removed with the resident-bridge work; the reader
+ * stayed because `service status` and `pair` both use it.)
  *
  * Stale entries (a pid that no longer exists) are exactly the cleanup signal:
  * a bridge that exits cleanly removes its own record, so a leftover means
@@ -2043,7 +2046,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   const agents = readSupervisedAgents();
   const shown = wanted ? agents.filter((agent) => agent === wanted) : agents;
   if (wanted && shown.length === 0) {
-    throw new Error(`no agent named ${wanted} is running (see \`oc-acp-client ps\`)`);
+    throw new Error(`no agent named ${wanted} is running (see \`oc-acp-client service status\`)`);
   }
   process.stdout.write(`\n  The service is at ${running.record.url}\n`);
   process.stdout.write(`  Password: ${password}\n`);
@@ -2466,9 +2469,13 @@ async function attachThroughService(
     AGENT_REQUEST_TIMEOUT_MS,
   );
   const url = `http://${endpoint.host}:${endpoint.port}`;
+  // ★ The hint names commands that EXIST. It used to say `ps` / `stop`, which v0.3.1 removed —
+  //   they were the resident-bridge tools, and the service is what replaced them. A user following
+  //   that line got "`ps` is gone: use `oc-acp-client service status`", which is a fine message but
+  //   a poor thing to print at someone who has only just started a bridge.
   process.stderr.write(
     `  bridge for ${identity.name} is running in the background at ${url}\n` +
-      `  (it outlives this terminal; \`oc-acp-client ps\` lists it, \`oc-acp-client stop\` stops it)\n`,
+      `  (it outlives this terminal; \`oc-acp-client service status\` lists it, \`oc-acp-client service stop\` stops it)\n`,
   );
   // ★ The URL is passed as a value, NOT through argv. `--server` is refused on this command line
   //   on purpose ("this tool IS the server"), so a handover that re-typed it would be rejected by
