@@ -23,7 +23,10 @@ service                        one per machine — **every agent's bridge lives 
 **One process, one port per agent.** That is the shape opencode itself has: its background server
 is one process with one port; ours is one process with a port per agent.
 
-`oc-acp-client service status` lists the service and the agents it serves above the bridge table.
+`oc-acp-client service status` lists the service, the agents it serves, and the shared web-UI
+helper below them — the helper being the one child with no agent name (`web UI helper  http://…`),
+which nothing else could show: `ps` reports it as a bare `opencode serve`, indistinguishable from one
+the user started themselves, and `pair` only prints agent bridges.
 
 ### Why this shape
 

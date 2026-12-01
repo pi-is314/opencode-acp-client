@@ -325,13 +325,6 @@ export class BridgeServer {
    */
   private readLoad: { sessionId: string; done: Promise<void> } | null = null;
   /**
-   * Sessions whose transcript read was answered WITHOUT loading, because another
-   * tab was mid-load. If one of them turns out to be the tab on screen (the
-   * startup burst can invert), it is loaded as soon as the focus signal arrives —
-   * one extra load, never the whole burst.
-   */
-  private deferredLoads = new Set<string>();
-  /**
    * The session the client is looking at, for the model catalog.
    *
    * `/api/model` carries only `location[directory]` — no session id — yet the catalog must
@@ -1173,14 +1166,7 @@ export class BridgeServer {
       //
       //   The agent's current model is the one fact we DO have about "default", so it leads. The
       //   rest keep the agent's order.
-      const current = this.currentModelKey(focused);
-      const ordered = current
-        ? [
-            ...models.filter((m) => this.modelKeyOf(m) === current),
-            ...models.filter((m) => this.modelKeyOf(m) !== current),
-          ]
-        : models;
-      located(wanted.length === 0 || wanted.includes('chat') ? ordered : []);
+      located(wanted.length === 0 || wanted.includes('chat') ? models : []);
       return;
     }
     if (path === '/api/model/default' && method === 'GET') {
@@ -1228,7 +1214,20 @@ export class BridgeServer {
       return;
     }
     if (path === '/api/provider') {
-      located(this.modelCatalog().providers);
+      // ★ The client builds its model picker AND its DEFAULT from THIS route, not from
+      //   `/api/model`: each provider carries its own `models[]`, and the first model of the first
+      //   provider is what a fresh screen displays. Measured on the real TUI — reordering
+      //   `/api/model` changed nothing while the footer kept naming the agent's first provider's
+      //   first model (`deepseek-official`/`deepseek-flash`) even though the session's own model
+      //   was `codemaker/deepseek-flash`; narrowing this route to one provider was what moved it.
+      //
+      //   So the same rule as `/api/model` applies here: the agent's current model leads. Its
+      //   provider goes first, and inside that provider the current model goes first.
+      const focused = this.focusRecord();
+      if (this.modelCatalog(focused).models.every((m) => !this.isRealModel(m))) {
+        await this.ensureCatalogSession(focused, asked, 'the provider catalog');
+      }
+      located(this.modelCatalog(focused).providers);
       return;
     }
     if (
@@ -2070,7 +2069,6 @@ export class BridgeServer {
       this.lastViewedSessionId = sessionId;
       // A tab that was answered lazily during the startup burst gets its transcript
       // now that the client says this is the one on screen.
-      this.loadDeferredIfFocused();
       located(record.session);
       return;
     }
@@ -2261,30 +2259,43 @@ export class BridgeServer {
       // reopened client — found the half-built agent, skipped the wait, and served an
       // empty transcript. Measured twice under the full gate and once by hand: the log
       // shows `-> 200 /message` *before* `load answered`.
-      if (record.acpSessionId) {
-        const inFlight = this.readLoad;
-        if (inFlight && inFlight.sessionId === record.session.id) {
+      //
+      // ★ NEVER answer `200 []` for a session that has a transcript but has not loaded yet.
+      //
+      // The old shape answered an empty list when another tab held the load slot (the
+      // "lazy" path), betting that switching tabs would re-read. It does not: the client's
+      // `createSync()` treats any HTTP 200 as final, caches `session.message:<id> = true`
+      // with whatever came back — `[]` included — and never asks again for the life of the
+      // TUI. So every background tab went permanently blank, surviving even a restart
+      // because the cache is keyed by session id. Reported upstream and fixed there by
+      // serialising instead of answering.
+      //
+      // Serialising keeps the property the lazy path existed for: `session/load` is still
+      // ONE at a time, so a workspace-locking backend (dsh) never sees two concurrent
+      // loads. What changes is that a waiting tab now waits its turn and then gets its own
+      // real transcript, instead of being handed an empty one.
+      //
+      // There is no race into a second concurrent load: nothing between leaving the loop
+      // and `loadTranscript` claiming the slot awaits.
+      const isSessionReady = (): boolean =>
+        this.agents.has(record.session.id) && !this.pendingAgents.has(record.session.id);
+      if (record.acpSessionId && !isSessionReady()) {
+        let joinedSameSession = false;
+        while (this.readLoad) {
+          const inFlight = this.readLoad;
+          if (inFlight.sessionId === record.session.id) {
+            joinedSameSession = true;
+            await inFlight.done;
+            if (req.destroyed || res.destroyed || res.writableEnded) return;
+            break;
+          }
           await inFlight.done;
-        } else if (inFlight) {
-          // ★ A background tab, not the one on screen. The client hydrates every
-          // remembered tab's messages ~300ms after connect (native opencode can afford
-          // that: one process, SQLite reads). Here every load is a whole agent process
-          // doing `session/load`/`session/resume` — N tabs = N agents, and a backend that
-          // takes a workspace lock (dsh) refuses the second load outright, so the burst
-          // also broke the tab it did not load. The visible tab's mount read arrives
-          // first (the client's own comment says its syncs win the first slots), so it
-          // gets the load; the others answer from what we have and load when the user
-          // actually opens them, because switching tabs mounts that session and re-reads.
-          // Remember it: if this turns out to be the tab on screen (the startup
-          // burst can invert), it must not stay empty until the user switches away
-          // and back. The focus signal loads it right after the current one.
-          this.deferredLoads.add(record.session.id);
-          this.log(
-            `[bridge] lazy: ${record.session.id} answered without loading ` +
-              `(${inFlight.sessionId} is loading its transcript)`,
-          );
-        } else {
+          // The client gave up on this tab; do not start a load for nobody.
+          if (req.destroyed || res.destroyed || res.writableEnded) return;
+        }
+        if (!joinedSameSession && !isSessionReady()) {
           await this.loadTranscript(record);
+          if (req.destroyed || res.destroyed || res.writableEnded) return;
         }
       }
       // History is whatever the backend replayed on `session/load` - and nothing
@@ -2405,7 +2416,6 @@ export class BridgeServer {
       // is the exit epilogue's widest (and weakest) signal — ranked last, see
       // `epilogueSessionId` in the launcher.
       this.lastViewedSessionId = sessionId;
-      this.loadDeferredIfFocused();
       const idle = Number((body as { idle?: unknown } | undefined)?.idle);
       if (!Number.isFinite(idle)) {
         json({ error: 'idle must be a finite timestamp' }, 400);
@@ -3172,16 +3182,7 @@ export class BridgeServer {
     return { providerID, modelID };
   }
 
-  /** `provider/model` for a catalog entry, the form both sides compare. */
-  private modelKeyOf(model: Record<string, unknown>): string {
-    return `${String(model['providerID'] ?? '')}/${String(model['modelID'] ?? model['id'] ?? '')}`;
-  }
 
-  /** The model the focused session (or, failing that, the catalog) says is current. */
-  private currentModelKey(only?: SessionRecord): string | undefined {
-    const own = only?.model ?? this.state.all().find((record) => record.model)?.model ?? this.defaultModel();
-    return own?.providerID && own.modelID ? `${own.providerID}/${own.modelID}` : undefined;
-  }
 
   private defaultModel(): { providerID: string; modelID: string } | undefined {
     const entry = this.modelCatalog().models.find((model) => this.isRealModel(model));
@@ -5153,7 +5154,65 @@ export class BridgeServer {
       const first = models.findIndex((model) => String(model['modelID'] ?? model['id']) === current);
       if (first > 0) models.unshift(...models.splice(first, 1));
     }
-    return { models, providers: [...providers.values()] };
+
+    // ★ ONE entry per model id.
+    //
+    // `Model.Info.id` is the bare model id, and two providers can advertise the SAME one — dsh
+    // offers `deepseek-flash` on both `codemaker` and `deepseek-official`. The client resolves its
+    // current model by `id` alone, so with two candidates it picks whichever it met first and
+    // reports that provider forever, whatever the list order says: measured on the real TUI, a
+    // session whose own model was `codemaker/deepseek-flash` displayed
+    // `DeepSeek-V4.1-Flash  deepseek-official`, and reordering either catalog route changed
+    // nothing — while removing ONLY the colliding entry fixed it and kept the other 54.
+    //
+    // So the agent's own provider wins the id, and the duplicate is not offered. That is not a
+    // loss of choice the client could act on: the two entries are indistinguishable to it, so
+    // offering both means neither can be selected reliably. Everything else is untouched.
+    const agentCurrent = live
+      .map(({ record, agent }) =>
+        record.acpSessionId ? modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId)) : undefined,
+      )
+      .find((model) => model?.providerID && model.modelID);
+    const currentKey = agentCurrent ? `${agentCurrent.providerID}/${agentCurrent.modelID}` : undefined;
+    const keepByKey = new Set<string>();
+    const deduped: Array<Record<string, unknown>> = [];
+    const byId = new Map<string, Array<Record<string, unknown>>>();
+    for (const model of models) {
+      const id = String(model['id'] ?? model['modelID'] ?? '');
+      const bucket = byId.get(id);
+      if (bucket) {
+        bucket.push(model);
+        continue;
+      }
+      byId.set(id, [model]);
+    }
+    for (const [id, bucket] of byId) {
+      const chosen =
+        (currentKey
+          ? bucket.find((m) => `${String(m['providerID'])}/${String(m['modelID'] ?? m['id'])}` === currentKey)
+          : undefined) ?? bucket[0]!;
+      deduped.push(chosen);
+      keepByKey.add(`${String(chosen['providerID'])}/${String(chosen['modelID'] ?? chosen['id'] ?? id)}`);
+    }
+    if (deduped.length !== models.length) {
+      this.log(
+        `[bridge] catalog: ${models.length - deduped.length} model id(s) offered by more than one provider; ` +
+          `keeping ${currentKey ? `the agent's own provider where it applies, else the first` : 'the first'} ` +
+          `(the client resolves a model by its bare id, so a duplicate can only be picked wrong)`,
+      );
+    }
+    const providersOut = [...providers.values()].map((provider) => {
+      const list = Array.isArray(provider['models'])
+        ? (provider['models'] as Array<Record<string, unknown>>)
+        : [];
+      return {
+        ...provider,
+        models: list.filter((m) =>
+          keepByKey.has(`${String(provider['id'])}/${String(m['modelID'] ?? m['id'])}`),
+        ),
+      };
+    });
+    return { models: deduped, providers: providersOut };
   }
 
   /**
@@ -5259,11 +5318,12 @@ export class BridgeServer {
   private static readonly FOCUS_GAP_MS = 1000;
 
   /**
-   * Load one transcript, owning the single-flight slot.
+   * Load one transcript, claiming the single-flight `readLoad` slot.
    *
-   * Extracted so the focus path can trigger the same load the read path does: the
-   * tab on screen must not stay empty just because a background tab's read won
-   * the startup race.
+   * `/message` calls this only after the slot is free (see the route): a caller that finds
+   * another session loading waits for it and then loads its own, rather than answering an
+   * empty list the client would cache forever. The slot is set synchronously here, with no
+   * `await` in between, so two readers cannot both claim it.
    */
   private async loadTranscript(record: SessionRecord): Promise<void> {
     const load = (async () => {
@@ -5278,26 +5338,9 @@ export class BridgeServer {
       await load;
     } finally {
       if (this.readLoad?.sessionId === record.session.id) this.readLoad = null;
-      this.loadDeferredIfFocused();
     }
   }
 
-  /**
-   * The tab on screen lost the startup race: load it now.
-   *
-   * Called when a lazily answered read turns out to be the focused session — from
-   * the focus signal itself and from the end of whatever load was holding the
-   * slot. Only the focused one is chased; the rest keep the lazy contract.
-   */
-  private loadDeferredIfFocused(): void {
-    const focused = this.lastViewedSessionId;
-    if (!focused || this.readLoad || !this.deferredLoads.has(focused)) return;
-    this.deferredLoads.delete(focused);
-    const record = this.state.get(focused);
-    if (!record?.acpSessionId) return;
-    this.log(`[bridge] lazy: ${focused} is the tab on screen, loading it now`);
-    void this.loadTranscript(record);
-  }
 
   private noteFocus(sessionId: string): void {
     const now = Date.now();

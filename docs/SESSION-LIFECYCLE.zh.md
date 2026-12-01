@@ -12,7 +12,7 @@
 4. "最新会话"、epilogue 回显、恢复的三种结局、标题来源
 5. 时序雷区（每条都对应一次实测故障）
 6. 一张恢复时序图
-7. 多 tab：预取、懒加载、每个 tab 自己的 agent 与模型目录
+7. 多 tab：预取、串行加载、每个 tab 自己的 agent 与模型目录
 
 ## 0. 为什么 session 这么容易出问题
 
@@ -367,7 +367,7 @@ oc-acp-client --session ses_AAA -- dsh
    └─ 用户 Ctrl-C → SIGHUP/SIGINT → server.close → agent dispose → 零孤儿
 ```
 
-## 7. 多 tab：预取、懒加载、每个 tab 自己的 agent 与模型目录
+## 7. 多 tab：预取、串行加载、每个 tab 自己的 agent 与模型目录
 
 ### 7.1 原生 opencode v2 怎么做，我们为什么不照抄
 
@@ -379,18 +379,22 @@ oc-acp-client --session ses_AAA -- dsh
 我们这里一次「需要加载的转写读取」= **一个完整的 agent 进程**做 `session/load`/`session/resume`，
 而带工作区/会话锁的后端（dsh）会直接拒绝第二次持有。所以照抄全量预取 = N 个 agent 进程。
 
-### 7.2 懒加载：同一时刻只加载一个转写
+### 7.2 串行加载：同一时刻只加载一个，但每次读取都能拿到自己的转写
 
 `/message` 的读路径有一条闸：**同一时刻只允许一个转写加载**。
 
 - 可见 tab 的 mount 读先到（客户端源码注释：可见会话的 mount sync 先占连接槽）→ 它拿到加载；
-- 并发到达的后台 tab 读 → 用现有内容回答，并记
-  `[bridge] lazy: ses_… answered without loading (ses_… is loading its transcript)`；
-- 用户切过去时，客户端会 mount 该会话、重新读转写 → 这时闸空了，才真正加载。
+- 并发到达的后台 tab 读 → **等这次加载结束，然后加载自己的转写**
+  （仍然一次一个，所以带工作区锁的后端永远看不到两个持有者）。
 
-这样做不是「兼容性缺口」而是**资源策略**：ACP 只要求「一个会话同一时刻一个持有者」，
-没要求客户端读一次就起一个进程。真 TUI 验证（fake agent）：多 tab 重开时，
-只有一个转写被加载，后台 tab 在切过去之后再加载。
+★ **不能**改成「用现有内容回答」。客户端 `createSync()` 把任何 HTTP 200 都当作最终结果：
+它把 `session.message:<id>` 置为 `true` 并缓存**返回的内容**——**空数组也算**——之后用户切到
+那个 tab 时**不会重读**。缓存按会话 id 记，重启也还在。所以答 `200 []`（旧的 "lazy"）等于
+**永久清空**那个 tab；本节早先把它描述成「无害的资源策略」，那是错的——它是每个后台 tab 的
+数据丢失 bug，在可见 tab 的 `session/load` 慢于客户端 300ms 预取延迟时实测到。
+
+单飞保证没有丢：从等待循环出来到 `loadTranscript` 抢占槽位之间没有任何 `await`，
+所以两个读不会同时开始加载。
 
 ### 7.3 每个 tab 自己的 agent（见 §1.2）
 

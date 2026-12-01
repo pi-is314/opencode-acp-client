@@ -12,7 +12,7 @@
 4. "Newest session", the epilogue line, the three resume outcomes, where the title comes from
 5. The timing traps (each one a measured failure)
 6. A resume sequence diagram
-7. Multiple tabs: prefetch, lazy loading, and each tab's own agent and model catalog
+7. Multiple tabs: prefetch, serialized loading, and each tab's own agent and model catalog
 
 ## 0. Why sessions go wrong so easily
 
@@ -411,7 +411,7 @@ oc-acp-client --session ses_AAA -- dsh
    └─ user Ctrl-C → SIGHUP/SIGINT → server.close → agent dispose → zero orphans
 ```
 
-## 7. Multiple tabs: prefetch, lazy loading, and each tab's own agent and model catalog
+## 7. Multiple tabs: prefetch, serialized loading, and each tab's own agent and model catalog
 
 ### 7.1 What native opencode v2 does, and why we do not copy it
 
@@ -424,20 +424,25 @@ Here one "transcript read that needs loading" = **a whole agent process** doing 
 and a backend that takes a workspace/session lock (dsh) refuses the second holder outright. So copying
 the full prefetch = N agent processes.
 
-### 7.2 Lazy loading: only one transcript loads at a time
+### 7.2 Serialized loading: one transcript loads at a time, and every read gets its own
 
 The `/message` read path has one gate: **only one transcript load at a time**.
 
 - the visible tab's mount read arrives first (client source comment: the visible session's mount sync
   claims the connection slot first) → it gets the load;
-- a background tab's read arriving meanwhile → answered from the existing content, and logged as
-  `[bridge] lazy: ses_… answered without loading (ses_… is loading its transcript)`;
-- when the user switches over, the client mounts that session and re-reads the transcript → the gate is
-  free by then, and only then does the real load happen.
+- a background tab's read arriving meanwhile → **waits for that load to finish, then loads its own
+  transcript** (still one at a time, so a workspace-locking backend never sees two holders).
 
-This is not a "compatibility gap" but a **resource policy**: ACP only requires "one holder per session
-at a time", not that a client read start a process. Verified on the real TUI (fake agent): reopening
-several tabs loads exactly one transcript, and a background tab loads after the switch.
+★ It must NOT be answered from the existing content instead. The client's `createSync()` treats any
+HTTP 200 as final: it caches `session.message:<id>` = `true` with whatever came back — **an empty
+list included** — and does not re-read when the user later switches to that tab. The cache is keyed by
+session id, so it survives a restart too. Answering `200 []` ("lazy") therefore blanked the tab
+**permanently**; an earlier version of this section described it as a harmless resource policy, which
+was wrong — it was a data-loss bug for every background tab, measured when the visible tab's
+`session/load` took longer than the client's 300ms prefetch delay.
+
+The single-flight guarantee is preserved: nothing between leaving the wait loop and `loadTranscript`
+claiming the slot awaits, so two readers cannot both start a load.
 
 ### 7.3 Each tab's own agent (see §1.2)
 

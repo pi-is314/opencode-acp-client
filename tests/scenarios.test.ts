@@ -3459,11 +3459,16 @@ describe('a session remembers which agent created it', () => {
 });
 
 describe('hydrating several remembered tabs at once', () => {
-  it('loads the first transcript and answers a background tab without a second load', async () => {
+  it('loads every remembered tab, one at a time, and never answers an empty transcript', async () => {
     // The client hydrates every remembered tab's messages ~300ms after connect. Native
-    // opencode can afford that (one process, SQLite reads); here each load is a whole
-    // agent process doing session/load, and a single-writer backend refuses the second.
-    // Measured failing shape: N tabs → N agents, and the later loads failed.
+    // opencode can afford that in parallel (one process, SQLite reads); here each load is a whole
+    // agent process doing session/load, and a single-writer backend refuses the second. So the
+    // loads are SERIALIZED — but each tab still gets its own real transcript.
+    //
+    // ★ Answering a not-yet-loaded tab with `200 []` is not a cheaper version of this. The client
+    // caches any 200 permanently (`session.message:<id>` = true), so an empty answer blanks that
+    // tab for the life of the TUI, restart included. That was the old "lazy" contract and it was
+    // a data-loss bug; this test used to assert it.
     const dir = mkdtempSync(join(tmpdir(), 'oac-lazy-tabs-'));
     const mapPath = join(dir, 'sessions.json');
     writeFileSync(
@@ -3519,16 +3524,11 @@ describe('hydrating several remembered tabs at once', () => {
       };
       const visible = (await (await first).json()) as { data: unknown[] };
 
+      // Both tabs, and neither may be empty: the background read waited for the visible tab's
+      // load to finish and then loaded its own.
       expect(visible.data.length).toBeGreaterThan(0);
-      expect(background.data).toEqual([]);
-      expect(logs.join('\n')).toMatch(/lazy: ses_tab_background answered without loading/);
-
-      // Opening that tab later must still load it — lazy, not broken. The client mounts
-      // the session when the user switches, which re-reads the transcript.
-      const opened = (await (await fetch(`${base}/api/session/ses_tab_background/message`)).json()) as {
-        data: unknown[];
-      };
-      expect(opened.data.length).toBeGreaterThan(0);
+      expect(background.data.length).toBeGreaterThan(0);
+      expect(logs.join('\n')).not.toMatch(/answered without loading/);
     } finally {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
@@ -3536,10 +3536,11 @@ describe('hydrating several remembered tabs at once', () => {
     }
   });
 
-  it('loads the tab on screen when it lost the startup race', async () => {
-    // The burst can invert: a background tab's read arrives first and takes the
-    // load, leaving the tab the user is looking at with an empty transcript until
-    // it is re-mounted. The focus signal (the client's singular GET) must fetch it.
+  it('gives the tab that lost the startup race its own transcript too', async () => {
+    // The burst can invert: an off-screen tab's read arrives first and takes the load. The tab the
+    // user is looking at must NOT be answered empty and left that way — it waits for the slot and
+    // then loads. (`200 []` would be cached by the client forever, which is what used to make the
+    // tab on screen look permanently blank.)
     const dir = mkdtempSync(join(tmpdir(), 'oac-lazy-focus-'));
     const mapPath = join(dir, 'sessions.json');
     const entry = (agent: string) => ({
@@ -3581,11 +3582,12 @@ describe('hydrating several remembered tabs at once', () => {
         data: unknown[];
       };
       await (await off).json();
-      // It answered empty (lazy) — the race went the wrong way…
-      expect(onScreen.data).toEqual([]);
-      expect(logs.join('\n')).toMatch(/lazy: ses_on_screen answered without loading/);
+      // The race went the wrong way, and it must not matter: this read queued behind the
+      // off-screen load and came back with a real transcript.
+      expect(onScreen.data.length).toBeGreaterThan(0);
+      expect(logs.join('\n')).not.toMatch(/answered without loading/);
 
-      // …and the client now says that IS the tab on screen. It must be loaded then.
+      // Reading it again (what the client does when it mounts the tab) stays consistent.
       await fetch(`${base}/api/session/ses_on_screen`);
       const after = await (async () => {
         const deadline = Date.now() + 5000;
@@ -3599,7 +3601,8 @@ describe('hydrating several remembered tabs at once', () => {
         return { data: [] as unknown[] };
       })();
       expect(after.data.length).toBeGreaterThan(0);
-      expect(logs.join('\n')).toMatch(/is the tab on screen, loading it now/);
+      // No focus-chasing log: the tab was loaded by its own read, not rescued afterwards.
+      expect(logs.join('\n')).not.toMatch(/is the tab on screen/);
     } finally {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;

@@ -34,11 +34,17 @@ session on that connection with it.
 remembered tab (metadata immediately, then each transcript 300 ms later) — cheap
 there, because one server process reads SQLite. Here a transcript read that has to
 be loaded is a whole agent process doing `session/load`/`session/resume`, and a
-backend with a workspace lock (dsh) refuses the second load. So the bridge loads
-the transcript the visible tab asks for, answers any *concurrent* background
-tab's read from what it has (`[bridge] lazy: … answered without loading`), and
-loads that tab when the user actually opens it — switching tabs mounts the
-session, which re-reads its transcript.
+backend with a workspace lock (dsh) refuses the second load. So `session/load` is
+**single-flight**: one at a time, and a concurrent read for another unloaded tab
+waits its turn and then loads its own transcript.
+
+★ It must not be answered from what the bridge has instead. The client's
+`createSync()` treats any HTTP 200 as final and caches it (`session.message:<id>`
+= `true`) with whatever came back — an empty list included — for the life of the
+TUI and beyond, because the cache is keyed by session id. Answering a
+not-yet-loaded tab `200 []` therefore blanked it permanently, which is what the
+old "lazy" path did. Serialising costs one load per tab the client asks for;
+answering early costs the tab.
 
 ## A turn, end to end
 

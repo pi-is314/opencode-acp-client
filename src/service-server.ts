@@ -4,7 +4,7 @@ import { BridgeServer } from './server.js';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { agentIdentity, agentSlug, type AgentIdentity } from './agent-identity.js';
 import { isAlive } from './daemons.js';
@@ -468,6 +468,27 @@ export class Service {
    * shared because it costs ~150 MB (measured) and what it serves has nothing to do with which
    * agent is driving the session — only with which opencode version is installed.
    */
+  /** Write the helper's endpoint so `service status` (another process) can print it. */
+  #writeHelperRecord(record: { host: string; port: number; pid: number; binary: string }): void {
+    try {
+      mkdirSync(serviceDir(), { recursive: true });
+      writeFileSync(
+        join(serviceDir(), 'helper.json'),
+        `${JSON.stringify({ ...record, writtenAt: Date.now() }, undefined, 2)}\n`,
+      );
+    } catch (error) {
+      this.log(`[service] could not write the helper record: ${String(error)}`);
+    }
+  }
+
+  #forgetHelperRecord(): void {
+    try {
+      rmSync(join(serviceDir(), 'helper.json'), { force: true });
+    } catch {
+      /* nothing to forget */
+    }
+  }
+
   async #ensureHelper(): Promise<{ host: string; port: number }> {
     if (this.#helper && isAlive(this.#helper.child.pid ?? 0)) {
       return { host: this.options.host, port: this.#helper.port };
@@ -511,8 +532,17 @@ export class Service {
       { detached: false, stdio: 'ignore' },
     );
     this.#helper = { child, port };
+    // ★ Publish it where a DIFFERENT process can see it.
+    //
+    // `service status` runs in its own process and reads files; the helper exists only in this one's
+    // memory. Before this, nothing could answer "is the web-UI helper up, and where" — the helper is
+    // the one child a person has no other handle on (it has no agent name, and `ps` shows it as a
+    // plain `opencode serve` indistinguishable from their own). Same directory and lifetime as the
+    // agent endpoint records.
+    this.#writeHelperRecord({ host: this.options.host, port, pid: child.pid ?? 0, binary });
     child.on('exit', () => {
       this.#helper = undefined;
+      this.#forgetHelperRecord();
     });
 
     const deadline = Date.now() + 60_000;
@@ -595,6 +625,11 @@ export class Service {
       } catch {
         /* gone */
       }
+      // The child's own `exit` handler also clears it, but that is a race with this process
+      // exiting; a record left behind would point at a pid nobody owns. (Agent endpoint files are
+      // deliberately kept — they are the port memory the next start reuses. This one is not: a
+      // helper is spawned fresh every time, so there is nothing to remember.)
+      this.#forgetHelperRecord();
     }
     // ★ The endpoint files are NOT removed here, and that is the whole point of keeping them.
     //

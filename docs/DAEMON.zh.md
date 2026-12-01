@@ -21,7 +21,10 @@ service                        一台机器一个，**所有 agent 的桥都在�
 **一个进程，每 agent 一个端口。** 这和 opencode 原版是同一个形状：它的后台 server 就是一个进程、
 一个端口；我们是同一个进程、按 agent 分端口。
 
-`oc-acp-client service status` 会把 service 和它服务的 agent 列在桥表格上方。
+`oc-acp-client service status` 会列出 service、它服务的 agent，并在它们下面列出共享的
+web UI helper —— helper 是唯一一个**没有 agent 名字**的子进程（`web UI helper  http://…`），
+而别的途径都看不到它：`ps` 里它就是一个普通的 `opencode serve`，和用户自己起的那个分不开，
+`pair` 也只打印 agent 的桥。
 
 ### 为什么是现在这个形状
 

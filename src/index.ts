@@ -2035,6 +2035,52 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
       `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
     );
   }
+  // ★ Then the one child that has no agent name: the shared web-UI helper.
+  //
+  // It is an `opencode serve` the service started to lend us the page's bytes. Nothing else can
+  // show it — `ps` lists it as a bare `opencode serve`, indistinguishable from one the user started
+  // themselves, and `pair` only prints agent bridges. A person asking "what is this service
+  // actually running" gets the whole answer here.
+  const helper = readHelperEndpoint();
+  if (helper) {
+    process.stdout.write(
+      `  web UI helper  http://${helper.host}:${helper.port}  ${helper.binary ?? 'opencode serve'}\n`,
+    );
+  }
+}
+
+/**
+ * The web-UI helper the service started, if it is still alive.
+ *
+ * Written by the service when it spawns the helper and removed when that child exits; a record
+ * whose pid is gone is stale (a crash, a `kill -9`) and is dropped here rather than printed.
+ */
+function readHelperEndpoint(): { host: string; port: number; binary?: string } | undefined {
+  const file = join(serviceDir(), 'helper.json');
+  try {
+    const record = JSON.parse(readFileSync(file, 'utf8')) as {
+      host?: string;
+      port?: number;
+      pid?: number;
+      binary?: string;
+    };
+    if (typeof record.port !== 'number' || record.port <= 0) return undefined;
+    if (typeof record.pid === 'number' && record.pid > 0 && !isAlive(record.pid)) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* nothing to clean */
+      }
+      return undefined;
+    }
+    return {
+      host: record.host ?? '127.0.0.1',
+      port: record.port,
+      ...(record.binary ? { binary: record.binary } : {}),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
