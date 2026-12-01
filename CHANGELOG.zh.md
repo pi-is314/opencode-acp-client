@@ -8,6 +8,56 @@
 ---
 ---
 
+## v0.4.0-alpha.1
+
+> **预发布版本。** 不会发到 `latest`；稳定线仍停在 v0.3.1。
+
+### 亮点
+
+#### 一个进程服务所有 agent
+
+`supervisor` 和每个 agent 各自的 daemon 现在是**一个 `service` 进程**。它持有每个 agent 一个桥，
+各自在自己的端口上应答，并把它们列在 `service.json` 的 `agents` 里。文件保留了 opencode 自己的
+五个字段（`id`、`version`、`url`、`password`、`pid`），一字不差 —— 已经认得 opencode 那个
+`service.json` 的读取方不需要任何新代码。
+
+`--standalone` 和 `serve` 仍然是各自进程里的独立 server，和 opencode 一样。其余情况都挂到共享的
+service 上。
+
+代价是真的，也写下来了：现在一个 agent 崩溃可能带走整个 service —— 正因为如此，它装了进程级的兜底
+守卫，只记日志、绝不退出。段错误和 OOM 杀掉仍然是操作系统的事。
+
+#### `serve` 自带 web UI
+
+opencode 的 `serve` **本身就是**那个 web server —— 页面就在它的二进制里 —— 所以它从来不需要一个
+"页面从哪来"的 flag。我们有，而且那两个（`--web-proxy`、`--web-password`）是我们的 help 里唯一
+opencode 没有的东西。
+
+`serve` 现在自己发页面：它为一个 `opencode serve` 取字节（有 service 在跑时全机共用一个，否则自己
+起一个），自己挑端口，自己生成密码写进 `service.json`。loopback 调用方从不带它 —— 这是
+`opencode serve` 自己的规则 —— 所以 TUI、desktop 和本机浏览器都直接能用。
+
+**help 里现在没有任何 opencode 没有的 flag。** 那两个仍然可解析，作为内部参数：service 用它们告诉
+每个桥页面从哪来，web 测试用它们注入一个 v1 helper 去证明版本门控会拒绝它。
+
+### 同时修掉的
+
+- `oc-acp-client daemon -- <agent>` 宣布了一个叫 `node-no-tui` 的 agent：它把已删除的 `--no-tui`
+  塞进 argv，解析器把那个裸词当成了 agent。
+- `--standalone -s <id>` 根本起不来。`-s` 禁止 `-- <agent>`（会话决定 agent），而 `--standalone`
+  又要求一个，两者互斥，于是每一种 resume 形态的私有启动都在第一行就死了。agent 现在从会话映射表取。
+- 没有 `opencode` 二进制会把整个 `serve` 带走：`spawn` 失败会在子进程上发 `error`，而未处理的
+  `error` 事件是一次抛出。现在页面自己失败，`/api/*` 照常应答。
+
+### 验证
+
+完整门控，macOS：类型检查、**566 个单测 / 0 跳过**、355 个文档链接、spec conformance（32 通过 /
+20 说明 / 0 失败）、smoke（20 场景）、entry、service 端到端那一步（**17 项**，包括杀掉一个 agent
+的 ACP 子进程并证明另一个照常应答）、无头浏览器里的 web UI（15 项）、所有真 TUI 模式、以及
+epilogue（12/0）。真 agent 矩阵跑了 9 个 agent，0 失败。
+
+---
+
 ## v0.3.1
 
 ### 重点

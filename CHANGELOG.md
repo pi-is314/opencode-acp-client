@@ -9,6 +9,62 @@ know what changed.
 ---
 ---
 
+## v0.4.0-alpha.1
+
+> **Pre-release.** Not published to `latest`; the stable line stays at v0.3.1.
+
+### Highlights
+
+#### One process serves every agent
+
+The `supervisor` and the per-agent daemons are now **one `service` process**. It holds one bridge
+per agent, each answering on its own port, and lists them in `service.json` as `agents`. The file
+keeps opencode's own five fields (`id`, `version`, `url`, `password`, `pid`) verbatim, so a reader
+that already understands opencode's `service.json` needs no new code.
+
+Both `--standalone` and `serve` remain independent servers in their own process, exactly as
+opencode's do. Everything else attaches to the shared service.
+
+The price is real and written down: an agent crash can now take the whole service, which is why it
+installs process-level guards that log and never exit. A segfault and an OOM kill are still the
+OS's.
+
+#### `serve` carries its own web UI
+
+opencode's `serve` **is** the web server — the page ships in its binary — so it never needed a flag
+for "where does the page come from". Ours did, and those two flags (`--web-proxy`, `--web-password`)
+were the only ones in our help that opencode does not have.
+
+`serve` now serves the page by itself: it starts an `opencode serve` for the bytes (one per machine
+when a service is running, one of its own otherwise), picks the port, and generates the password into
+`service.json`. Loopback callers never present it — `opencode serve`'s own rule – so the TUI, the
+desktop and a local browser just work.
+
+**The help now contains no flag that opencode does not have.** The two remain parseable as internal
+parameters, because the service uses them to tell each bridge where the page comes from and the web
+test uses them to inject a v1 helper and prove the version gate refuses one.
+
+### Also fixed
+
+- `oc-acp-client daemon -- <agent>` announced a bridge for an agent named `node-no-tui`: it pushed
+  the removed `--no-tui` onto argv, and the parser read the stray word as the agent.
+- `--standalone -s <id>` refused to start at all. `-s` forbids `-- <agent>` (the session fixes the
+  agent) while `--standalone` demanded one, so the two were mutually exclusive and every
+  resume-shaped private launch died on its first line. The agent now comes from the session map.
+- A missing `opencode` binary took the whole `serve` down with it: a failed `spawn` emits `error` on
+  the child, and an unhandled `error` event is a throw. The page now fails on its own and `/api/*`
+  keeps answering.
+
+### Verification
+
+The full gate, on macOS: typecheck, **566 unit tests / 0 skipped**, 355 doc links, spec conformance
+(32 pass / 20 note / 0 fail), smoke (20 scenarios), entry, the service end-to-end step (**17
+checks**, including killing one agent's ACP child and proving the other still answers), the web UI in
+a headless browser (15 checks), all real-TUI modes, and the epilogue (12/0). A real-agent matrix
+against 9 agents passed with 0 failures.
+
+---
+
 ## v0.3.1
 
 ### Highlights
