@@ -1746,17 +1746,32 @@ if [ "$MODE" = "restore-tab" ]; then
 
   # The key sequence the owner uses. `ctrl+x` then `l` opens the session list; the row carries
   # the id we are looking for, so wait for *that*, not for the dialog's own chrome.
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 1
-  tmux send-keys -t "$CLIENT" l
-  # The row is labelled with the session's title when the agent reports one (measured with dsh:
-  # "Remember this line"), and with the bare id when it does not (the fixture). Accept either —
-  # asserting only the id failed a restore that had in fact worked.
-  # Case-insensitively: the row shows the session title, and the client title-cases it
-  # ("Remember this line" for the prompt "remember this line"), so an exact match missed a list
-  # that had in fact offered the session.
-  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 30 \
-    || fail "the restarted bridge's session list did not offer $SID"
+  #
+  # ★ The gesture is retried; the clock is not extended. Measured under a full gate: this single
+  # shot timed out at 30 s, and the two assertions right after it passed immediately — the row WAS
+  # offered, `session/load` DID restore the transcript. `l` had been swallowed while the client was
+  # still settling after its restart, so the list had never opened and no amount of waiting would
+  # bring up a dialog nobody had asked for. `MODE=restore-turn` learned this first and carries the
+  # same retry; this mode kept the single shot and failed a whole gate run for it.
+  retry_tab_attempt=0
+  retry_tab_row=0
+  for retry_tab_attempt in 1 2 3 4; do
+    tmux send-keys -t "$CLIENT" C-x
+    sleep 1
+    tmux send-keys -t "$CLIENT" l
+    # The row is labelled with the session's title when the agent reports one (measured with dsh:
+    # "Remember this line"), and with the bare id when it does not (the fixture). Accept either —
+    # asserting only the id failed a restore that had in fact worked. Case-insensitively: the
+    # client title-cases the title, so an exact match missed a list that had offered the session.
+    if wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session in the list' 25; then
+      retry_tab_row=1
+      break
+    fi
+    # Escape whatever half-open state this is in before trying the gesture again.
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 1
+  done
+  [ "$retry_tab_row" = 1 ] || fail "the restarted bridge's session list did not offer $SID"
   ok "the session is offered by the list after a restart"
   save_pane restore-tab-list "$(tmux capture-pane -p -t "$CLIENT")"
   # ★ Select the session instead of pressing Enter on whatever is highlighted. Two records
