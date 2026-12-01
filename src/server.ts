@@ -1152,7 +1152,23 @@ export class BridgeServer {
       );
       const types = new URL(req.url ?? '/', 'http://localhost').searchParams.getAll('types').flatMap((value) => value.split(','));
       const wanted = types.map((value) => value.trim()).filter((value) => value.length > 0);
-      located(wanted.length === 0 || wanted.includes('chat') ? models : []);
+      // ★ The spec says this list is "ordered by release date", and a TUI reads the FIRST row as
+      //   the default when it has nothing better — measured: with ACP there is no release date at
+      //   all (we send `time.released: 0` for every model, because ACP has no such field), so the
+      //   order was whatever the agent advertised, and a dsh session whose own
+      //   `configOptions.model` is `codemaker/deepseek-flash` DISPLAYED `deepseek-official/...`
+      //   simply because that provider came first.
+      //
+      //   The agent's current model is the one fact we DO have about "default", so it leads. The
+      //   rest keep the agent's order.
+      const current = this.currentModelKey(focused);
+      const ordered = current
+        ? [
+            ...models.filter((m) => this.modelKeyOf(m) === current),
+            ...models.filter((m) => this.modelKeyOf(m) !== current),
+          ]
+        : models;
+      located(wanted.length === 0 || wanted.includes('chat') ? ordered : []);
       return;
     }
     if (path === '/api/model/default' && method === 'GET') {
@@ -3134,6 +3150,17 @@ export class BridgeServer {
     const providerID = String(entry['providerID']);
     const modelID = String(entry['modelID'] ?? entry['id']);
     return { providerID, modelID };
+  }
+
+  /** `provider/model` for a catalog entry, the form both sides compare. */
+  private modelKeyOf(model: Record<string, unknown>): string {
+    return `${String(model['providerID'] ?? '')}/${String(model['modelID'] ?? model['id'] ?? '')}`;
+  }
+
+  /** The model the focused session (or, failing that, the catalog) says is current. */
+  private currentModelKey(only?: SessionRecord): string | undefined {
+    const own = only?.model ?? this.state.all().find((record) => record.model)?.model ?? this.defaultModel();
+    return own?.providerID && own.modelID ? `${own.providerID}/${own.modelID}` : undefined;
   }
 
   private defaultModel(): { providerID: string; modelID: string } | undefined {
