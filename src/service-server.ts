@@ -129,6 +129,52 @@ export function watchStdinLease(onClosed: () => void): () => void {
 }
 
 /**
+ * Spawn `opencode serve` for the page's bytes.
+ *
+ * ★ On Windows the binary is usually a `.cmd` shim (`npm`/`pnpm` install one), and Node cannot
+ * execute a batch file directly — `spawn()` answers `EINVAL` and the page never appears. Measured
+ * on the Windows VM: `OPENCODE_BIN=C:/ocv2/node_modules/.bin/opencode.cmd` gave
+ * `[web] could not start the web-UI helper: Error: spawn EINVAL` and `GET /` stayed 404, while
+ * `/api/info` correctly reported 2.4.x — the bridge was fine, only the page was missing.
+ *
+ * The version probe already learned this (`readHelperVersion` runs `cmd.exe /d /s /c` for a
+ * `.cmd`); this is the same fix for the long-running child. A real `.exe` is still spawned
+ * directly, so nothing changes on a platform where the shim is not a batch file.
+ */
+function spawnHelper(binary: string, args: string[]): ChildProcess {
+  const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
+  if (!isBatch) return spawn(binary, args, { detached: false, stdio: 'ignore' });
+  // `cmd.exe /d /s /c "<command line>"` with the whole line quoted is the documented form for
+  // running a batch file from a non-shell spawn; `/s` makes the outer quotes be stripped once.
+  const line = `""${binary}" ${args.map((a) => (/[\s"]/.test(a) ? `"${a}"` : a)).join(' ')}"`;
+  return spawn('cmd.exe', ['/d', '/s', '/c', line], {
+    detached: false,
+    stdio: 'ignore',
+    windowsVerbatimArguments: true,
+  });
+}
+
+/** Stop a helper started by `spawnHelper`, taking its whole tree on Windows. */
+function killHelper(child: ChildProcess): void {
+  const pid = child.pid;
+  if (process.platform === 'win32' && typeof pid === 'number') {
+    // The direct child of a batch spawn is `cmd.exe`; killing only it would leave `opencode serve`
+    // running and holding its port.
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+      return;
+    } catch {
+      /* already gone, or no permission — fall through to the plain signal */
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    /* gone */
+  }
+}
+
+/**
  * Start an `opencode serve` and answer where it is.
  *
  * The page bytes live in that binary — opencode compiles its web UI — so every route that wants to
@@ -153,11 +199,12 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
     );
   }
   const port = await freePort();
-  const child = spawn(
-    binary,
-    ['serve', '--hostname', '127.0.0.1', '--port', String(port), '--cors', 'oc-acp-client-helper://standalone'],
-    { detached: false, stdio: 'ignore' },
-  );
+  const child = spawnHelper(binary, [
+    'serve',
+    '--hostname', '127.0.0.1',
+    '--port', String(port),
+    '--cors', 'oc-acp-client-helper://standalone',
+  ]);
   // ★ A missing or unrunnable binary emits `error` on the child, and an unhandled `error` event on a
   // ChildProcess is a throw — measured with `OPENCODE_BIN=/nonexistent/opencode`: the whole `serve`
   // died on `spawn … ENOENT`, taking `/api/*` with it, because the failure surfaced as an exception
@@ -171,13 +218,7 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
   spawnFailure.catch(() => undefined);
   // One-shot: the caller is a `serve` that owns its own lifetime, so the page lives exactly as long
   // as the bridge that borrowed it.
-  process.once('exit', () => {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      /* gone */
-    }
-  });
+  process.once('exit', () => killHelper(child));
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     // The spawn error (if any) wins immediately: waiting the full minute for a binary that was
@@ -195,11 +236,7 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
       /* not up yet */
     }
   }
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    /* gone */
-  }
+  killHelper(child);
   throw new Error(`the web-UI helper (${binary}) never started answering on port ${port}`);
 }
 
@@ -518,19 +555,15 @@ export class Service {
 
     const port = await freePort();
     this.log(`[service] starting the web-UI helper (${binary} serve --port ${port})`);
-    const child = spawn(
-      binary,
-      [
-        'serve',
-        '--hostname', '127.0.0.1',
-        '--port', String(port),
-        // ★ The marker `ps` and the cleaner look for. `serve` has no flag of its own for this and
-        // rejects unknown ones (measured), so it rides on `--cors`, which takes a free-form origin
-        // and shows up in the command line on all three platforms.
-        '--cors', `oc-acp-client-helper://${process.pid}`,
-      ],
-      { detached: false, stdio: 'ignore' },
-    );
+    const child = spawnHelper(binary, [
+      'serve',
+      '--hostname', '127.0.0.1',
+      '--port', String(port),
+      // ★ The marker `ps` and the cleaner look for. `serve` has no flag of its own for this and
+      // rejects unknown ones (measured), so it rides on `--cors`, which takes a free-form origin
+      // and shows up in the command line on all three platforms.
+      '--cors', `oc-acp-client-helper://${process.pid}`,
+    ]);
     this.#helper = { child, port };
     // ★ Publish it where a DIFFERENT process can see it.
     //
@@ -621,7 +654,7 @@ export class Service {
     this.#agents.clear();
     if (this.#helper) {
       try {
-        this.#helper.child.kill('SIGTERM');
+        killHelper(this.#helper.child);
       } catch {
         /* gone */
       }

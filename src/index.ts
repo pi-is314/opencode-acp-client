@@ -1212,7 +1212,9 @@ export function printHelp(): void {
       H('USAGE'),
       '  oc-acp-client [flags] [<directory>] -- <agent command> [args…]',
       '  oc-acp-client -s <session> | -c [flags]',
-      '  oc-acp-client sessions | ps | upgrade | --help | --version',
+      // ★ No `ps`: it existed in v0.1–v0.3 and is refused by name now. Help must not advertise a
+      //   command that answers with an error — the subcommand list below is the authority.
+      '  oc-acp-client session | upgrade | --help | --version',
       '',
       H('FLAGS'),
       ...helpRows(paint, [

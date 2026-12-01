@@ -43,7 +43,7 @@ history around `318a5e7`:
 
 | Route | What the desktop does with it |
 |---|---|
-| `/api/project` | builds the project tree; every entry needs `worktree`, `sandboxes` and `time` |
+| `/api/project` | builds the project tree. The published `Project` is `{id, canonical, sandboxes, time}` **with `additionalProperties: false`**, and a real `opencode serve` 2.4.1 sends exactly those four (measured). ★ The desktop's own type is `Partial<Project> & {worktree: string}` and it reads `sandboxes` unguarded, so desktop support needs `worktree`/`directory`/`expanded` on top — which the schema forbids, so they arrive as a registered exception in `scripts/check-openapi.py`'s ALLOWED table, together with the desktop work. **They are deliberately not in this build** (see that table's note); on this branch the desktop can add the server but the project list is the spec's four fields |
 | `/api/config` | reads the config document; an empty array is valid JSON and still broke session creation |
 | `/api/session` | lists conversations; a session needs a `model` for the desk to decode it |
 | `/api/model` | fills the model picker |

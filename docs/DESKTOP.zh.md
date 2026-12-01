@@ -40,7 +40,7 @@ TUI 用到的是这套接口里很窄的一部分，desktop 解析得更多，�
 
 | 路由 | desktop 拿它做什么 |
 |---|---|
-| `/api/project` | 建项目树；每一项需要 `worktree`、`sandboxes` 和 `time` |
+| `/api/project` | 建项目树。发布规范里的 `Project` 是 `{id, canonical, sandboxes, time}`，且 **`additionalProperties: false`**；真实 `opencode serve` 2.4.1 也只发这四个（实测）。★ desktop 自己的类型是 `Partial<Project> & {worktree: string}`，而且它读 `sandboxes` 不加保护，所以 desktop 支持需要额外的 `worktree`/`directory`/`expanded` —— 规范不允许，只能作为例外登记在 `scripts/check-openapi.py` 的 ALLOWED 表里，和 desktop 那部分工作一起进。**本构建里是有意没有的**（见那张表的说明）：在这个分支上 desktop 能添加服务器，但项目列表就是规范里的四个字段 |
 | `/api/config` | 读配置文档；空数组是合法 JSON，但仍然让新建会话失败 |
 | `/api/session` | 列出会话；一个会话需要带 `model` 才能被 desktop 解码 |
 | `/api/model` | 填模型选择器 |
