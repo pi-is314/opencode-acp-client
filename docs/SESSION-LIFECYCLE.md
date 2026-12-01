@@ -424,20 +424,23 @@ Here one "transcript read that needs loading" = **a whole agent process** doing 
 and a backend that takes a workspace/session lock (dsh) refuses the second holder outright. So copying
 the full prefetch = N agent processes.
 
-### 7.2 Lazy loading: only one transcript loads at a time
+### 7.2 Serialized single-flight loading: only one transcript loads at a time
 
-The `/message` read path has one gate: **only one transcript load at a time**.
+The `/message` read path has one gate: **only one transcript load (`readLoad`) runs at a time**.
 
 - the visible tab's mount read arrives first (client source comment: the visible session's mount sync
-  claims the connection slot first) → it gets the load;
-- a background tab's read arriving meanwhile → answered from the existing content, and logged as
-  `[bridge] lazy: ses_… answered without loading (ses_… is loading its transcript)`;
-- when the user switches over, the client mounts that session and re-reads the transcript → the gate is
-  free by then, and only then does the real load happen.
+  claims the connection slot first) → it acquires `readLoad` and runs `session/load`;
+- a concurrent background tab's `/message` read arriving meanwhile → awaits the active `readLoad.done`
+  and then runs its own `session/load` once the slot is free (and exits early if the HTTP request is
+  aborted while waiting);
+- it **never** answers `200 []` to skip loading: `opencode` v2.4.3's `createSync()` permanently marks
+  `session.message:<id>` complete on any HTTP 200 response (even `[]`) and will not re-read when the
+  user switches tabs, which would leave the tab permanently blank;
+- sessions whose agent is already initialized (`agents.has(id) && !pendingAgents.has(id)`) bypass the
+  `readLoad` queue immediately.
 
-This is not a "compatibility gap" but a **resource policy**: ACP only requires "one holder per session
-at a time", not that a client read start a process. Verified on the real TUI (fake agent): reopening
-several tabs loads exactly one transcript, and a background tab loads after the switch.
+This preserves strict single-flight `session/load` (protecting workspace-locking backends like `dsh`
+from concurrent loads) while ensuring every prefetched or switched-to tab renders its real transcript.
 
 ### 7.3 Each tab's own agent (see §1.2)
 

@@ -282,20 +282,14 @@ export class BridgeServer {
    */
   private readonly pools = new Map<string, AcpClient>();
   /**
-   * The transcript load a *read* is currently waiting on. See the `/message` route: one
-   * at a time, because a client hydrates every remembered tab at once and each of those
-   * loads belongs to its own agent process here (unlike the native single-process server,
-   * where it is a database read). A second read while one is in flight answers from what
-   * we have instead of starting another load — that is what makes tab hydration lazy.
+   * The transcript load a *read* is currently waiting on. See the `/message` route:
+   * single-flight (one at a time) so workspace-locking backends (e.g. dsh) never see
+   * concurrent `session/load` calls. A concurrent `/message` read for another unloaded
+   * tab waits for this slot to clear and then loads its own transcript rather than
+   * returning `200 []`, because opencode's `createSync()` permanently caches any HTTP
+   * 200 response and will not re-read on tab switch.
    */
   private readLoad: { sessionId: string; done: Promise<void> } | null = null;
-  /**
-   * Sessions whose transcript read was answered WITHOUT loading, because another
-   * tab was mid-load. If one of them turns out to be the tab on screen (the
-   * startup burst can invert), it is loaded as soon as the focus signal arrives —
-   * one extra load, never the whole burst.
-   */
-  private deferredLoads = new Set<string>();
   /**
    * The session the client is looking at, for the model catalog.
    *
@@ -1857,9 +1851,6 @@ export class BridgeServer {
       // fall back to the TUI's native `opencode -s …`, naming neither this
       // product nor an id the native daemon knows.
       this.lastViewedSessionId = sessionId;
-      // A tab that was answered lazily during the startup burst gets its transcript
-      // now that the client says this is the one on screen.
-      this.loadDeferredIfFocused();
       located(record.session);
       return;
     }
@@ -2050,30 +2041,36 @@ export class BridgeServer {
       // reopened client — found the half-built agent, skipped the wait, and served an
       // empty transcript. Measured twice under the full gate and once by hand: the log
       // shows `-> 200 /message` *before* `load answered`.
-      if (record.acpSessionId) {
-        const inFlight = this.readLoad;
-        if (inFlight && inFlight.sessionId === record.session.id) {
+      const isSessionReady = () =>
+        this.agents.has(record.session.id) && !this.pendingAgents.has(record.session.id);
+      if (record.acpSessionId && !isSessionReady()) {
+        // ★ Serialize transcript loads (single-flight), never answer 200 [] while
+        // another tab is loading.
+        //
+        // opencode v2.4.3's `createSync()` permanently caches `state.set(key, true)`
+        // on any HTTP 200 response to `/message` — even `200 []` — and does NOT
+        // re-read when the user later switches to that tab. Previously, answering
+        // `200 []` ("lazy") during `SessionTabsProvider`'s 300ms tab prefetch
+        // poisoned every background tab with an empty transcript for the lifetime
+        // of the TUI whenever the visible tab's `session/load` took >300ms.
+        // Serializing behind `this.readLoad` preserves strict single-flight
+        // `session/load` (protecting workspace-locking backends like dsh) while
+        // ensuring every `/message` read returns its real transcript.
+        let joinedSameSession = false;
+        while (this.readLoad) {
+          const inFlight = this.readLoad;
+          if (inFlight.sessionId === record.session.id) {
+            joinedSameSession = true;
+            await inFlight.done;
+            if (req.destroyed || res.destroyed || res.writableEnded) return;
+            break;
+          }
           await inFlight.done;
-        } else if (inFlight) {
-          // ★ A background tab, not the one on screen. The client hydrates every
-          // remembered tab's messages ~300ms after connect (native opencode can afford
-          // that: one process, SQLite reads). Here every load is a whole agent process
-          // doing `session/load`/`session/resume` — N tabs = N agents, and a backend that
-          // takes a workspace lock (dsh) refuses the second load outright, so the burst
-          // also broke the tab it did not load. The visible tab's mount read arrives
-          // first (the client's own comment says its syncs win the first slots), so it
-          // gets the load; the others answer from what we have and load when the user
-          // actually opens them, because switching tabs mounts that session and re-reads.
-          // Remember it: if this turns out to be the tab on screen (the startup
-          // burst can invert), it must not stay empty until the user switches away
-          // and back. The focus signal loads it right after the current one.
-          this.deferredLoads.add(record.session.id);
-          this.log(
-            `[bridge] lazy: ${record.session.id} answered without loading ` +
-              `(${inFlight.sessionId} is loading its transcript)`,
-          );
-        } else {
+          if (req.destroyed || res.destroyed || res.writableEnded) return;
+        }
+        if (!joinedSameSession && !isSessionReady()) {
           await this.loadTranscript(record);
+          if (req.destroyed || res.destroyed || res.writableEnded) return;
         }
       }
       // History is whatever the backend replayed on `session/load` - and nothing
@@ -2194,7 +2191,6 @@ export class BridgeServer {
       // is the exit epilogue's widest (and weakest) signal — ranked last, see
       // `epilogueSessionId` in the launcher.
       this.lastViewedSessionId = sessionId;
-      this.loadDeferredIfFocused();
       const idle = Number((body as { idle?: unknown } | undefined)?.idle);
       if (!Number.isFinite(idle)) {
         json({ error: 'idle must be a finite timestamp' }, 400);
@@ -3415,14 +3411,13 @@ export class BridgeServer {
             title,
             this.agentBinding(),
           );
-          // The TUI's tab store is event-driven. Returning this row in GET /api/session alone
-          // does not add a newly discovered backend conversation to its tab bar; the same
-          // session.created shape used for normal POST creation makes the titled tab visible.
-          this.hub.emit({
-            type: EVENT.sessionCreated,
-            data: { sessionID: record.session.id, session: record.session },
-            location,
-          });
+          // Do NOT emit `session.created` for preexisting historical sessions discovered
+          // via `session/list`. opencode's `createData` store (`data.ts`) treats
+          // `session.created` as a brand-new empty session and calls
+          // `sync.complete("session.message:" + id)` / `sync.complete("session.pending:" + id)`,
+          // permanently suppressing `/message` fetches and rendering blank transcripts on
+          // tab switch or `/resume`. `GET /api/session` awaits `discoverAgentSessions()`
+          // and returns these sessions directly in the HTTP response.
           imported += 1;
         }
         this.sessionMap.flush();
@@ -5127,11 +5122,10 @@ export class BridgeServer {
   private static readonly FOCUS_GAP_MS = 1000;
 
   /**
-   * Load one transcript, owning the single-flight slot.
+   * Load one transcript while holding the single-flight `readLoad` slot.
    *
-   * Extracted so the focus path can trigger the same load the read path does: the
-   * tab on screen must not stay empty just because a background tab's read won
-   * the startup race.
+   * Concurrent `/message` reads for other unloaded sessions await `this.readLoad.done`
+   * before acquiring the slot, keeping `session/load` strictly serialized.
    */
   private async loadTranscript(record: SessionRecord): Promise<void> {
     const load = (async () => {
@@ -5146,25 +5140,7 @@ export class BridgeServer {
       await load;
     } finally {
       if (this.readLoad?.sessionId === record.session.id) this.readLoad = null;
-      this.loadDeferredIfFocused();
     }
-  }
-
-  /**
-   * The tab on screen lost the startup race: load it now.
-   *
-   * Called when a lazily answered read turns out to be the focused session — from
-   * the focus signal itself and from the end of whatever load was holding the
-   * slot. Only the focused one is chased; the rest keep the lazy contract.
-   */
-  private loadDeferredIfFocused(): void {
-    const focused = this.lastViewedSessionId;
-    if (!focused || this.readLoad || !this.deferredLoads.has(focused)) return;
-    this.deferredLoads.delete(focused);
-    const record = this.state.get(focused);
-    if (!record?.acpSessionId) return;
-    this.log(`[bridge] lazy: ${focused} is the tab on screen, loading it now`);
-    void this.loadTranscript(record);
   }
 
   private noteFocus(sessionId: string): void {

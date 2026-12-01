@@ -155,6 +155,13 @@ elif [ "$MODE" = "mode" ]; then
 elif [ "$MODE" = "variant" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_EFFORT=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
+elif [ "$MODE" = "multi-tab-resume" ]; then
+  # Exercises both blank-resume regressions together:
+  # 1) ACP session/list discovery (must not poison sessions via session.created)
+  # 2) Slow session/load (>300ms TAB_PREFETCH_DELAY) across multiple persisted tabs
+  #    (must serialize single-flight instead of returning a cached 200 []).
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LIST_SESSIONS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_DELAY_SESSION_LOAD_MS=700}"
+  REPLAY_TEXT="${REPLAY_TEXT:-replayed-from-agent}"
 else
   # The default history run uses the interleaved scenario on purpose: text before a tool and
   # text after it is the shape that once made the turn-end event overwrite the final text with
@@ -1763,6 +1770,91 @@ if [ "$MODE" = "restore-tab" ]; then
     printf '%s' "$RELOADED" | grep -q 'acp/unknown' \
       && fail "the restored transcript names the placeholder model (acp/unknown)"
     ok "the restored transcript names a real model"
+  fi
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=multi-tab-resume` — multi-tab startup with session/list + slow session/load.
+#
+# Reopens two persisted tabs against a bridge whose agent advertises session/list and
+# takes >300ms (past opencode's TAB_PREFETCH_DELAY) on session/load. Verifies both tabs
+# fetch `/message?limit=20&order=desc` and render their replayed transcripts instead of
+# getting poisoned by `session.created` or a concurrent `200 []` response.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "multi-tab-resume" ]; then
+  tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  sleep 0.5
+
+  TAB1="ses_multitab010000000000000"
+  TAB2="ses_multitab020000000000000"
+  cat > "$WORK/sessions.json" <<EOF
+{
+  "$TAB1": {
+    "acpSessionId": "listed-agent-session-1",
+    "directory": "$WORK",
+    "title": "Imported old conversation",
+    "updatedAt": 1700000002000,
+    "agent": { "command": "node", "args": ["$REPO/tests/fake-acp-agent.mjs"] }
+  },
+  "$TAB2": {
+    "acpSessionId": "agent-tab-2",
+    "directory": "$WORK",
+    "title": "Second persisted tab",
+    "updatedAt": 1700000001000,
+    "agent": { "command": "node", "args": ["$REPO/tests/fake-acp-agent.mjs"] }
+  }
+}
+EOF
+  mkdir -p "$WORK/xdg-state/opencode/latest/tui" "$WORK/xdg-data" "$WORK/xdg-config" "$WORK/xdg-cache"
+  cat > "$WORK/xdg-state/opencode/latest/tui/tabs.json" <<EOF
+{
+  "global": { "tabs": [], "unread": {} },
+  "cwd": {
+    "$WORK": {
+      "tabs": [
+        { "sessionID": "$TAB1", "title": "Imported old conversation" },
+        { "sessionID": "$TAB2", "title": "Second persisted tab" }
+      ],
+      "unread": {}
+    }
+  }
+}
+EOF
+
+  tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
+     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
+  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the bridge never came up for multi-tab-resume"; exit 1; }
+  ok "bridge ready for multi-tab-resume"
+
+  tmux new-session -d -s "$CLIENT" -x 140 -y 40 \
+    "cd $WORK && XDG_STATE_HOME=$WORK/xdg-state XDG_DATA_HOME=$WORK/xdg-data XDG_CONFIG_HOME=$WORK/xdg-config XDG_CACHE_HOME=$WORK/xdg-cache OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $TAB1"
+  wait_for_pane "$REPLAY_TEXT" 'Tab 1 replayed transcript' 120 \
+    && ok "Tab 1 rendered replayed transcript" \
+    || fail "Tab 1 rendered blank transcript"
+  save_pane multi-tab-resume-tab1 "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # Allow session/list and the 300ms tab prefetch to run, then switch to Tab 2.
+  sleep 1.2
+  tmux send-keys -t "$CLIENT" M-Down
+  sleep 1.5
+  PANE_TAB2="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane multi-tab-resume-tab2 "$PANE_TAB2"
+
+  grep -q "$TAB2/permission" "$LOG" \
+    && ok "switched to Tab 2 ($TAB2)" \
+    || fail "Tab 2 was not visited (M-Down did not switch tabs)"
+  printf '%s' "$PANE_TAB2" | grep -q "$REPLAY_TEXT" \
+    && ok "Tab 2 rendered replayed transcript" \
+    || fail "Tab 2 rendered blank transcript"
+  grep -q "GET /api/session/$TAB1/message ?limit=20&order=desc" "$LOG" \
+    && grep -q "GET /api/session/$TAB2/message ?limit=20&order=desc" "$LOG" \
+    && ok "both tabs fetched /message?limit=20&order=desc" \
+    || fail "one or more tabs skipped /message?limit=20&order=desc"
+  if printf '%s' "$PANE_TAB2" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared during multi-tab-resume"
   fi
   exit "$FAILED"
 fi

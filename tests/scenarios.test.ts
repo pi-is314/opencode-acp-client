@@ -2838,8 +2838,12 @@ describe('the shell id the client chooses', () => {
  * Read `/api/event` over a real socket. `fetch` buffers SSE under vitest and never
  * returns (the reason this file imports `node:http`), so the frames are collected here.
  */
-function collectSse(url: string, ms: number): { frames: string[]; stop: () => void } {
+function collectSse(url: string, ms: number): { frames: string[]; ready: Promise<void>; stop: () => void } {
   const frames: string[] = [];
+  let resolveReady!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
   const req = http.get(url, (res) => {
     let buffer = '';
     res.on('data', (chunk: Buffer) => {
@@ -2849,12 +2853,27 @@ function collectSse(url: string, ms: number): { frames: string[]; stop: () => vo
         if (end < 0) break;
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
-        if (frame.startsWith('data: ')) frames.push(frame.slice('data: '.length));
+        if (frame.startsWith('data: ')) {
+          frames.push(frame.slice('data: '.length));
+          resolveReady();
+        }
       }
     });
   });
-  const timer = setTimeout(() => req.destroy(), ms);
-  return { frames, stop: () => { clearTimeout(timer); req.destroy(); } };
+  req.on('error', () => resolveReady());
+  const timer = setTimeout(() => {
+    resolveReady();
+    req.destroy();
+  }, ms);
+  return {
+    frames,
+    ready,
+    stop: () => {
+      clearTimeout(timer);
+      resolveReady();
+      req.destroy();
+    },
+  };
 }
 
 describe('the shapes the two opencode clients index into', () => {
@@ -3459,12 +3478,12 @@ describe('a session remembers which agent created it', () => {
 });
 
 describe('hydrating several remembered tabs at once', () => {
-  it('loads the first transcript and answers a background tab without a second load', async () => {
-    // The client hydrates every remembered tab's messages ~300ms after connect. Native
-    // opencode can afford that (one process, SQLite reads); here each load is a whole
-    // agent process doing session/load, and a single-writer backend refuses the second.
-    // Measured failing shape: N tabs → N agents, and the later loads failed.
-    const dir = mkdtempSync(join(tmpdir(), 'oac-lazy-tabs-'));
+  it('serializes concurrent transcript reads so no tab receives a cached empty []', async () => {
+    // opencode v2.4.3 caches `state.set("session.message:" + id, true)` on any HTTP 200
+    // response to `/message` (even `200 []`) and never re-reads when the user switches tabs.
+    // Concurrent `/message` reads must serialize single-flight behind `readLoad` (protecting
+    // workspace-locking backends) and return each tab's real transcript.
+    const dir = mkdtempSync(join(tmpdir(), 'oac-serial-tabs-'));
     const mapPath = join(dir, 'sessions.json');
     writeFileSync(
       mapPath,
@@ -3496,7 +3515,7 @@ describe('hydrating several remembered tabs at once', () => {
           FAKE_ACP_MODELS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '700',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '500',
         },
         onLog: (line) => logs.push(line),
       });
@@ -3504,58 +3523,57 @@ describe('hydrating several remembered tabs at once', () => {
       const { host, port } = await server.listen();
       const base = `http://${host}:${port}`;
 
-      // The client syncs each tab's METADATA first (cheap: adoption only), then the
-      // transcripts. Only the bare session read adopts; a subroute of an unknown session
-      // is a 404 by design.
       await fetch(`${base}/api/session/ses_tab_first`);
       await fetch(`${base}/api/session/ses_tab_background`);
 
-      // The visible tab's read starts the one load…
+      // Start the visible tab's load, then send the background tab's read mid-load.
       const first = fetch(`${base}/api/session/ses_tab_first/message`);
       await new Promise((resolve) => setTimeout(resolve, 150));
-      // …and the background tab's read, arriving mid-load, must not start another.
-      const background = (await (await fetch(`${base}/api/session/ses_tab_background/message`)).json()) as {
-        data: unknown[];
-      };
-      const visible = (await (await first).json()) as { data: unknown[] };
+      const second = fetch(`${base}/api/session/ses_tab_background/message`);
+
+      const [visible, background] = (await Promise.all([
+        first.then((r) => r.json()),
+        second.then((r) => r.json()),
+      ])) as [{ data: unknown[] }, { data: unknown[] }];
 
       expect(visible.data.length).toBeGreaterThan(0);
-      expect(background.data).toEqual([]);
-      expect(logs.join('\n')).toMatch(/lazy: ses_tab_background answered without loading/);
+      expect(background.data.length).toBeGreaterThan(0);
 
-      // Opening that tab later must still load it — lazy, not broken. The client mounts
-      // the session when the user switches, which re-reads the transcript.
-      const opened = (await (await fetch(`${base}/api/session/ses_tab_background/message`)).json()) as {
-        data: unknown[];
-      };
-      expect(opened.data.length).toBeGreaterThan(0);
+      // Single-flight guarantee: the second `session/load` starts only after the first answers.
+      const firstDone = logs.findIndex((l) => l.includes('history: load answered'));
+      const secondStart = logs.findIndex((l) => l.includes("asking the agent to load 'agent-background'"));
+      expect(firstDone).toBeGreaterThanOrEqual(0);
+      expect(secondStart).toBeGreaterThan(firstDone);
     } finally {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
       deferredRemovals.push(dir);
     }
   });
+});
 
-  it('loads the tab on screen when it lost the startup race', async () => {
-    // The burst can invert: a background tab's read arrives first and takes the
-    // load, leaving the tab the user is looking at with an empty transcript until
-    // it is re-mounted. The focus signal (the client's singular GET) must fetch it.
-    const dir = mkdtempSync(join(tmpdir(), 'oac-lazy-focus-'));
+describe('session/list discovery SSE contract', () => {
+  it('imports remembered sessions from session/list without emitting session.created over SSE', async () => {
+    // opencode's `createData` store handles `session.created` by calling
+    // `sync.complete("session.message:" + id)` (assuming a brand-new empty session),
+    // which permanently suppresses `/message` fetches and leaves resumed/switched tabs blank.
+    const dir = mkdtempSync(join(tmpdir(), 'oac-list-no-created-'));
     const mapPath = join(dir, 'sessions.json');
-    const entry = (agent: string) => ({
-      acpSessionId: agent,
-      directory: dir,
-      agent: { command: process.execPath, args: [FAKE_AGENT] },
-      updatedAt: Date.now(),
-    });
     writeFileSync(
       mapPath,
-      JSON.stringify({ ses_on_screen: entry('agent-screen'), ses_off_screen: entry('agent-off') }),
+      JSON.stringify({
+        ses_listed_hist: {
+          acpSessionId: 'listed-agent-session-1',
+          directory: dir,
+          title: 'Imported old conversation',
+          agent: { command: process.execPath, args: [FAKE_AGENT] },
+          updatedAt: Date.now() - 60_000,
+        },
+      }),
     );
     const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
     process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
     try {
-      const logs: string[] = [];
       const server = new BridgeServer({
         command: process.execPath,
         args: [FAKE_AGENT],
@@ -3563,43 +3581,33 @@ describe('hydrating several remembered tabs at once', () => {
         port: 0,
         env: {
           FAKE_ACP_MODELS: '1',
+          FAKE_ACP_CAPS_LIST_SESSIONS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '700',
         },
-        onLog: (line) => logs.push(line),
       });
       servers.push(server);
       const { host, port } = await server.listen();
       const base = `http://${host}:${port}`;
-      // Adopt both (cheap metadata reads), then let the OFF-SCREEN tab win the load.
-      await fetch(`${base}/api/session/ses_on_screen`);
-      await fetch(`${base}/api/session/ses_off_screen`);
-      const off = fetch(`${base}/api/session/ses_off_screen/message`);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      const onScreen = (await (await fetch(`${base}/api/session/ses_on_screen/message`)).json()) as {
-        data: unknown[];
-      };
-      await (await off).json();
-      // It answered empty (lazy) — the race went the wrong way…
-      expect(onScreen.data).toEqual([]);
-      expect(logs.join('\n')).toMatch(/lazy: ses_on_screen answered without loading/);
 
-      // …and the client now says that IS the tab on screen. It must be loaded then.
-      await fetch(`${base}/api/session/ses_on_screen`);
-      const after = await (async () => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          const listed = (await (await fetch(`${base}/api/session/ses_on_screen/message`)).json()) as {
-            data: unknown[];
-          };
-          if (listed.data.length > 0) return listed;
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        return { data: [] as unknown[] };
-      })();
-      expect(after.data.length).toBeGreaterThan(0);
-      expect(logs.join('\n')).toMatch(/is the tab on screen, loading it now/);
+      const stream = collectSse(`${base}/api/event`, 3000);
+      await stream.ready;
+
+      const listed = (await (await fetch(`${base}/api/session`)).json()) as {
+        data: Array<{ id: string; title?: string }>;
+      };
+      expect(listed.data.some((s) => s.id === 'ses_listed_hist')).toBe(true);
+
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      stream.stop();
+      const events = stream.frames.map(
+        (frame) => JSON.parse(frame) as { type: string; data?: { sessionID?: string } },
+      );
+      expect(events.some((e) => e.type === 'server.connected')).toBe(true);
+      const poisoned = events.filter(
+        (e) => e.type === 'session.created' && e.data?.sessionID === 'ses_listed_hist',
+      );
+      expect(poisoned).toEqual([]);
     } finally {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
