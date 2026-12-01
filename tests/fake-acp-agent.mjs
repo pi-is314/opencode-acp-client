@@ -676,6 +676,28 @@ async function runPrompt(sessionId, prompt) {
     })
   }
 
+  if (process.env.FAKE_ACP_CHECKLIST === '1') {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-checklist',
+      title: 'checklist_tool',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: {
+        steps: [
+          { title: 'Checklist done', status: 'done' },
+          { title: 'Checklist active', status: 'running' },
+        ],
+      },
+    })
+    update(sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-checklist',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'Updated checklist' } }],
+    })
+  }
+
   if (process.env.FAKE_ACP_CALLBACK) {
     // Deliberately call something we never advertised, to prove the bridge
     // answers with an explicit error instead of leaving the agent hanging.
@@ -1360,6 +1382,36 @@ async function onMessage(msg) {
         update(sessionId, {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'REPLAY_TOOLS_DONE' },
+        })
+      }
+      if (process.env.FAKE_ACP_REPLAY_PLAN === '1') {
+        update(sessionId, {
+          sessionUpdate: 'user_message_chunk',
+          content: { type: 'text', text: 'replay plan check' },
+        })
+        update(sessionId, {
+          sessionUpdate: 'plan',
+          entries: [
+            { content: 'Replay plan step', status: 'completed', priority: 'high' },
+            { content: 'Replay plan active', status: 'in_progress', priority: 'medium' },
+          ],
+        })
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'rep-checklist',
+          title: 'checklist_tool',
+          kind: 'other',
+          status: 'completed',
+          rawInput: {
+            steps: [
+              { title: 'Replay checklist done', status: 'done' },
+              { title: 'Replay checklist next', status: 'todo' },
+            ],
+          },
+        })
+        update(sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'REPLAY_PLAN_DONE' },
         })
       }
       const loadModes =
