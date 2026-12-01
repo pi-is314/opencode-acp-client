@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,5 +138,70 @@ describe('sticky modes', () => {
     const reloaded = new SessionMap(() => {});
     expect(reloaded.modeFor('ses_mode')).toBe('auto');
     expect(reloaded.entries().find(([id]) => id === 'ses_mode')![1].updatedAt).toBe(initialUpdatedAt);
+  });
+});
+
+describe('upgrading a map written by an older release', () => {
+  /**
+   * ★ The contract an upgrade has to keep: a session the user could restore yesterday is still
+   * restorable today.
+   *
+   * Agents are now identified by the command the user typed, and older releases recorded
+   * everything else — `basename(command)` for display, and (in one bad stretch) the RESOLVED path.
+   * A migration at load closes only the gap that cannot be avoided; these three shapes are the
+   * ones that exist in the wild, and each must end up named after something the new rule agrees
+   * with.
+   */
+  const write = (data: unknown): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-migrate-'));
+    const path = join(dir, 'sessions.json');
+    writeFileSync(path, JSON.stringify(data, null, 2));
+    return path;
+  };
+
+  it('leaves a command the user typed exactly as it was', () => {
+    // v0.1.0–v0.3.1 wrote `args.agentCommand` verbatim, so those rows already satisfy the rule.
+    const path = write({
+      ses_typed: { acpSessionId: 'a1', agent: { command: 'dsh', args: ['fish'] }, updatedAt: 2 },
+      ses_abs: { acpSessionId: 'a2', agent: { command: '/usr/local/bin/qwen', args: ['--acp'] }, updatedAt: 1 },
+    });
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = path;
+    const map = new SessionMap(() => {});
+    map.agentFor('ses_typed');
+    map.flush();
+
+    const data = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { agent: { command: string } }>;
+    expect(data.ses_typed.agent.command).toBe('dsh');
+    // A path the user typed is THEIR spelling: shortening it would rename a real agent.
+    expect(data.ses_abs.agent.command).toBe('/usr/local/bin/qwen');
+  });
+
+  it('re-keys a row recorded as the resolved entry file, and only that shape', () => {
+    // The bad stretch: `resolveCommand`'s output went into the map, so one agent had two names and
+    // `-s` refused a session with "it belongs to 'bin.js fish', this bridge drives 'dsh fish'".
+    const path = write({
+      ses_bin: {
+        acpSessionId: 'a3',
+        agent: {
+          command: '/Users/x/.nvm/versions/node/v24/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+          args: ['fish'],
+        },
+        updatedAt: 2,
+      },
+      // A real program behind a version-manager prefix is NOT an entry file: it keeps its path.
+      ses_node: {
+        acpSessionId: 'a4',
+        agent: { command: '/Users/x/.nvm/versions/node/v24/bin/node', args: ['/w/agent.mjs'] },
+        updatedAt: 1,
+      },
+    });
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = path;
+    const map = new SessionMap(() => {});
+    map.agentFor('ses_bin');
+    map.flush();
+
+    const data = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { agent: { command: string } }>;
+    expect(data.ses_bin.agent.command).toBe('dsh');
+    expect(data.ses_node.agent.command).toBe('/Users/x/.nvm/versions/node/v24/bin/node');
   });
 });
