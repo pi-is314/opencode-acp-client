@@ -250,6 +250,13 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
 - **`session/update` 有 14 个变体**（ACP v1.25.0 schema）：我们**翻译 10 种**、`available_commands_update`
   **只记日志**、`notice`/`compaction_update`/`compaction_summary_chunk` **永远不会到达**
   （我们没有宣告 `session.notices` / `session.compaction`，而 opencode v2 也没有对应显示面）。
+  ★ **`plan` 翻译了，但只有 v2.1+ 显示得出来。** 它变成一个已完成的 `todowrite` 工具调用，客户端正是从
+  这个调用渲染 `# Todos` 卡和 `<SidebarTodo>` —— 而那个显示面 **v2.0 根本没有**（opencode PR #35989 把
+  todo 整个删了）。所以 v2.0 客户端上，事件发出来了但没人渲染，和翻译之前长得一模一样。
+  `MODE=todo` 与 `MODE=plan` 都因为同一个原因在 v2.0 上跳过。
+  ★ **别把 todo 上屏的两条路搞混**：agent **真的调用 `todowrite` 工具** 的那条，v2.1+ 上一直就通
+  （`MODE=todo` 证的就是这条，2026-11-22 起）；把 **`plan` 更新** 翻译过去是第二扇门，更晚才加，为的是
+  那些只报计划、不调这个工具的 agent。
 - **取消语义**：`POST /api/session/:id/interrupt`（旧的 `/abort` 同样提供）回
   `200 {interrupted: boolean}`；取消时 ① 把未完成工具收成终止态 ② 把挂起权限回 `cancelled`
   ③ 把挂起的表单按 `cancel` 结掉。e2e 场景 7 断言 agent **真的收到**了 `cancelled`。

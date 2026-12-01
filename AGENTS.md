@@ -272,6 +272,13 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
 - **`session/update` has 14 variants** (ACP v1.25.0 schema): we **translate 10**, `available_commands_update` is
   **logged only**, and `notice`/`compaction_update`/`compaction_summary_chunk` **never arrive at all**
   (we do not advertise `session.notices` / `session.compaction`, and opencode v2 has no surface to show them either).
+  ★ **`plan` is translated, but only v2.1+ can show it.** It becomes a completed `todowrite` tool call, which is
+  what the client renders `# Todos` and `<SidebarTodo>` from — and that surface **does not exist in v2.0**, which
+  removed todo outright (opencode PR #35989). So on a v2.0 client the event is emitted and rendered by nobody,
+  exactly as before this was translated. `MODE=todo` and `MODE=plan` both skip on v2.0 for the same reason.
+  ★ Do not confuse the two ways a todo list reaches the screen: an agent that really calls a **`todowrite` tool**
+  has always worked on v2.1+ (that is what `MODE=todo` proves, since 2026-11-22); translating the **`plan` update**
+  is the second door, added later, for agents that report a plan without calling that tool.
 - **Cancellation semantics**: `POST /api/session/:id/interrupt` (the older `/abort` is served too) answers
   `200 {interrupted: boolean}`; on cancel ① unfinished tools are closed into a terminal state ② pending permissions are answered `cancelled`
   ③ pending forms are settled as `cancel`. E2E scenario 7 asserts that the agent **really received** `cancelled`.
