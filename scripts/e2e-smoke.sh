@@ -262,15 +262,21 @@ SHELL_ID=$(printf '%s' "$SHELL_RESP" | python3 -c \
 echo "  ✓ shell $SHELL_ID"
 
 sleep 2
-OUT=$(curl -s "http://127.0.0.1:$PORT/api/shell/$SHELL_ID/output?cursor=0" \
+# ★ `SHELL_OUT`, not `OUT`. `OUT` above is the PATH of the file the bridge's stdout goes to
+# (`>"$OUT"`), and it is reused for that a dozen times further down. Assigning the shell's OUTPUT
+# TEXT to it here turned every later `>"$OUT"` into a redirect to a file NAMED after that output —
+# and the output is `shell-hello\nshell-err`, so the repository grew a path containing a literal
+# newline (committed in 6777b3e, still present at v0.3.1). Every Linux and macOS run was fine; the
+# Windows job could not check it out at all (`error: invalid path`), which is what finally surfaced it.
+SHELL_OUT=$(curl -s "http://127.0.0.1:$PORT/api/shell/$SHELL_ID/output?cursor=0" \
   | python3 -c 'import sys,json;print((json.load(sys.stdin).get("data") or {}).get("output",""))')
-case "$OUT" in
+case "$SHELL_OUT" in
   *shell-hello*) ;;
-  *) fail "shell output missing stdout: $(printf '%q' "$OUT")" ;;
+  *) fail "shell output missing stdout: $(printf '%q' "$SHELL_OUT")" ;;
 esac
-case "$OUT" in
+case "$SHELL_OUT" in
   *shell-err*) ;;
-  *) fail "shell output missing stderr: $(printf '%q' "$OUT")" ;;
+  *) fail "shell output missing stderr: $(printf '%q' "$SHELL_OUT")" ;;
 esac
 echo "  ✓ output captured (stdout + stderr)"
 
