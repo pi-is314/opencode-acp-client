@@ -20,6 +20,19 @@ import { basename, dirname, join } from 'node:path';
 
 import { agentCommandKey } from './agent-identity.js';
 
+/**
+ * A command string that a RESOLVER produced, rather than one a person typed.
+ *
+ * Legacy map rows stored `resolveCommand`'s output. Those are the only rows this migration may
+ * rewrite: `node_modules` is where a package's real entry lives (what `dsh` → `…/@scope/dsh/lib/
+ * bin.js` looks like), and a version-manager prefix (`…/.nvm/versions/node/v24/bin/node`) is what a
+ * resolved toolchain looks like. Anything else is somebody's own spelling.
+ */
+const RESOLVED_PATH = /[\\/]node_modules[\\/]|[\\/]\.?(nvm|fnm|asdf|volta|pyenv)[\\/]/i;
+
+/** Entry-point file names that say nothing about WHICH program they start. */
+const GENERIC_ENTRY = new Set(['bin', 'cli', 'main', 'index', 'run', 'start', 'app', 'server', 'entry']);
+
 export interface AgentBinding {
   command: string;
   args: string[];
@@ -227,6 +240,73 @@ export class SessionMap {
     if (this.data) return this.data;
     const read = this.readFromDisk(this.path);
     this.data = read.data;
+    // ★ Migrate entries written under the OLD naming rules.
+    //
+    // An agent used to be named after a slug derived from the RESOLVED path, and several versions
+    // of that rule wrote different spellings of one command into the same file:
+    //
+    //     /Users/…/@deepseek-ai/dsh/lib/bin.js    (resolved)
+    //     dsh                                     (what the user typed)
+    //
+    // Under the current rule the agent's identity IS the command as typed, so a session recorded
+    // as `…/lib/bin.js` is now a DIFFERENT agent from the `dsh` the user launches — `-s` refuses it
+    // with "it belongs to 'bin.js fish', this bridge drives 'dsh fish'". The user did not change
+    // anything; only our naming did. Rewriting those rows to the spelling that name was derived
+    // FROM (the basename of the recorded command, plus its arguments) restores them.
+    //
+    // ★ Only ever a shortest-form rewrite: `…/lib/bin.js` → `bin.js` keeps every argument; it does
+    // not invent `dsh`, because nothing in the file says the user typed that. A row whose command
+    // is already a plain name is untouched, and a full path the user really typed stays as it is.
+    let migrated = 0;
+    for (const entry of Object.values(this.data)) {
+      const agent = entry.agent;
+      // ★ ONLY a row whose file is a GENERIC ENTRY POINT is rewritten, and only then is its path
+      // inspected at all.
+      //
+      // The old rule named an agent after the package that owns a generic entry (`…/dsh/lib/
+      // bin.js` → `dsh`), so a legacy row is recognisable by that same shape — `bin`, `cli`,
+      // `index`, `main`. A path ending in a REAL program name is somebody's own spelling
+      // (`/Users/…/bin/node`, `./vendor/agent`) and keeps its name: shortening it would rename a
+      // real agent and make it disagree with the next launch of the same command. That mistake was
+      // measured — a version-manager prefix alone was enough to turn `/Users/…/.nvm/…/bin/node`
+      // into `node`, and every session in the suite started refusing its own bridge.
+      if (!agent) continue;
+      const legacyParts = agent.command.split(/[\\/]/).filter((part) => part.length > 0);
+      const legacyFile = legacyParts.pop();
+      if (!legacyFile) continue;
+      const legacyStem = legacyFile.replace(/\.(exe|cmd|bat|js|mjs|cjs)$/i, '');
+      if (!GENERIC_ENTRY.has(legacyStem.toLowerCase())) continue;
+      if (!RESOLVED_PATH.test(agent.command)) continue;
+      // A resolved path whose file is a generic entry point (`bin`, `cli`, `index`, `main`) names
+      // the PACKAGE, not the program: `…/@deepseek-ai/dsh/lib/bin.js` is what `dsh` resolves to.
+      // Walking up past the entry file and its packaging directory recovers the command the user
+      // typed, which is exactly the rule the old namer applied — so a row that was recorded under
+      // that rule lands back on its own name instead of on `bin.js`.
+      const parts = agent.command.split(/[\\/]/).filter((part) => part.length > 0);
+      const file = parts.pop();
+      if (!file) continue;
+      const stem = file.replace(/\.(exe|cmd|bat|js|mjs|cjs)$/i, '');
+      let recovered = stem;
+      if (GENERIC_ENTRY.has(stem.toLowerCase())) {
+        const packaging = new Set(['lib', 'dist', 'build', 'bin', 'src', 'out', 'esm', 'cjs', 'node_modules']);
+        for (let i = parts.length - 1; i >= 0; i -= 1) {
+          const candidate = parts[i]!.replace(/^@/, '');
+          if (candidate.length === 0 || packaging.has(candidate.toLowerCase())) continue;
+          recovered = candidate;
+          break;
+        }
+      }
+      if (!recovered || recovered === agent.command) continue;
+      entry.agent = { command: recovered, args: [...agent.args] };
+      migrated += 1;
+    }
+    if (migrated > 0) {
+      this.dirty = true;
+      this.log(
+        `[bridge] session map: ${migrated} entr${migrated === 1 ? 'y' : 'ies'} re-keyed to the command's own name ` +
+          `(agents are identified by the command as typed)`,
+      );
+    }
     this.tombstones = new Map(Object.entries(read.tombstones));
     if (Object.keys(this.data).length > 0) {
       this.log(`[bridge] session map: ${Object.keys(this.data).length} remembered id(s) from ${this.path}`);

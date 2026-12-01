@@ -398,6 +398,9 @@ export class Service {
     // themselves: `BridgeServer.state` is per instance and nothing reads `process.cwd()`.
     const bridge = new BridgeServer({
       command: identity.command,
+      // `identity.command` is the path to execute; `request.command` is what the launcher asked
+      // for, which is what the user typed. Identity is named from the latter.
+      typedCommand: request.command,
       args: identity.args,
       directory: request.directory,
       port,

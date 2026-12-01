@@ -174,6 +174,17 @@ export function displayAgentCommand(command: string): string {
 export interface BridgeServerOptions {
   /** Command that launches the ACP agent, `my-agent`. */
   command: string;
+  /**
+   * The same command as the USER typed it, when it differs from `command` (`dsh` vs the
+   * `…/lib/bin.js` it resolves to).
+   *
+   * ★ Identity comes from this one, never from `command`. The map records which agent owns a
+   * session so a later `-s` can refuse a foreign id — and that comparison is only meaningful if
+   * both sides spell the agent the way the user does. Recording the resolved path is how one
+   * launch became two agents (`bin.js fish` vs `dsh fish`) and `-s` refused its own session.
+   * `command` stays what gets executed; this is what gets named.
+   */
+  typedCommand?: string;
   args?: string[];
   /** Working directory exposed to the client and passed to `session/new`. */
   directory: string;
@@ -414,7 +425,10 @@ export class BridgeServer {
    * a restored tab is reattached with ITS agent instead.
    */
   private agentBinding(): AgentBinding {
-    return { command: this.options.command, args: this.options.args ?? [] };
+    return {
+      command: this.options.typedCommand ?? this.options.command,
+      args: this.options.args ?? [],
+    };
   }
 
   async listen(): Promise<{ host: string; port: number }> {

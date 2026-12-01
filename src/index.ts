@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -2227,22 +2227,45 @@ function signalOne(pid: number): void {
  * Reading the files rather than asking the service keeps a listing usable when the service is being
  * restarted, and costs one directory listing.
  */
+/**
+ * The agents the service is really serving.
+ *
+ * ★ Files on disk are not agents. Every endpoint record outlives the process that wrote it — a
+ * killed service, a crashed bridge, an `agents/*.json` from a previous build — and listing them
+ * unfiltered is how `service status` came to show a bridge whose port nothing was listening on,
+ * and how `pair` handed out browser links for dead bridges. The record carries `pid`, so ask the
+ * OS: an entry whose process is gone is not listed, and its file is removed so the next restart
+ * starts clean.
+ */
 function readSupervisedAgents(): string[] {
+  const directory = join(serviceDir(), 'agents');
+  let names: string[];
   try {
-    const directory = join(serviceDir(), 'agents');
-    return readdirSync(directory)
-      .filter((name) => name.endsWith('.json'))
-      .map((name) => {
-        try {
-          const endpoint = JSON.parse(readFileSync(join(directory, name), 'utf8')) as { agent?: string };
-          return typeof endpoint.agent === 'string' ? endpoint.agent : name.replace(/\.json$/, '');
-        } catch {
-          return name.replace(/\.json$/, '');
-        }
-      });
+    names = readdirSync(directory).filter((name) => name.endsWith('.json'));
   } catch {
     return [];
   }
+  const alive: string[] = [];
+  for (const name of names) {
+    const file = join(directory, name);
+    let endpoint: { agent?: string; pid?: number; port?: number } = {};
+    try {
+      endpoint = JSON.parse(readFileSync(file, 'utf8')) as typeof endpoint;
+    } catch {
+      /* unreadable: treated as dead below */
+    }
+    const label = typeof endpoint.agent === 'string' ? endpoint.agent : name.replace(/\.json$/, '');
+    if (typeof endpoint.pid === 'number' && !isAlive(endpoint.pid)) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* nothing to do; it is simply not listed */
+      }
+      continue;
+    }
+    alive.push(label);
+  }
+  return alive;
 }
 
 
@@ -2545,8 +2568,14 @@ async function attachThroughService(
   const endpoint = await requestAgent(
     service,
     {
-      command: identity.command,
-      args: identity.args,
+      // ★ The command as it will be SPOKEN, not the path that gets executed. `identity.command` is
+      // `resolveCommand`'s output (`dsh` → `…/@deepseek-ai/dsh/lib/bin.js`), and the service keys
+      // its agent list — and thus every state directory — on whatever name it is handed. Sending
+      // the resolved path is what named a daemon `…/lib/bin.js fish` while the user had typed
+      // `dsh fish`, so the same agent appeared twice and its sessions were refused between the two
+      // spellings.
+      command,
+      args: commandArgs,
       directory: args.directory,
       ...(args.agentName ? { name: args.agentName } : {}),
       ...(resume.resume ? { resume: resume.resume } : {}),
@@ -2837,6 +2866,9 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
 
   const server = new BridgeServer({
     command: args.agentCommand!,
+    // The user's own spelling, kept beside the resolved path so the map and the "is this your
+    // agent?" comparison both speak the language the user typed.
+    typedCommand: args.agentCommand,
     args: args.agentArgs,
     directory: args.directory,
     host: args.host,
