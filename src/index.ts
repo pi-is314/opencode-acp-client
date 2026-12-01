@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
@@ -147,7 +147,7 @@ interface ParsedArgs {
    */
   bridgeCommand?: 'sessions' | 'upgrade' | 'service' | 'pair';
   /** `service start|stop|status`. */
-  serviceAction?: 'start' | 'stop' | 'status';
+  serviceAction?: 'start' | 'stop' | 'status' | 'restart';
   /** `--agent-name <name>`: the identity this daemon answers to. */
   agentName?: string;
   /** `--no-service`: run alone, without the shared service. */
@@ -516,7 +516,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   /** `session` was typed, so its next word (`list`) belongs to it. */
   let sawSessionWord = false;
   /** `service start|stop|status`. */
-  let serviceAction: 'start' | 'stop' | 'status' | undefined;
+  let serviceAction: 'start' | 'stop' | 'status' | 'restart' | undefined;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
   let sessionsLimit = DEFAULT_PAGE;
@@ -611,7 +611,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         );
       }
     }
-    if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status')) {
+    if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
       serviceAction = arg;
       lastWasService = false;
       continue;
@@ -1220,7 +1220,7 @@ export function printHelp(): void {
         // read as "the sessions it started".
         ['session list', 'History: conversations this tool remembers, newest first'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
-        ['service <a>', 'start | stop | status the background server (opencode\'s wording: Manage the background server)'],
+        ['service <a>', 'start | restart | stop | status the background server'],
         ['pair', 'Print the service password and a tokenised link for each running agent'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
@@ -1961,6 +1961,19 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   // `service.json` by hand — and `ps` shows one pid for every agent, so the process table cannot
   // tell them apart either. It sits BELOW the first line so `service status | head -1` still
   // behaves exactly like opencode's.
+  if (action === 'restart') {
+    // opencode has `service restart`; stop-then-start is exactly what it does, and doing it here
+    // rather than as two commands keeps the window where neither is running as short as the stop.
+    const running = findService();
+    if (running) await stopService(running.record, 'service restart');
+    const record = await ensureService({
+      version: PACKAGE_VERSION,
+      onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
+      ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+    });
+    process.stdout.write(`${record.url}\n`);
+    return;
+  }
   if (action === 'start') {
     const record = await ensureService({
       version: PACKAGE_VERSION,
@@ -2110,6 +2123,8 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     host: '127.0.0.1',
     port: args.servicePort ?? 0,
     version: PACKAGE_VERSION,
+    // It is spawned detached with `stdio: 'ignore'`, so without this nothing it says survives.
+    logFile: defaultLogPath(),
     ...(serviceClientVersion
       ? {
           clientVersion: `${serviceClientVersion.major}.${serviceClientVersion.minor}.${serviceClientVersion.patch}`,
@@ -2404,13 +2419,32 @@ function runToCompletion(command: string, argv: string[], log: (line: string) =>
  * default sink is a file rather than stderr, and the path is printed once,
  * before the TUI starts, while the terminal is still ours.
  */
+/**
+ * Where a TUI-owning run writes its log: `<state>/log/<timestamp>.log`.
+ *
+ * The timestamp sorts, so `ls -t` gives the newest run first, and two runs in the same second get a
+ * distinct name rather than appending to one another — `bridge.log` used to mean the second run's
+ * evidence was mixed into the first's.
+ */
+function defaultLogPath(): string {
+  const dir = join(process.env['OPENCODE_ACP_CLIENT_STATE'] ?? join(homedir(), '.opencode-acp-client'), 'log');
+  mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace(/-?Z$/, '');
+  let file = join(dir, `${stamp}.log`);
+  for (let n = 2; existsSync(file); n += 1) file = join(dir, `${stamp}-${n}.log`);
+  return file;
+}
+
 function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: string } {
   // ★ `--bridge-log` is gone; the file still needs a destination when the TUI owns the terminal.
   // An environment switch is where every other debug knob already lives, and it keeps the flag list
   // matching opencode's.
-  const path =
-    process.env['OPENCODE_ACP_CLIENT_LOG'] ||
-    (args.launch ? join(mkdtempSync(join(tmpdir(), 'acp-bridge-')), 'bridge.log') : undefined);
+  // ★ A FIXED directory, not a fresh temp dir per run. `mkdtemp` under `$TMPDIR` meant the log of a
+  //   service-hosted bridge could not be found afterwards at all — the terminal never printed a path
+  //   there, and a temp directory is collected on reboot — so "the tool misbehaved" had no evidence
+  //   to look at. opencode keeps its own at `<data>/log/<timestamp>.log`; this is the same idea in
+  //   our own state directory, so the newest run is always `ls -t ~/.opencode-acp-client/log | head -1`.
+  const path = process.env['OPENCODE_ACP_CLIENT_LOG'] || (args.launch ? defaultLogPath() : undefined);
   if (!path) return { log: (line) => process.stderr.write(`${line}\n`), where: 'stderr' };
   const stream = createWriteStream(path, { flags: 'a' });
   // Everything that writes to the terminal must go through here, or it tears the TUI's

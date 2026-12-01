@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { BridgeServer } from './server.js';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { dirname } from 'node:path';
@@ -48,6 +48,8 @@ export interface ServiceOptions {
    * then the honest answer, and it is the same answer `serve` gives in that case.
    */
   readonly clientVersion?: string;
+  /** Where every hosted bridge's log lines go; absent means the host has a terminal of its own. */
+  readonly logFile?: string;
   /** The password the web UI requires; generated once and shared by every daemon here. */
   readonly webPassword?: string;
   /** The opencode binary to borrow the web UI's static files from, when one is asked for. */
@@ -201,6 +203,24 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
   throw new Error(`the web-UI helper (${binary}) never started answering on port ${port}`);
 }
 
+/**
+ * Append one line to a log file, creating the directory on first use.
+ *
+ * Deliberately not a stream: the service may host several bridges for hours and write rarely, and a
+ * per-bridge stream to the same file interleaves badly. An append per line keeps the order the lines
+ * were produced in, which is the only property that matters when reading a failure back.
+ */
+const Logger = {
+  write(file: string, line: string): void {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      appendFileSync(file, `${line}\n`);
+    } catch {
+      /* a log that cannot be written must never take the service with it */
+    }
+  },
+};
+
 export class Service {
   readonly #agents = new Map<string, ManagedAgent>();
   #server: http.Server | undefined;
@@ -215,6 +235,11 @@ export class Service {
 
   private log(line: string): void {
     this.options.onLog?.(line);
+    // ★ A service host has no terminal: it is spawned detached with its own stdio (`ensureService`
+    //   passes `stdio: 'ignore'`), so everything a bridge says — including why an agent failed to
+    //   start — went nowhere. Every hosted bridge's line lands in the service log, which is the one
+    //   file a person can open afterwards.
+    if (this.options.logFile) Logger.write(this.options.logFile, line);
   }
 
   async listen(): Promise<{ host: string; port: number }> {
