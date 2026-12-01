@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { BridgeEvent, Location, ToolPart } from '../src/contract.js';
 import { projectMessage } from '../src/project.js';
 import { BridgeState } from '../src/state.js';
-import { AcpTranslator, mapToolStatus, toolOutput, withClientInputKey } from '../src/translate/events.js';
+import { AcpTranslator, isPartialToolInput, mapToolStatus, toolOutput, withClientInputKey } from '../src/translate/events.js';
 
 const LOCATION: Location = {
   directory: '/tmp/work',
@@ -690,6 +690,94 @@ describe('the input key the client renders from', () => {
     expect(withClientInputKey({ plan: 'plain text', steps: 5 }, 'other', 'other')).toEqual({
       plan: 'plain text',
       steps: 5,
+    });
+  });
+});
+
+describe('search, web and shell argument names are normalised additively', () => {
+  // OpenCode v2 reads `input.pattern` (<Glob>/<Grep>), `input.query` (<WebSearch>),
+  // `input.url` (<WebFetch>) and `input.workdir` (<Shell>); an agent may name those
+  // arguments anything. Measured: 15/15 `search_web` cards stuck on "Searching content…"
+  // because `input.query` was never populated.
+  it('populates input.pattern for code/content search argument spellings', () => {
+    expect(withClientInputKey({ Pattern: 'TODO' }, 'search', 'grep', 'grep')).toMatchObject({ pattern: 'TODO' });
+    expect(withClientInputKey({ Regex: 'x+y' }, 'other', 'rg', 'grep')).toMatchObject({ pattern: 'x+y' });
+    expect(withClientInputKey({ File_Pattern: '*.ts' }, 'search', 'glob', 'glob')).toMatchObject({ pattern: '*.ts' });
+    expect(withClientInputKey({ Glob: '**/*.js' }, 'search', 'find files', 'glob')).toMatchObject({ pattern: '**/*.js' });
+    // `query`/`search` become `pattern` only for a non-websearch tool — and do not leak `query`.
+    expect(withClientInputKey({ Query: 'async await' }, 'search', 'search_code', 'grep')).toEqual({
+      Query: 'async await',
+      pattern: 'async await',
+    });
+    expect(withClientInputKey({ Search: 'term' }, 'search', 'lookup', 'grep')).toMatchObject({ pattern: 'term' });
+  });
+
+  it('keeps a websearch query as input.query, never as input.pattern', () => {
+    expect(withClientInputKey({ Query: 'opencode v2' }, 'search', 'search_web', 'websearch')).toMatchObject({
+      query: 'opencode v2',
+    });
+    expect(withClientInputKey({ Search_Query: 'opencode v2' }, 'other', 'web search', 'websearch')).toMatchObject({
+      query: 'opencode v2',
+    });
+    expect(withClientInputKey({ Q: 'rust tokio' }, 'other', 'search_web', 'websearch')).toMatchObject({
+      query: 'rust tokio',
+    });
+    expect(withClientInputKey({ Query: 'x' }, 'search', 'websearch', 'websearch')).not.toHaveProperty('pattern');
+  });
+
+  it('populates input.url for fetch argument spellings', () => {
+    expect(withClientInputKey({ Uri: 'https://opencode.ai' }, 'fetch', 'open page', 'webfetch')).toMatchObject({
+      url: 'https://opencode.ai',
+    });
+    expect(withClientInputKey({ URL: 'https://x.dev' }, 'other', 'webfetch', 'webfetch')).toMatchObject({
+      url: 'https://x.dev',
+    });
+  });
+
+  it('populates input.workdir for shell working-directory spellings', () => {
+    // `<Shell>` renders `cd <workdir> && <command>`.
+    expect(
+      withClientInputKey({ CommandLine: 'git status', Cwd: '/tmp/work' }, 'execute', 'run_command', 'shell'),
+    ).toMatchObject({ command: 'git status', workdir: '/tmp/work' });
+    expect(
+      withClientInputKey({ command: 'ls', WorkingDirectory: '/srv/app' }, 'execute', 'shell', 'shell'),
+    ).toMatchObject({ workdir: '/srv/app' });
+    expect(withClientInputKey({ command: 'ls', workdir: '/keep' }, 'execute', 'shell', 'shell')).toEqual({
+      command: 'ls',
+      workdir: '/keep',
+    });
+    expect(isPartialToolInput({ Cwd: '/tmp/work' })).toBe(true);
+    expect(isPartialToolInput({ WorkingDirectory: '/srv/app' })).toBe(true);
+  });
+
+  it('does not leak card-specific keys onto unrelated generic or non-matching tools', () => {
+    expect(
+      withClientInputKey(
+        { Query: 'SELECT 1', Cwd: '/app', Uri: 'https://db.internal', Pattern: '*' },
+        'other',
+        'sql_query',
+        'sql_query',
+      ),
+    ).toEqual({
+      Query: 'SELECT 1',
+      Cwd: '/app',
+      Uri: 'https://db.internal',
+      Pattern: '*',
+    });
+  });
+
+  it('never overwrites or deletes what the agent sent', () => {
+    expect(withClientInputKey({ Pattern: 'mine', pattern: 'keep' }, 'search', 'grep', 'grep')).toEqual({
+      Pattern: 'mine',
+      pattern: 'keep',
+    });
+    expect(withClientInputKey({ pattern: null, Pattern: 'fallback' }, 'search', 'grep', 'grep')).toEqual({
+      pattern: null,
+      Pattern: 'fallback',
+    });
+    expect(withClientInputKey({ Uri: 'https://a.dev', url: 'https://keep.dev' }, 'fetch', 'fetch', 'webfetch')).toEqual({
+      Uri: 'https://a.dev',
+      url: 'https://keep.dev',
     });
   });
 });

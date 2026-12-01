@@ -204,6 +204,23 @@ Two rules that exist because breaking them was measured:
   already added a `path`/`command` by the time the normalised copy exists, so inferring from it read
   `{n: 1}` as `read` on the strength of a field we ourselves had invented.
 
+Three name-based routes fire **before** the shape, because the shape cannot settle them
+(each measured in live sessions, pinned in `tests/tool-names.test.ts`):
+
+- ★ **A name that spells out WEB search beats the `query`-means-grep rule.** All 15
+  `search_web` calls in the measured sessions carried `{ query }` — the shape rule routed every
+  one to `<Grep>`, stuck on "Searching content…". `kind: "fetch"` plus a query is the same intent.
+- ★ **grep vs glob is decided by name alone** when the shape is `{pattern}`: both cards read
+  `input.pattern`, so only the name says WHICH search (`glob`, `find files` — the space form
+  matters when `name` is absent and the title is the fallback name). OpenCode v2 has no `list`
+  renderer, so file-finding never lands there.
+- ★ **A multi-file change belongs on `patch`.** An `apply_patch`-shaped name never lands on
+  `edit`, and an `edit` whose metadata carries more than one file is monotonically upgraded to
+  `patch` — `<Edit>` renders `files[0]` only, `<ApplyPatch>` renders all of them. When >1 file is
+  present on the initial `tool_call`, the live row starts directly on `patch`; when additional files
+  arrive on a later `tool_call_update`, the stored state and `session/load` replay upgrade to `patch`
+  as well.
+
 Two things the inference deliberately does **not** touch:
 
 - A tool that manages other agents or jobs (`list_agents`, `send_message`, `job_list`) keeps its
@@ -337,8 +354,10 @@ v2.2.0 against an agent whose file arguments are `file_path`).
 We bridge it in two layers (most reliable first), without special-casing any agent:
 1. Case-insensitive matching on argument names that explicitly name the client's field
    (`Path`/`file_path` → `path`, `Content`/`file_text` → `content` when not an edit pair,
-   `CommandLine`/`cmd` → `command`, `StartLine`/`EndLine` → `offset`/`limit`) — this works even
-   for relative paths and `kind: "other"`.
+   `CommandLine`/`cmd` → `command`, `StartLine`/`EndLine` → `offset`/`limit`,
+   `Pattern`/`regex` → `pattern` for `glob`/`grep`, `Query`/`q` → `query` for `websearch`,
+   `Url`/`uri` → `url` for `webfetch`, `Cwd`/`WorkingDirectory` → `workdir` for `shell`) — this
+   works even for relative paths and `kind: "other"`.
 2. When no named key matched, `kind` (`read`/`edit`/`delete`/`move`/`write`, `execute`) falls back
    to the first value that looks like a path (`/` / `~/` / `./`) or non-JSON command string.
 

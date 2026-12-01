@@ -960,16 +960,6 @@ export class AcpTranslator {
     const raw = update['rawInput'];
     const previous = this.toolInputs.get(callId);
     const merged = mergeToolInput(previous, raw);
-    // ACP's `rawInput` is free-form ("Any JSON value is accepted"), and the ACP `kind` is
-    // what names the category — but opencode's TUI renders a tool from ITS OWN input field
-    // names (`input.path` for read/edit, `input.command` for execute). An agent that says
-    // `kind: "read"` with `{file_path: …}` is perfectly conformant and still rendered as an
-    // empty "Preparing edit…"/"Reading file…" row, because `input.path` does not exist.
-    // So: when `kind` tells us the category, add the key the client reads, taking the value
-    // from whatever the agent did send. This looks at the AGENT'S KIND, never at a
-    // particular agent's field names — `file_path`, `filePath`, `path` all work.
-    const normalized =
-      merged === undefined ? undefined : withClientInputKey(merged, update['kind'], update['title']);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
 
     const partId = this.toolParts.get(callId);
@@ -1001,14 +991,24 @@ export class AcpTranslator {
     // ★ The name is decided HERE, after the input is known and non-partial, because the input is
     // the most reliable signal an adapter gives us (see `inferToolName`). It is still fixed at
     // first non-partial sighting: a later frame's title must never rename the row (`knownName`).
-    // ★ `merged`, NOT `normalized`: `withClientInputKey` has already added a `path`/`command` key by
-    // the time `normalized` exists, so inferring from it would read our own synthesised field as if
-    // the agent had sent it (`{n: 1}` became `read` that way, because the sanitising step gave it a
-    // `path`).
-    const name =
+    // ★ `merged`, NOT `normalized`: `withClientInputKey` adds client-expected keys, so inferring
+    // from it would read our own synthesised field as if the agent had sent it.
+    const resolvedName =
       knownName ??
       (looksLikeSubagent ? 'task' : inferToolName(reportedName, update['kind'], merged, update['content']));
-    if (knownName === undefined) this.toolNames.set(callId, name);
+    const presentation = resolveToolPresentation({
+      name: resolvedName,
+      rawInput: merged,
+      kind: update['kind'],
+      title: update['title'],
+      update,
+      prevMetadata: existing?.type === 'tool' ? (existing.state.metadata ?? {}) : {},
+      prevFileSource: this.toolFileSources.get(callId) ?? 0,
+      directory: record.session.directory,
+    });
+    this.toolFileSources.set(callId, presentation.fileSource);
+    const { name, normalizedInput: normalized } = presentation;
+    if (knownName === undefined || knownName !== name) this.toolNames.set(callId, name);
 
     let id = partId;
     if (!id) {
@@ -1016,16 +1016,8 @@ export class AcpTranslator {
       id = this.state.newId('prt');
       this.toolParts.set(callId, id);
     }
-    const prevMetadata = existing?.type === 'tool' ? (existing.state.metadata ?? {}) : {};
-    const prevSource = this.toolFileSources.get(callId) ?? 0;
-    const resolvedMeta = resolveToolMetadata(update, prevMetadata, prevSource, {
-      toolName: name,
-      input: normalized,
-      directory: record.session.directory,
-    });
-    this.toolFileSources.set(callId, resolvedMeta.fileSource);
     const mergedMetadata = {
-      ...resolvedMeta.metadata,
+      ...presentation.metadata,
       ...(this.childMeta.get(callId) ?? {}),
     };
     const part: Part = {
@@ -1299,7 +1291,7 @@ export function isPartialToolInput(input: unknown): boolean {
   if (typeof input === 'object') {
     const keys = Object.keys(input as Record<string, unknown>);
     if (keys.length === 0) return true;
-    return keys.every((key) => key === 'cwd' || key === 'workdir');
+    return keys.every((key) => WORKDIR_KEY_SET.has(key.toLowerCase()));
   }
   return false;
 }
@@ -1394,6 +1386,26 @@ const OLD_SIDE_KEYS = ['old_string', 'oldtext', 'old_str', 'target'] as const;
 const COMMAND_KEYS = ['command', 'commandline', 'cmd', 'script', 'shell'] as const;
 const START_LINE_KEYS = ['startline', 'start_line'] as const;
 const END_LINE_KEYS = ['endline', 'end_line'] as const;
+/** `<Glob>` / `<Grep>` read `input.pattern`; a code-search tool may name it anything. */
+const PATTERN_KEYS = ['pattern', 'regex', 'file_pattern', 'glob', 'query', 'search'] as const;
+/** `<WebSearch>` reads `input.query`. */
+const QUERY_KEYS = ['query', 'search_query', 'q'] as const;
+/** `<WebFetch>` reads `input.url`. */
+const URL_KEYS = ['url', 'uri'] as const;
+/** `<Shell>` renders `cd <workdir> && <command>` from `input.workdir`. */
+const WORKDIR_KEYS = ['workdir', 'working_directory', 'workingdirectory', 'cwd'] as const;
+const WORKDIR_KEY_SET = new Set<string>(WORKDIR_KEYS);
+
+function addClientStringKey(
+  record: Record<string, unknown>,
+  added: Record<string, unknown>,
+  targetKey: string,
+  sourceKeys: readonly string[],
+): void {
+  if (Object.prototype.hasOwnProperty.call(record, targetKey)) return;
+  const value = valueByKeyName(record, sourceKeys);
+  if (typeof value === 'string' && value.trim().length > 0) added[targetKey] = value;
+}
 
 function hasStringByKeyName(record: Record<string, unknown>, names: readonly string[]): boolean {
   return typeof valueByKeyName(record, names) === 'string';
@@ -1424,12 +1436,13 @@ function numberByKeyName(record: Record<string, unknown>, names: readonly string
  * keys. An edit's old/new pair is NOT copied onto `content`: that is a snippet, not the
  * file, and it belongs in `metadata.files` (see `translate/diffs.ts`).
  */
-export function withClientInputKey(input: unknown, kind: unknown, title: unknown): unknown {
+export function withClientInputKey(input: unknown, kind: unknown, title: unknown, toolName?: string): unknown {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   const record = input as Record<string, unknown>;
   const k = typeof kind === 'string' ? kind.toLowerCase() : '';
   const t = typeof title === 'string' ? title.toLowerCase() : '';
   const wantsPath = ['read', 'edit', 'delete', 'move', 'write'].includes(k) || ['read', 'edit'].includes(t);
+  const isExecuteLike = k === 'execute' || t === 'bash' || t === 'shell';
   const added: Record<string, unknown> = {};
 
   if (typeof record['path'] !== 'string') {
@@ -1445,8 +1458,7 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
     const named = valueByKeyName(record, COMMAND_KEYS);
     const fromKey =
       typeof named === 'string' && named.trim().length > 0 && !looksLikeJsonFragment(named) ? named : undefined;
-    const command =
-      fromKey ?? (k === 'execute' || t === 'bash' || t === 'shell' ? firstCommand(record) : undefined);
+    const command = fromKey ?? (isExecuteLike ? firstCommand(record) : undefined);
     if (command) added['command'] = command;
   }
   // ACP's read range is `StartLine`/`EndLine`; the TUI draws `:offset-(offset+limit-1)`.
@@ -1460,6 +1472,20 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
     const todos = extractChecklistTodos(record);
     if (todos) added['todos'] = todos;
   }
+  // Scope card-specific aliases to the resolved card so generic tools are not polluted
+  // and `query`/`search` only feed `input.pattern` on non-websearch search cards.
+  const normalizedTool = toolName?.toLowerCase();
+  const isCodeSearchTool =
+    normalizedTool === 'glob' ||
+    normalizedTool === 'grep' ||
+    (normalizedTool === undefined && k === 'search');
+  const isWebsearch = normalizedTool === 'websearch';
+  const isWebfetch = normalizedTool === 'webfetch' || (normalizedTool === undefined && k === 'fetch');
+  const isShell = normalizedTool === 'shell' || normalizedTool === 'bash' || (normalizedTool === undefined && isExecuteLike);
+  if (isCodeSearchTool) addClientStringKey(record, added, 'pattern', PATTERN_KEYS);
+  if (isWebsearch) addClientStringKey(record, added, 'query', QUERY_KEYS);
+  if (isWebfetch) addClientStringKey(record, added, 'url', URL_KEYS);
+  if (isShell) addClientStringKey(record, added, 'workdir', WORKDIR_KEYS);
   return Object.keys(added).length === 0 ? input : { ...record, ...added };
 }
 
@@ -1546,6 +1572,30 @@ export function mapToolStatus(status: unknown): 'pending' | 'running' | 'complet
  * because only that distinguishes a whole-file write from an edit.
  */
 const MANAGEMENT_TOOL = /agent|message|job|task_|_task|manager|delegate/i;
+
+/**
+ * A name that spells out WEB search. It must win before the `query`/`search`-means-grep
+ * rules: measured across 15 live sessions, every `search_web` call carrying `{ query }`
+ * was routed to `<Grep>` and stuck on "Searching content…".
+ */
+const WEB_SEARCH_NAME = /(^|[^a-z])(web[_ -]?search|search[_ -]?web)([^a-z]|$)/;
+
+/**
+ * A name that spells out file-finding. It must win over the `pattern`-means-grep shape:
+ * `<Glob>` and `<Grep>` both read `input.pattern`, and only the name says WHICH search —
+ * OpenCode v2 renders `<Glob>` for file-finding and has no content-search confusion there.
+ * The separator class includes a space because an agent may omit `name`, and the fallback
+ * name is then the human title: `find_files` arrives as `Find files` (`name` is optional
+ * in the ACP schema).
+ */
+const GLOB_NAME = /(^|[^a-z])(glob|find[_ -]?files|list[_ -]?files)([^a-z]|$)/;
+
+/**
+ * `apply_patch` names a MULTI-file change. `<Edit>` renders only `metadata.files[0]`,
+ * `<ApplyPatch>` renders every entry — so a patch-named call must never land on `edit`,
+ * even when its shape (one path + an old/new pair) looks like a plain edit.
+ */
+const PATCH_NAME = /(^|[^a-z])apply[^a-z0-9]*patch([^a-z]|$)/;
 
 const NATIVE_TOOL_NAMES = new Set([
   'bash', 'shell', 'edit', 'write', 'read', 'list', 'glob', 'grep', 'webfetch', 'websearch',
@@ -1672,12 +1722,18 @@ export function hasDiffContent(content: unknown): boolean {
 
 export function inferToolName(reported: string, kind: unknown, input: unknown, content?: unknown): string {
   if (NATIVE_TOOL_NAMES.has(reported)) return reported;
+  const words = reported.toLowerCase();
+  if (WEB_SEARCH_NAME.test(words)) return 'websearch';
+  if (PATCH_NAME.test(words)) return 'patch';
 
   const fromShape = toolNameFromInput(input, kind);
   if (hasDiffContent(content) && fromShape !== 'write') return 'edit';
   if (fromShape) {
     // A name that contradicts the shape is usually the agent's own alias for the same act
     // (`WriteFile` with `{path, content}`); the shape wins because it is what runs.
+    // The one exception is grep vs glob: both cards read `input.pattern`, so the shape
+    // cannot tell them apart and only the name can.
+    if (fromShape === 'grep' && GLOB_NAME.test(words)) return 'glob';
     return fromShape;
   }
 
@@ -1686,7 +1742,6 @@ export function inferToolName(reported: string, kind: unknown, input: unknown, c
   // that looks like one. The TUI's generic card is the right rendering for it, so it keeps its name.
   if (MANAGEMENT_TOOL.test(reported)) return reported;
 
-  const words = reported.toLowerCase();
   // ★ Two vocabularies, because `kind: "other"` is the spec's "I cannot classify this" and one
   // must not read generic English into a tool name on that basis: `echo-open` became `read`
   // because it contains `open`. With a directional `kind`, any of the usual verbs may refine it;
@@ -1700,14 +1755,18 @@ export function inferToolName(reported: string, kind: unknown, input: unknown, c
   if (/(^|[^a-z])(write|writefile|create|save|overwrite)([^a-z]|$)/.test(words)) return 'write';
   if (/(^|[^a-z])(read|readfile)([^a-z]|$)/.test(words)) return 'read';
   if (!directional) {
+    if (GLOB_NAME.test(words)) return 'glob';
     if (/(^|[^a-z])(run|list|find)([^a-z]|$)/.test(words)) return reported;
-    if (/(^|[^a-z])(glob|grep|search)([^a-z]|$)/.test(words)) return 'grep';
-    if (/patch|edit/.test(words)) return 'edit';
+    if (/(^|[^a-z])(grep|search)([^a-z]|$)/.test(words)) return 'grep';
+    if (/(^|[^a-z])patch([^a-z]|$)/.test(words)) return 'patch';
+    if (/(^|[^a-z])edit([^a-z]|$)/.test(words)) return 'edit';
     return reported;
   }
   if (/(^|[^a-z])(run|open|view|cat)([^a-z]|$)/.test(words)) return 'shell';
-  if (/(^|[^a-z])(edit|replace_in|apply_patch)([^a-z]|$)/.test(words)) return 'edit';
-  if (/(^|[^a-z])(glob|ls|list|find)([^a-z]|$)/.test(words)) return 'list';
+  if (/(^|[^a-z])(edit|replace_in)([^a-z]|$)/.test(words)) return 'edit';
+  // OpenCode v2 has no `list` renderer — file-finding names land on `glob`, the card that
+  // actually exists (`<Glob>` reads `input.pattern`).
+  if (/(^|[^a-z])(glob|ls|list|find)([^a-z]|$)/.test(words)) return 'glob';
   if (/(^|[^a-z])(grep|search|rg)([^a-z]|$)/.test(words)) return 'grep';
   if (/(^|[^a-z])(fetch|http|url|web)([^a-z]|$)/.test(words)) return 'webfetch';
 
@@ -1730,6 +1789,54 @@ export function inferToolName(reported: string, kind: unknown, input: unknown, c
   }
 }
 
+/**
+ * A name locked as `edit` whose metadata carries MORE THAN ONE file is really a patch:
+ * `<Edit>` renders only `metadata.files[0]` while `<ApplyPatch>` renders every entry, so
+ * the row must move to the card that shows all the files. Monotonic — `edit` may become
+ * `patch` on a later frame; a `patch` is never demoted.
+ */
+export function upgradeToPatchToolName(name: string, metadata: Record<string, unknown> | undefined): string {
+  if (name !== 'edit') return name;
+  const files = metadata?.['files'];
+  return Array.isArray(files) && files.length > 1 ? 'patch' : name;
+}
+
+/**
+ * Normalize client input keys, synthesize/preserve `metadata.files`, and apply the
+ * monotonic `edit` → `patch` upgrade in one shared live/replay step.
+ */
+export function resolveToolPresentation(options: {
+  name: string;
+  rawInput: unknown;
+  kind: unknown;
+  title: unknown;
+  update: SessionUpdate;
+  prevMetadata: Record<string, unknown>;
+  prevFileSource: MetadataFileSource;
+  directory?: string;
+}): {
+  name: string;
+  normalizedInput: unknown;
+  metadata: Record<string, unknown>;
+  fileSource: MetadataFileSource;
+} {
+  const normalizedInput =
+    options.rawInput === undefined
+      ? undefined
+      : withClientInputKey(options.rawInput, options.kind, options.title, options.name);
+  const resolvedMeta = resolveToolMetadata(options.update, options.prevMetadata, options.prevFileSource, {
+    toolName: options.name,
+    input: normalizedInput,
+    directory: options.directory,
+  });
+  return {
+    name: upgradeToPatchToolName(options.name, resolvedMeta.metadata),
+    normalizedInput,
+    metadata: resolvedMeta.metadata,
+    fileSource: resolvedMeta.fileSource,
+  };
+}
+
 /** The tool's category read off its argument names — the one signal that survives every adapter. */
 function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -1740,8 +1847,12 @@ function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
   // Shell first: a command field is unambiguous, whatever else travels with it.
   if (has(...COMMAND_KEYS, 'arguments')) return 'shell';
   if (extractChecklistTodos(input)) return 'todowrite';
-  if (has('pattern', 'regex', 'query', 'search')) return 'grep';
-  if (has('glob') && !has(...CONTENT_KEYS, ...OLD_SIDE_KEYS, 'new_string')) return 'list';
+  // `kind: "fetch"` plus a URL is fetch, and plus a query is web-search intent; `query`
+  // alone otherwise stays content search, because code-search adapters name their argument `query` too.
+  if (k === 'fetch' && has(...URL_KEYS)) return 'webfetch';
+  if (k === 'fetch' && has(...QUERY_KEYS)) return 'websearch';
+  if (has('pattern', 'regex', 'file_pattern', 'query', 'search')) return 'grep';
+  if (has('glob') && !has(...CONTENT_KEYS, ...OLD_SIDE_KEYS, 'new_string')) return 'glob';
   if (has(...PATH_KEYS)) {
     if (has(...OLD_SIDE_KEYS, 'edits', 'patch')) return 'edit';
     if (has(...CONTENT_KEYS)) return 'write';
@@ -1751,7 +1862,7 @@ function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
     if (k === 'edit' || k === 'delete' || k === 'move') return undefined;
     return 'read';
   }
-  if (has('url', 'uri')) return 'webfetch';
+  if (has(...URL_KEYS)) return 'webfetch';
   return undefined;
 }
 

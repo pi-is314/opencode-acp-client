@@ -345,10 +345,55 @@ function emitRichToolSet(sessionId, spec) {
       name: 'run_command',
       title: spec.command,
       kind: 'execute',
-      rawInput: { CommandLine: spec.command },
+      rawInput: {
+        CommandLine: spec.command,
+        // `session-sub` gives a DIFFERENT directory on purpose: the TUI draws the
+        // `cd <workdir> &&` prefix only when workdir differs from the session directory,
+        // which is what makes the normalization visible on screen.
+        ...(spec.shellCwd ? { Cwd: spec.shellCwd === 'session-sub' ? `${cwd}/sub/proj` : spec.shellCwd } : {}),
+      },
       content: [{ type: 'content', content: { type: 'text', text: spec.shellOut } }],
     },
   ]
+  // File-finding, web-search, and multi-file patch cards: glob finds by pattern, search_web
+  // carries a query (it used to be misrouted to grep and stuck on "Searching content…"), and
+  // apply_patch carries one diff block per file — `<ApplyPatch>` renders all of them, `<Edit>`
+  // only the first.
+  if (spec.globPattern) {
+    tools.push({
+      id: `${spec.prefix}-glob`,
+      name: 'find_files',
+      title: 'Find files',
+      kind: 'search',
+      rawInput: { Pattern: spec.globPattern },
+      content: [{ type: 'content', content: { type: 'text', text: spec.globOut ?? '3 files' } }],
+    })
+  }
+  if (spec.searchQuery) {
+    tools.push({
+      id: `${spec.prefix}-web`,
+      name: 'search_web',
+      title: 'search_web',
+      kind: 'search',
+      rawInput: { Query: spec.searchQuery },
+      content: [{ type: 'content', content: { type: 'text', text: spec.searchOut ?? '3 results' } }],
+    })
+  }
+  if (Array.isArray(spec.patchFiles) && spec.patchFiles.length > 0) {
+    tools.push({
+      id: `${spec.prefix}-patch`,
+      name: 'apply_patch',
+      title: `Patch ${spec.patchFiles.length} files`,
+      kind: 'edit',
+      rawInput: { Path: `${cwd}/${spec.patchFiles[0].path}` },
+      content: spec.patchFiles.map((f) => ({
+        type: 'diff',
+        path: `${cwd}/${f.path}`,
+        oldText: f.oldText,
+        newText: f.newText,
+      })),
+    })
+  }
   for (const t of tools) {
     update(sessionId, {
       sessionUpdate: 'tool_call',
@@ -915,6 +960,15 @@ async function runPrompt(sessionId, prompt) {
       endLine: 24,
       command: 'echo SHELL_CMD_OK',
       shellOut: 'SHELL_CMD_OK\n',
+      shellCwd: 'session-sub',
+      globPattern: 'GLOBMARK-*.py',
+      globOut: 'GLOB_OUT_OK',
+      searchQuery: 'SEARCHQUERYOK opencode',
+      searchOut: 'SEARCH_OUT_OK',
+      patchFiles: [
+        { path: 'patch-a.ts', oldText: 'const patchOldA = 1;', newText: 'const patchNewA = 2;' },
+        { path: 'patch-b.ts', oldText: 'const patchOldB = 1;', newText: 'const patchNewB = 2;' },
+      ],
       includeName: true,
     })
   }
@@ -1392,6 +1446,15 @@ async function onMessage(msg) {
           endLine: 31,
           command: 'echo REPLAY_SHELL_OK',
           shellOut: 'REPLAY_SHELL_OK\n',
+          shellCwd: 'session-sub',
+          globPattern: 'REPLAYGLOB-*.py',
+          globOut: 'REPLAY_GLOB_OUT',
+          searchQuery: 'REPLAYSEARCHOK opencode',
+          searchOut: 'REPLAY_SEARCH_OUT',
+          patchFiles: [
+            { path: 'replay-patch-a.ts', oldText: 'const replayOldA = 1;', newText: 'const replayNewA = 2;' },
+            { path: 'replay-patch-b.ts', oldText: 'const replayOldB = 1;', newText: 'const replayNewB = 2;' },
+          ],
           includeName: false,
         })
         update(sessionId, {
