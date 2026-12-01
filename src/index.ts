@@ -38,7 +38,7 @@ import { fileURLToPath } from 'node:url';
 
 import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregisterDaemon } from './daemons.js';
 import { findService, serviceDir } from './service.js';
-import { agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
+import { agentBindingKey, agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
 import {
   countSessions,
@@ -414,7 +414,7 @@ export function resolveSessionId(
   if (launch) {
     const owner = map.agentFor(requested);
     const ownLabel = agentBindingLabel({ command: launch.command, args: [...(launch.args ?? [])] });
-    if (owner && agentBindingLabel(owner) !== ownLabel) {
+    if (owner && agentBindingKey(owner) !== agentBindingKey({ command: launch.command, args: [...(launch.args ?? [])] })) {
       throw new Error(
         `session ${requested} belongs to '${agentBindingLabel(owner)}', not '${ownLabel}'\n` +
           `  One client drives one agent: launch with '${agentBindingLabel(owner)}' ` +

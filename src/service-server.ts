@@ -405,6 +405,14 @@ export class Service {
       env: { ...process.env },
       ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
       ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
+      // ★ The page's bytes live in the helper THIS service starts, so every bridge it hosts has to
+      //   be able to ask for them. Without this the bridge answered every page route `404 not
+      //   implemented` — measured: `/api/info` fine, `GET /` 404 — while `serve` (which resolves the
+      //   helper itself) was fine, so only service users lost the web UI entirely.
+      webProxyResolver: async (): Promise<string | undefined> => {
+        const helper = await this.#ensureHelper();
+        return `http://${helper.host}:${helper.port}`;
+      },
       ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
       ...(request.resume?.agentSessionId
         ? { resumeSession: request.resume.agentSessionId }

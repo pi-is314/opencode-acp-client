@@ -112,6 +112,7 @@ import { projectMessage, specMessageId } from './project.js';
 import type { Message, TextPart } from './contract.js';
 import { BridgeState, type SessionRecord } from './state.js';
 import {
+  agentBindingKey,
   agentBindingLabel,
   normalizeVariant,
   SessionMap,
@@ -1737,7 +1738,7 @@ export class BridgeServer {
       }
       const foreign =
         rememberedAgent !== undefined &&
-        agentBindingLabel(rememberedAgent) !== agentBindingLabel(ownAgent);
+        agentBindingKey(rememberedAgent) !== agentBindingKey(ownAgent);
       // ★ One client = one agent (owner, 2026-10-19). The old behaviour spawned the
       // session's OWN agent here, which is how a dsh launch could show an opencode tab
       // and then offer opencode's models to a new dsh session. The TUI's state is now
@@ -4679,6 +4680,17 @@ export class BridgeServer {
     if (!options) {
       this.log('[bridge] config_option_update without a configOptions array; ignoring');
       return;
+    }
+    {
+      // One line per update: which option changed and to what. Without it "the variant flickered
+      // three times" has no evidence to look at — the TUI's `Switched variant to X` lines come from
+      // `emitModelUpdated` below, and WHICH update produced each one is invisible from outside.
+      const effort = options.find(isEffortOption);
+      const model = options.find((o) => o.category === 'model' || (o.id ?? o.configId) === 'model');
+      this.log(
+        `[bridge] config_option_update: model=${String(model?.currentValue ?? '?')} ` +
+          `effort=${String(effort?.currentValue ?? '(none)')} (${options.length} option(s))`,
+      );
     }
     const prevModeOpt = agent.configOptionsFor(record.acpSessionId).find(isModeOption);
     const prevModeChoiceIds = prevModeOpt

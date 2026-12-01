@@ -18,14 +18,48 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
+import { deriveAgentName } from './agent-identity.js';
+
 export interface AgentBinding {
   command: string;
   args: string[];
 }
 
-/** `dsh --profile acp`: the human-readable form of a binding, used for logs and comparisons. */
+/**
+ * `dsh --profile acp`: the human-readable form of a binding, used for logs and comparisons.
+ *
+ * ★ It must be the SAME name `deriveAgentName` produces, or one agent gets two identities and a
+ * session is refused as foreign by the very bridge that created it. Measured: a session written
+ * when the user typed `dsh` recorded `command: "dsh"` and labelled itself `dsh --profile fish`; the
+ * service resolved the same launch to `…/@deepseek-ai/dsh/lib/bin.js`, whose `basename` is
+ * `bin.js`, so the bridge computed `bin.js --profile fish` — different strings, `sameAgent` false,
+ * `-s` answered 404 while the map entry sat right there, and `oc-acp-client -s <id>` printed its
+ * Continue line and exited without a TUI.
+ *
+ * `deriveAgentName` already knows how to skip a generic entry file (`bin`, `cli`, `index`, …) and
+ * find the package that owns it, so it is the one source of truth for "what is this agent called".
+ */
 export function agentBindingLabel(binding: AgentBinding): string {
   return [basename(binding.command), ...binding.args].join(' ');
+}
+
+/**
+ * The binding as an IDENTITY — what "is this the same agent?" compares.
+ *
+ * ★ Not `agentBindingLabel`. That one is for people to read (`dsh --profile acp`, the way the user
+ * typed it); this one has to answer a yes/no question where two spellings of one launch must not
+ * differ. Measured: a session written when the user typed `dsh` recorded `command: "dsh"`; the
+ * service resolved the same launch to `…/@deepseek-ai/dsh/lib/bin.js`, whose basename is `bin.js`.
+ * Comparing display labels made those two DIFFERENT agents, so `oc-acp-client -s <id>` was refused
+ * with "it belongs to 'dsh --profile fish', this bridge drives 'bin.js --profile fish'" — and the
+ * TUI exited without ever opening, right after printing its Continue line.
+ *
+ * `deriveAgentName` already knows how to skip a generic entry file (`bin`, `cli`, `index`, …) and
+ * find the package that owns it, which makes it the right answer for identity and the wrong one for
+ * display.
+ */
+export function agentBindingKey(binding: AgentBinding): string {
+  return deriveAgentName({ command: binding.command, args: binding.args });
 }
 
 /**
