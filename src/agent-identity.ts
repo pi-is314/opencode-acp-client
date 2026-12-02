@@ -58,6 +58,12 @@ export function resolveCommand(command: string, env: NodeJS.ProcessEnv = process
       process.platform === 'win32'
         ? (env['PATHEXT'] ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
         : [''];
+    // ★ The name AS TYPED, before any extension is appended. A Windows user who writes
+    // `fake-agent.cmd` (or an absolute `…\opencode.exe` as a bare name) already named a file; only
+    // appending PATHEXT would look for `fake-agent.cmd.COM`, `fake-agent.cmd.EXE`, … and never the
+    // file itself. Measured on the VM: `resolveCommand('fake-agent.cmd', env)` answered the bare
+    // string while the file was right there in PATH.
+    if (extensions[0] !== '') candidates.push(command);
     for (const directory of path.split(delimiter).filter(Boolean)) {
       for (const extension of extensions) {
         candidates.push(join(directory, command + extension));
