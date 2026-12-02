@@ -49,6 +49,9 @@ CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
 # agents and the provisioner did not.
 #
 # Eleven agents are privately installable (eight from npm, three from their vendor's installer).
+# Hermes and Kiro are global-only (no private install here): a private run skips them unless
+# `OAC_VERIFY_ALLOW_GLOBAL=1`, in which case their CLI is wrapped and state is isolated by the
+# matrices (`HERMES_HOME` / `KIRO_HOME`).
 # The three installer ones are opt-in, because turning them on adds ~600 MB to the FIRST provision:
 #     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-provision.sh
 #     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-run.sh matrix
@@ -56,7 +59,7 @@ WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
 INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
 INSTALLERS="${INSTALLERS//,/ }"
 WANT="${WANT//,/ }"
-GLOBAL_ONLY="qoder kimi agy"
+GLOBAL_ONLY="qoder kimi agy hermes kiro"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
 KEEP="${OAC_VERIFY_KEEP:-0}"
 RUN="$(posix_path "${OAC_VERIFY_RUN:-$CACHE/run-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$$}")"
@@ -134,10 +137,19 @@ for id in $WANT; do
   cmd="$(agent_cmd "$id")"
   if [ -z "$cmd" ]; then
     # A globally-installed agent the user opted into: wrapped only if the flag allows it.
-    if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$id" >/dev/null 2>&1; then
-      wrapper "$id" "$(command -v "$id")" '"$@"'
-      PRIVATE_NAMES="$PRIVATE_NAMES $id"
-      say "$id: global CLI, explicitly allowed"
+    if [ "$ALLOW_GLOBAL" = 1 ]; then
+      case "$id" in
+        kiro) gname="kiro-cli" ;;
+        qoder) gname="qoderclicn" ;;
+        *) gname="$id" ;;
+      esac
+      if command -v "$gname" >/dev/null 2>&1; then
+        wrapper "$gname" "$(command -v "$gname")" '"$@"'
+        PRIVATE_NAMES="$PRIVATE_NAMES $gname"
+        say "$gname: global CLI, explicitly allowed"
+      else
+        say "$id: skipped (not privately installable, and not on PATH)"
+      fi
     else
       say "$id: skipped (not privately installable)"
     fi
@@ -150,6 +162,26 @@ for id in $WANT; do
   wrapper "$name" $cmd '"$@"'
   PRIVATE_NAMES="$PRIVATE_NAMES $name"
 done
+
+# ★ Global-only agents that are NOT in `WANT` (the default): the matrices still name them, so a
+# private run with `OAC_VERIFY_ALLOW_GLOBAL=1` must resolve them to a wrapper under `$RUN/bin`, not
+# to the machine's PATH. Without the flag no wrapper is made and the matrices skip them.
+if [ "$ALLOW_GLOBAL" = 1 ]; then
+  for id in $GLOBAL_ONLY; do
+    case "$id" in
+      hermes) gname="hermes" ;;
+      kiro) gname="kiro-cli" ;;
+      qoder) gname="qoderclicn" ;;
+      *) gname="$id" ;;
+    esac
+    case " $PRIVATE_NAMES " in *" $gname "*) continue ;; esac
+    gbin="$(command -v "$gname" 2>/dev/null || true)"
+    [ -n "$gbin" ] || continue
+    wrapper "$gname" "$gbin" '"$@"'
+    PRIVATE_NAMES="$PRIVATE_NAMES $gname"
+    say "$gname: global CLI, explicitly allowed"
+  done
+fi
 
 # ── the environment a run gets ──────────────────────────────────────────────
 export PATH="$RUN/bin:$PATH"
@@ -166,6 +198,18 @@ export OPENCODE_ACP_CLIENT_SESSION_MAP="$RUN/state/sessions.json"
 export XDG_STATE_HOME="$RUN/xdg/state"
 export XDG_DATA_HOME="$RUN/xdg/data"
 export XDG_CACHE_HOME="$RUN/xdg/cache"
+# Kiro's login store is anchored to XDG_DATA_HOME (`$XDG_DATA_HOME/kiro-cli`; without XDG that is
+# the familiar `~/.local/share/kiro-cli`), and this run moves that directory. Link the operator's
+# store into the run (a reference, never a copy) when the global Kiro CLI is explicitly allowed;
+# otherwise Kiro would look signed out here. Measured: the CLI looks at `<XDG>/kiro-cli`, not at
+# `<XDG>/.local/share/kiro-cli`.
+if [ "$ALLOW_GLOBAL" = 1 ] && [ -d "$HOME/.local/share/kiro-cli" ]; then
+  # `ln -sfn` into an existing directory would put the link INSIDE it; remove first so a re-used
+  # run dir cannot leave an empty store that makes a logged-in CLI look signed out (measured).
+  rm -rf "$RUN/xdg/data/kiro-cli"
+  ln -s "$HOME/.local/share/kiro-cli" "$RUN/xdg/data/kiro-cli"
+  say "kiro-cli: credential store linked into the private XDG data dir"
+fi
 export npm_config_cache="$CACHE/npm"
 export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,::1}"
 export OAC_VERIFY_SESSION_MAP="$OPENCODE_ACP_CLIENT_SESSION_MAP"
@@ -173,6 +217,9 @@ export OAC_VERIFY_SESSION_MAP="$OPENCODE_ACP_CLIENT_SESSION_MAP"
 # the private `node_modules`, so `e2e-matrix-real.mjs` and `e2e-agent-matrix.sh` use the provisioned
 # copies rather than whatever the machine has installed globally.
 export OAC_VERIFY_PREFIX="$PREFIX"
+# The matrices read this to decide whether a global-only agent (Hermes/Kiro) may run at all; keep
+# the explicit flag visible to them rather than only inside this script.
+export OAC_VERIFY_ALLOW_GLOBAL="$ALLOW_GLOBAL"
 # `HOME` is NOT touched: the agents read the credentials you already have.
 
 echo "▸ private run"
@@ -217,11 +264,13 @@ snapshot() {
         join(home, ".nvm", "versions", "node", "v24.15.0", "bin", "oc-acp-client"),
         "/usr/local/bin/oc-acp-client",
         "/opt/homebrew/bin/oc-acp-client",
-        // The three installer-backed agents live in well-known global places; a private run must
+        // The installer-backed agents live in well-known global places; a private run must
         // leave all of them alone.
         join(home, ".local", "bin", "agy"),
         join(home, ".local", "bin", "qoderclicn"),
         join(home, ".kimi-code", "bin", "kimi"),
+        join(home, ".local", "bin", "hermes"),
+        join(home, ".local", "bin", "kiro-cli"),
       ]) {
         if (!existsSync(p)) continue;
         // A SYMLINK is described by where it points, never by its target's mtime: the install is a

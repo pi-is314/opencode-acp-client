@@ -549,18 +549,45 @@ fi
 # provider/model live in the agent's own config (`~/.hermes`), never in this script, so a
 # machine without one reports the agent's own error (BLOCKED). Its installer puts a wrapper
 # in `~/.local/bin`, which the tmux login shell may not carry — resolve it here.
+#
+# ★ Global-only agent. The private harness (`verify-run.sh`) does not provision it; without an
+# explicit opt-in it must not fall through to the machine's global binary, so a private run skips
+# the cell. When it does run, `HERMES_HOME` points at a throwaway home with the operator's config
+# linked in, so sessions/state never land in their real `~/.hermes`.
 if [[ ",$ONLY," == *",hermes,"* ]] && command -v hermes >/dev/null 2>&1; then
-  cell hermes "$(command -v hermes) acp" "${HERMES_MODEL_FRAGMENT:-deepseek}" "" reply
+  if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" != 1 ]; then
+    note "hermes: skipped (global-only agent; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  else
+    HERMES_TEST_HOME="$WORK/hermes-home"
+    mkdir -p "$HERMES_TEST_HOME"
+    for f in config.yaml .env; do
+      [ -e "$HOME/.hermes/$f" ] && ln -sfn "$HOME/.hermes/$f" "$HERMES_TEST_HOME/$f"
+    done
+    cell hermes "$(command -v hermes) acp" "${HERMES_MODEL_FRAGMENT:-deepseek}" "HERMES_HOME=$HERMES_TEST_HOME" reply
+    HERMES_HOME="$HERMES_TEST_HOME" "$(command -v hermes)" gateway stop --all --yes >/dev/null 2>&1 || true
+  fi
 fi
 
 # Kiro CLI (AWS): `kiro-cli acp` is its documented ACP entry point. It reuses the operator's
 # `kiro-cli login` state; a signed-out install can hang on `initialize` instead of answering an
 # auth error, so this cell needs a real login (or KIRO_API_KEY) and reports a timeout otherwise.
+# Global-only in the private harness for the same reason as Hermes: `KIRO_HOME` isolates
+# settings/agents/sessions, while the credential store is shared (`~/.local/share/kiro-cli`).
 if [[ ",$ONLY," == *",kiro,"* ]] && command -v kiro-cli >/dev/null 2>&1; then
-  # KIRO_HOME moves settings/agents/sessions into the throwaway workspace while the credential
-  # store stays in the real home (`~/.local/share/kiro-cli`), so the operator's login is reused
-  # and the test does not add session files to their store.
-  cell kiro "$(command -v kiro-cli) acp" "${KIRO_MODEL_FRAGMENT:-deepseek}" "KIRO_HOME=$WORK/kiro-home" reply
+  if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" != 1 ]; then
+    note "kiro: skipped (global-only agent; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  else
+    # ★ Pass the run's XDG roots explicitly. A tmux server that already exists does not inherit
+    # the exports of the shell that started THIS run, and Kiro's login store is anchored to
+    # XDG_DATA_HOME: a stale server env makes a logged-in CLI look signed out. The private runner
+    # links the operator's store into its own XDG data dir, so this is the path to preserve.
+    KIRO_EXTRA_ENV="KIRO_HOME=$WORK/kiro-home"
+    for _v in XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME; do
+      _val="${!_v:-}"
+      [ -n "$_val" ] && KIRO_EXTRA_ENV="$KIRO_EXTRA_ENV $_v=$_val"
+    done
+    cell kiro "$(command -v kiro-cli) acp" "${KIRO_MODEL_FRAGMENT:-deepseek}" "$KIRO_EXTRA_ENV" reply
+  fi
 fi
 
 # ---------------------------------------------------------------- verdict

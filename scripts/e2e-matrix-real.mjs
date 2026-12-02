@@ -54,9 +54,9 @@
  *   • FAIL    anything else — the bridge never came up, the agent exited, a turn hung.
  * The distinction matters: a BLOCKED cell is somebody's missing key, a FAIL cell is a lead.
  */
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -259,25 +259,20 @@ function discoverAgents() {
     },
     {
       // Hermes Agent (Nous Research). `hermes acp` is its official ACP stdio server; the
-      // provider/model live in the agent's own `~/.hermes` config, never in this script. The
-      // installer puts a wrapper in `~/.local/bin`, which a launcher's PATH may not carry.
+      // provider/model live in the agent's own `~/.hermes` config, never in this script. Resolve
+      // it through PATH, like every other agent, so a private run's wrapper wins over a global
+      // install. The per-cell HERMES_HOME is a throwaway home with that config linked in (see
+      // runCell), so state and sessions never land in the operator's real `~/.hermes`.
       id: 'hermes',
-      command:
-        installedBinary(join(process.env.HOME ?? '', '.local', 'bin', 'hermes'), 'acp') ?? [
-          'hermes',
-          'acp',
-        ],
+      command: ['hermes', 'acp'],
     },
     {
       // Kiro CLI (AWS). `kiro-cli acp` is its documented ACP entry point; it reuses the
       // operator's login state. A signed-out install may hang on `initialize` instead of
-      // answering an auth error — `kiro-cli whoami` is what decides that.
+      // answering an auth error — `kiro-cli whoami` is what decides that. PATH, not an absolute
+      // path, so a private run's wrapper is the one that runs.
       id: 'kiro',
-      command:
-        installedBinary(join(process.env.HOME ?? '', '.local', 'bin', 'kiro-cli'), 'acp') ?? [
-          'kiro-cli',
-          'acp',
-        ],
+      command: ['kiro-cli', 'acp'],
     },
   ];
   return candidates;
@@ -351,6 +346,20 @@ async function runCell(tui, agent) {
   // the new cell then waits for a ready line that belongs to software it did not start. The
   // bridge picks a free port itself when this is omitted.
   const port = String(5800 + Math.floor(Math.random() * 180));
+  // ★ Global-only agents still get private RUNTIME state. Hermes keeps config and state in the
+  // same directory, so its throwaway home gets a SYMLINK to the operator's config (shared by
+  // reference, never copied); Kiro takes a throwaway KIRO_HOME while its credential store stays
+  // in the real XDG data dir. Nothing here writes the real agent state.
+  const hermesHome = agent.id === 'hermes' ? join(work, 'hermes-home') : undefined;
+  if (hermesHome) {
+    mkdirSync(hermesHome, { recursive: true });
+    const source = join(homedir(), '.hermes');
+    for (const name of ['config.yaml', '.env']) {
+      const from = join(source, name);
+      if (existsSync(from)) symlinkSync(from, join(hermesHome, name));
+    }
+  }
+  const kiroHome = agent.id === 'kiro' ? join(work, 'kiro-home') : undefined;
   const bridge = spawn(
     process.execPath,
     [ENTRY, '--no-tui', '--bridge-port', port, work, '--', ...agent.command],
@@ -369,6 +378,8 @@ async function runCell(tui, agent) {
         // what a matrix cell is for. Values come from the caller's environment when set, so a
         // different gateway can be used without editing this file.
         ...agentCredentials(),
+        ...(hermesHome ? { HERMES_HOME: hermesHome } : {}),
+        ...(kiroHome ? { KIRO_HOME: kiroHome } : {}),
         OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'),
         // OPENCODE_BIN is the TUI binary, NOT the agent's. Setting it here made the bridge
         // resolve a version and probe it while the agent was starting, which is work this cell
@@ -528,6 +539,19 @@ async function runCell(tui, agent) {
     };
   } finally {
     bridge.kill();
+    // The Hermes ACP viewer starts an idle-exit gateway daemon in HERMES_HOME; stop it before the
+    // throwaway home is removed so it cannot outlive the cell (best effort; it also idles out).
+    if (hermesHome) {
+      try {
+        spawnSync(agent.command[0], ['gateway', 'stop', '--all', '--yes'], {
+          env: { ...process.env, HERMES_HOME: hermesHome },
+          stdio: 'ignore',
+          timeout: 15_000,
+        });
+      } catch {
+        /* older Hermes, or a Windows shim: the daemon idles out on its own */
+      }
+    }
     try {
       rmSync(work, { recursive: true, force: true });
     } catch {
@@ -538,7 +562,18 @@ async function runCell(tui, agent) {
 
 // ---------------------------------------------------------------- the run
 const tuis = discoverTuis().filter((t) => !onlyTui || onlyTui.includes(t.version));
-const agents = discoverAgents().filter((a) => !onlyAgents || onlyAgents.includes(a.id));
+// ★ Hermes and Kiro are global-only in the private harness (no cheap private install). A private
+// run that did not opt in must not fall through to the machine's global binaries, so skip them;
+// `OAC_VERIFY_ALLOW_GLOBAL=1` is the explicit opt-in, matching verify-run.sh.
+const privateRun = Boolean(process.env.OAC_VERIFY_PREFIX);
+const allowGlobal = process.env.OAC_VERIFY_ALLOW_GLOBAL === '1';
+const GLOBAL_ONLY_AGENTS = new Set(['hermes', 'kiro']);
+const agents = discoverAgents()
+  .filter((a) => !onlyAgents || onlyAgents.includes(a.id))
+  .filter((a) => !(privateRun && !allowGlobal && GLOBAL_ONLY_AGENTS.has(a.id)));
+if (privateRun && !allowGlobal) {
+  console.log('  · global-only agents skipped: hermes, kiro (set OAC_VERIFY_ALLOW_GLOBAL=1 to opt in)');
+}
 
 if (tuis.length === 0) {
   console.error('no TUI builds found. Install one with:');

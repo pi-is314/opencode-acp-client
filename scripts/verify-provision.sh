@@ -86,7 +86,11 @@ INSTALLER_AGENTS="kimi agy qoder"
 WANT_INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
 # Same normalisation as `WANT`: a comma is what a script passes, a space is what a person types.
 WANT_INSTALLERS="${WANT_INSTALLERS//,/ }"
-GLOBAL_ONLY_AGENTS="qoder kimi agy"
+# Global-only: no private install path here. Hermes needs a full source checkout + Python env, and
+# Kiro a ~140 MB vendor zip; neither is provisioned by default. A private run skips them unless the
+# operator sets `OAC_VERIFY_ALLOW_GLOBAL=1`; the matrices still isolate their runtime state
+# (`HERMES_HOME` / `KIRO_HOME`) when they do run.
+GLOBAL_ONLY_AGENTS="qoder kimi agy hermes kiro"
 
 WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
 # Both spellings are accepted (`claude,qwen` and `claude qwen`): the default above is a space list
@@ -163,6 +167,9 @@ else
   fi
   PKGS=("@opencode/cli@$OC_PIN")
   for id in $WANT; do
+    # Global-only agents have no private package; they are reported below and wrapped by
+    # verify-run.sh only when OAC_VERIFY_ALLOW_GLOBAL=1. Do not fail the provision on them.
+    case " $GLOBAL_ONLY_AGENTS " in *" $id "*) continue ;; esac
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
     PKGS+=("$pkg@$(resolve_version "$pkg")")
@@ -288,10 +295,15 @@ say "opencode $OC_VERSION_OUT ($OC_MAJOR.x) at $OC_BIN"
 for id in $GLOBAL_ONLY_AGENTS; do
   case ",$WANT," in
     *",$id,"*)
-      if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$id" >/dev/null 2>&1; then
-        say "$id: using the GLOBAL CLI (no public package; OAC_VERIFY_ALLOW_GLOBAL=1)"
+      case "$id" in
+        kiro) gname="kiro-cli" ;;
+        qoder) gname="qoderclicn" ;;
+        *) gname="$id" ;;
+      esac
+      if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$gname" >/dev/null 2>&1; then
+        say "$id: using the GLOBAL CLI ($gname; no private install; OAC_VERIFY_ALLOW_GLOBAL=1)"
       else
-        say "$id: skipped (no public package; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
+        say "$id: skipped (global-only; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
       fi ;;
   esac
 done

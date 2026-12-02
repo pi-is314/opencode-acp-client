@@ -337,6 +337,10 @@ BYOK 走的是**旧的 `COPILOT_PROVIDER_*` 环境变量**（见 `copilot help p
 **实测（2026-12-02）**：通过桥跑通三轮（`e2e:real-conversation`），历史完整，每一行都记录真实模型
 `custom:deepseek-v4-pro`（由 `~/.hermes/config.yaml` 里配置的 OpenAI 兼容端点提供）。
 
+★ 在私有验证框架（`scripts/verify-run.sh`）里 Hermes 是**global-only**：除非显式
+`OAC_VERIFY_ALLOW_GLOBAL=1`，否则跳过。开启后，wrapper 仍解析在本次运行的 bin 目录内；矩阵给它一个
+一次性的 `HERMES_HOME`，只把操作者的 config 链接进去，所以测试不会写真实的 `~/.hermes` 状态。
+
 ### 2.13 `kiro-cli acp`（Kiro CLI，AWS）
 
 `kiro-cli acp` 是文档里的 ACP 入口（stdout 走 JSON-RPC）。它复用 CLI 自己的登录态：
@@ -355,6 +359,10 @@ bug；先看 `whoami`。
 session 写进他的存储。
 
 **实测（2026-12-02）**：通过桥跑通三轮，历史完整，模型记录为 `deepseek-3.2`。
+
+★ 在私有验证框架（`scripts/verify-run.sh`）里 Kiro 是**global-only**：除非显式
+`OAC_VERIFY_ALLOW_GLOBAL=1`，否则跳过。开启后，runner 把登录存储链接进私有的 `XDG_DATA_HOME`
+（引用，不是拷贝），矩阵再把 `KIRO_HOME` 指向一次性工作区，所以不碰操作者的 session。
 
 ## 3. 通用映射：缺一个能力，用户看到什么
 
