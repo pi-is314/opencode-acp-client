@@ -830,6 +830,13 @@ async function sseDuring(url: string, run: () => Promise<unknown>): Promise<stri
   return chunks.join('');
 }
 
+function parseSseEvents(stream: string): Array<{ type: string; data: Record<string, unknown> }> {
+  return stream
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)) as { type: string; data: Record<string, unknown> });
+}
+
 describe('an agent that reports usage only in the prompt result', () => {
   it('feeds per-turn tokens on session.step.ended and accumulates cumulative totals on session.usage.updated and GET /api/session/:id', async () => {
     // opencode's `PromptResponse.usage` is where it reports tokens; it never sends a
@@ -838,10 +845,7 @@ describe('an agent that reports usage only in the prompt result', () => {
     const url = await start('rich-turn', { FAKE_ACP_USAGE: '1', FAKE_ACP_REPLY: 'usage-ok' });
     const session = await createSession(url);
     const stream1 = await sseDuring(url, () => runTurn(url, session));
-    const events1 = stream1
-      .split('\n')
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => JSON.parse(line.slice(6)) as { type: string; data: Record<string, unknown> });
+    const events1 = parseSseEvents(stream1);
 
     const usage1 = events1.find((event) => event.type === 'session.usage.updated')!;
     expect(usage1['data']['tokens']).toMatchObject({
@@ -855,10 +859,7 @@ describe('an agent that reports usage only in the prompt result', () => {
 
     // Second turn: step.ended stays per-turn while session.usage.updated and GET /api/session/:id accumulate.
     const stream2 = await sseDuring(url, () => runTurn(url, session));
-    const events2 = stream2
-      .split('\n')
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => JSON.parse(line.slice(6)) as { type: string; data: Record<string, unknown> });
+    const events2 = parseSseEvents(stream2);
 
     const step2 = events2.find((event) => event.type === 'session.step.ended')!;
     expect(step2['data']['tokens']).toMatchObject({ input: 1234, output: 56, cache: { read: 890, write: 12 } });
@@ -873,6 +874,96 @@ describe('an agent that reports usage only in the prompt result', () => {
       data?: { tokens?: Record<string, unknown> };
     };
     expect(fetched.data?.tokens).toEqual({
+      input: 2468,
+      output: 112,
+      reasoning: 14,
+      cache: { read: 1780, write: 24 },
+    });
+  });
+
+  it('emits zeroed step tokens when a turn with a mid-turn usage_update is cancelled without PromptResponse.usage, then resumes accumulating', async () => {
+    const url = await start('rich-turn', {
+      FAKE_ACP_USAGE: '1',
+      FAKE_ACP_HOLD_ON: 'HOLD_ME',
+      FAKE_ACP_HOLD_USAGE: '1',
+      FAKE_ACP_REPLY: 'usage-ok',
+    });
+    const session = await createSession(url);
+    const active = async (): Promise<Record<string, unknown>> =>
+      ((await (await fetch(`${url}/api/session/active`)).json()) as {
+        data: Record<string, unknown>;
+      }).data;
+
+    // Turn 1: establishes PromptResponse.usage on this session.
+    const stream1 = await sseDuring(url, () => runTurn(url, session, 'turn-1'));
+    const step1 = parseSseEvents(stream1).find((event) => event.type === 'session.step.ended')!;
+    expect(step1['data']['tokens']).toEqual({
+      input: 1234,
+      output: 56,
+      reasoning: 7,
+      cache: { read: 890, write: 12 },
+    });
+
+    // Turn 2: emits mid-turn usage_update (337_161 / 1_048_576), then is interrupted
+    // before PromptResponse.usage arrives.
+    const stream2 = await sseDuring(url, async () => {
+      await fetch(`${url}/api/session/${session}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'HOLD_ME' }),
+      });
+      // Wait until the bridge has applied both active turn state and usage_update.
+      expect(
+        await waitForCondition(async () => {
+          const isActive = (await active())[session] !== undefined;
+          if (!isActive) return false;
+          const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+            data: Array<{ limit?: { context?: number } }>;
+          };
+          return catalog.data.some((m) => m.limit?.context === 1_048_576);
+        }, 10_000),
+      ).toBe(true);
+
+      const interrupt = await fetch(`${url}/api/session/${session}/interrupt`, { method: 'POST' });
+      expect(interrupt.status).toBe(200);
+      expect(await interrupt.json()).toEqual({ interrupted: true });
+      expect(await waitForCondition(async () => (await active())[session] === undefined, 10_000)).toBe(true);
+    });
+
+    const events2 = parseSseEvents(stream2);
+    expect(events2.some((event) => event.type === 'session.execution.interrupted')).toBe(true);
+    const step2 = events2.find((event) => event.type === 'session.step.ended')!;
+    expect(step2['data']['tokens']).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+
+    // Cumulative session tokens stay at Turn 1's totals.
+    const afterCancel = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
+      data?: { tokens?: Record<string, unknown> };
+    };
+    expect(afterCancel.data?.tokens).toEqual({
+      input: 1234,
+      output: 56,
+      reasoning: 7,
+      cache: { read: 890, write: 12 },
+    });
+
+    // Turn 3: subsequent normal turn continues accumulating cleanly.
+    const stream3 = await sseDuring(url, () => runTurn(url, session, 'turn-3'));
+    const step3 = parseSseEvents(stream3).find((event) => event.type === 'session.step.ended')!;
+    expect(step3['data']['tokens']).toEqual({
+      input: 1234,
+      output: 56,
+      reasoning: 7,
+      cache: { read: 890, write: 12 },
+    });
+    const afterTurn3 = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
+      data?: { tokens?: Record<string, unknown> };
+    };
+    expect(afterTurn3.data?.tokens).toEqual({
       input: 2468,
       output: 112,
       reasoning: 14,

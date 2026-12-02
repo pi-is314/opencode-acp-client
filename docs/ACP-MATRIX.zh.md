@@ -181,6 +181,14 @@ opencode v2 **只发**这个 unstable 的结果字段，从不发 `usage_update`
 静默丢失最重的回合；对应的取舍是：TUI 内置侧栏的上下文占比（读 `session.step.ended.tokens`）
 在重回合结束后可能短暂显示 `>100%`，直到下一轮较小的回合完成。
 
+**上下文占用与单回合账单分离：** 回合中 `usage_update` 快照（`lastContextTokens`）与单回合
+`PromptResponse.usage`（`turnPromptTokens`，在每个回合边界清空）分开维护。若支持
+`PromptResponse.usage` 的会话在本回合结束时未收到 `PromptResponse.usage`，或任意回合
+（包括设置 `hasPromptUsage` 之前的首轮）被打断（`opts.interrupted`）且未收到
+`PromptResponse.usage`，`session.step.ended` 会输出全零 token，而不会把上下文占用当作未缓存
+input 上报或重复上报上一回合用量；仅纯 `usage_update` 会话的正常结束回合仍回退到
+`lastContextTokens` 供侧栏计量使用。
+
 ## 5. agent 缺某个能力时，你会失去什么
 
 | agent 缺少 | 仍然可用 | 不再可用 |

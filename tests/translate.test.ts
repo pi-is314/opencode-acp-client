@@ -1046,6 +1046,150 @@ describe('prompt usage accounting', () => {
     expect(record.session.tokens).toEqual(expectedCumulative);
     expect(record.session.cost).toBe(0.25);
   });
+
+  it('emits zeroed billing tokens on session.step.ended when a PromptResponse.usage session settles without usage after a mid-turn usage_update, then resumes accumulating on the next turn', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1: normal PromptResponse.usage (sanitized counts matching real ACP multi-step turn)
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 8_855,
+      outputTokens: 3_097,
+      thoughtTokens: 2_149,
+      cachedReadTokens: 583_172,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    // Turn 2: mid-turn usage_update reports context occupancy (337_161 / 1_048_576),
+    // then turn is cancelled without PromptResponse.usage.
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 337_161,
+      size: 1_048_576,
+      cost: { amount: 0, currency: 'USD' },
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    // Turn 3: subsequent normal turn settles with PromptResponse.usage.
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 7_322,
+      outputTokens: 699,
+      thoughtTokens: 158,
+      cachedReadTokens: 1_007_730,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const steps = events.filter((e) => e.type === 'session.step.ended');
+    expect(steps).toHaveLength(3);
+    expect((steps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 8_855,
+      output: 3_097,
+      reasoning: 2_149,
+      cache: { read: 583_172, write: 0 },
+    });
+    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 7_322,
+      output: 699,
+      reasoning: 158,
+      cache: { read: 1_007_730, write: 0 },
+    });
+
+    const finalUsage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedCumulative = {
+      input: 16_177,
+      output: 3_796,
+      reasoning: 2_307,
+      cache: { read: 1_590_902, write: 0 },
+    };
+    expect((finalUsage?.data as { tokens?: unknown })?.tokens).toEqual(expectedCumulative);
+    expect(record.session.tokens).toEqual(expectedCumulative);
+  });
+
+  it('emits zeroed billing tokens when a PromptResponse.usage session settles normally without usage after a mid-turn usage_update', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1 sets hasPromptUsage
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 2_399,
+      outputTokens: 2_379,
+      thoughtTokens: 1_716,
+      cachedReadTokens: 287_201,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    // Turn 2 gets a mid-turn usage_update, then PromptResponse omits/zeroes usage.
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 337_161,
+      size: 1_048_576,
+    });
+    translator.recordPromptUsage(record, undefined);
+    translator.endTurn(record);
+
+    const steps = events.filter((e) => e.type === 'session.step.ended');
+    expect(steps).toHaveLength(2);
+    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
+  it('suppresses context-as-billing fallback on Turn 1 when interrupted after a mid-turn usage_update', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 337_161,
+      size: 1_048_576,
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    const step = events.find((e) => e.type === 'session.step.ended');
+    expect((step?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
+  it('keeps usage_update context fallback on session.step.ended for pure usage_update agents on normal turns', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 26_921,
+      size: 1_048_576,
+      cost: { amount: 0.05, currency: 'USD' },
+    });
+    translator.endTurn(record);
+
+    const step = events.find((e) => e.type === 'session.step.ended');
+    expect((step?.data as { tokens?: unknown; cost?: number })?.tokens).toEqual({
+      input: 26_921,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect((step?.data as { cost?: number })?.cost).toBe(0.05);
+  });
 });
 
 describe('BridgeState normalization and metadata.files synthesis', () => {

@@ -281,6 +281,16 @@ and its Timeline logs). The explicit tradeoff is that the TUI's built-in sidebar
 meter (which reads `session.step.ended.tokens`) may temporarily show `>100%` after a heavy
 multi-step turn until the next smaller turn settles.
 
+**Context occupancy vs. per-turn billing:** Mid-turn `usage_update` snapshots
+(`lastContextTokens`) and per-turn `PromptResponse.usage` (`turnPromptTokens`, cleared at
+each turn boundary) are tracked separately. When a turn settles without `PromptResponse.usage`
+(`turnPromptTokens` absent) on a `PromptResponse.usage`-capable session — or without
+`PromptResponse.usage` on an interrupted turn (`opts.interrupted`), including Turn 1 before
+`hasPromptUsage` is set — `session.step.ended` emits zeroed tokens instead of leaking
+context occupancy as uncached input tokens or replaying the previous turn. Non-interrupted
+turns on pure `usage_update` sessions still fall back to `lastContextTokens` for the sidebar
+context meter.
+
 ## 5. What you lose when an agent lacks something
 
 | Agent lacks | What still works | What does not |
