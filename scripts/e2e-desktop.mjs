@@ -388,9 +388,12 @@ async function main() {
       // only for a server whose host is `localhost` or `127.0.0.1`; on anything else it opens the
       // web dialog, which CDP can drive. A bridge on the LAN address is therefore the one
       // configuration where "add this project" is reachable from a test at all.
+      // ★ `serve`, not `--no-tui`: this branch removed the flag by name (`--no-tui` is refused with
+      // "`serve` replaced it"), and every script still passing it silently never started a bridge.
+      // Measured: "bridge never reported a ready line" whose own text was the refusal.
       [
         ENTRY,
-        '--no-tui',
+        'serve',
         '--hostname', BRIDGE_HOST,
         '--port', String(port),
         workDir,

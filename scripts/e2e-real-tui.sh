@@ -1878,7 +1878,7 @@ EOF
 EOF
 
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
   curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the bridge never came up for multi-tab-resume"; exit 1; }
