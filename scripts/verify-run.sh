@@ -275,6 +275,17 @@ echo "▸ global snapshot (after)"
 snapshot "$RUN/global-after.txt"
 if diff -u "$RUN/global-before.txt" "$RUN/global-after.txt" > "$RUN/global-diff.txt" 2>&1; then
   ok "the global installation is byte-identical before and after"
+elif [ "${OAC_VERIFY_GLOBAL_MAY_CHANGE:-0}" = 1 ]; then
+  # ★ An escape hatch that has to be asked for by name.
+  #
+  # The snapshot exists to prove a private run does not touch what a person uses. There are
+  # legitimate reasons for the global installation to change deliberately — pointing the machine's
+  # `oc-acp-client` at a new build, upgrading opencode on purpose — and without this flag the run
+  # would report its own operator's action as a harness failure. It must be explicit: a silent pass
+  # would make promise #2 meaningless.
+  echo "  --- the global installation changed, and OAC_VERIFY_GLOBAL_MAY_CHANGE=1 was set:"
+  sed 's/^/  /' "$RUN/global-diff.txt" | head -20
+  ok "the global installation changed deliberately (OAC_VERIFY_GLOBAL_MAY_CHANGE=1)"
 else
   echo "  --- the global installation CHANGED:"
   sed 's/^/  /' "$RUN/global-diff.txt" | head -30
