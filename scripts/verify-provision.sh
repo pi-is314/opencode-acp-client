@@ -270,19 +270,54 @@ for id in $WANT_INSTALLERS; do
         continue
       fi ;;
     kiro)
-      [ -x "$PREFIX/kiro/bin/kiro-cli" ] && { say "kiro already installed"; continue; }
+      KIRO_SRC="$PREFIX/kiro/home/.local/bin/kiro-cli"
+      # A previous run may have installed the binary but not the stable wrapper (or the wrapper may
+      # have been removed during a cleanup); repair it instead of downloading 142 MB again.
+      if [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ -x "$KIRO_SRC" ]; then
+        if [ ! -x "$PREFIX/kiro/bin/kiro-cli" ]; then
+          mkdir -p "$PREFIX/kiro/bin"
+          { printf '#!/bin/sh\n'; printf 'exec "%s" "$@"\n' "$KIRO_SRC"; } >"$PREFIX/kiro/bin/kiro-cli"
+          chmod +x "$PREFIX/kiro/bin/kiro-cli"
+        fi
+        say "kiro already installed"; continue
+      fi
       say "installing kiro (HOME=$PREFIX/kiro/home)"
       curl -fsSL --max-time 60 https://cli.kiro.dev/install -o "$PREFIX/kiro-install.sh" ||
         die "could not download the kiro installer"
       # No --dir: the installer always writes `$HOME/.local/bin`. A fake HOME is the relocation (the
       # same channel qoder uses), and --no-modify-path keeps it out of any shell rc.
       mkdir -p "$PREFIX/kiro/home" "$PREFIX/kiro/bin"
-      if ! HOME="$PREFIX/kiro/home" bash "$PREFIX/kiro-install.sh" --no-modify-path \
-          >"$PREFIX/kiro-install.log" 2>&1; then
+      # ★ The vendor CDN throttles/stalls a single long curl: measured twice at 32 MB and 88 MB of
+      # the 142 MB package, after which the installer waited forever. When python3 is available,
+      # put a tiny curl wrapper in front of the installer and fetch the zip in eight ranges. The
+      # installer still verifies the manifest's SHA-256 and does the actual install.
+      KIRO_INSTALL_PATH="$PATH"
+      if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        mkdir -p "$PREFIX/kiro/tools"
+        cp "$ROOT/scripts/kiro-fetch.py" "$PREFIX/kiro/tools/fetch.py"
+        REAL_CURL="$(command -v curl)"
+        cat >"$PREFIX/kiro/tools/curl" <<EOF
+#!/bin/sh
+REAL_CURL="$REAL_CURL"
+URL=""; OUT=""; prev=""
+for arg in "\$@"; do
+  [ "\$prev" = "-o" ] && OUT="\$arg"
+  case "\$arg" in -*) ;; *) URL="\$arg" ;; esac
+  prev="\$arg"
+done
+case "\$URL" in
+  *.zip) [ -n "\$OUT" ] && exec python3 "$PREFIX/kiro/tools/fetch.py" "\$URL" "\$OUT" ;;
+esac
+exec "\$REAL_CURL" "\$@"
+EOF
+        chmod +x "$PREFIX/kiro/tools/curl"
+        KIRO_INSTALL_PATH="$PREFIX/kiro/tools:$PATH"
+      fi
+      if ! HOME="$PREFIX/kiro/home" PATH="$KIRO_INSTALL_PATH" bash "$PREFIX/kiro-install.sh" \
+          --no-modify-path >"$PREFIX/kiro-install.log" 2>&1; then
         tail -20 "$PREFIX/kiro-install.log" >&2
         die "the kiro installer failed"
       fi
-      KIRO_SRC="$PREFIX/kiro/home/.local/bin/kiro-cli"
       if [ ! -x "$KIRO_SRC" ]; then
         KIRO_SRC="$(find "$PREFIX/kiro/home" -type f -name kiro-cli -perm -u+x 2>/dev/null | head -1)"
       fi

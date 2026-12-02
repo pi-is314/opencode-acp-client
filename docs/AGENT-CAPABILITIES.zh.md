@@ -362,7 +362,9 @@ session 写进他的存储。
 **实测（2026-12-02）**：通过桥跑通三轮，历史完整，模型记录为 `deepseek-3.2`。
 
 ★ **可私有安装**：`OAC_VERIFY_INSTALLER_AGENTS=kiro bash scripts/verify-provision.sh`
-用假的 `HOME` 跑官方安装器（它唯一支持的 relocation 方式），`verify-run.sh` 用同一个环境变量运行。
+用假的 `HOME` 跑官方安装器（它唯一支持的 relocation 方式；有 `python3` 时 provisioner 会用并行
+分段下载那个 142 MB 的 zip，因为 CDN 会卡住单连接；安装器仍会校验 manifest 的 SHA-256），
+`verify-run.sh` 用同一个环境变量运行。
 若没有私有安装，除非显式 `OAC_VERIFY_ALLOW_GLOBAL=1`，否则该 cell 跳过。无论哪种方式，runner 都把
 登录存储链接到 `<XDG_DATA_HOME>/kiro-cli`（引用，不是拷贝），矩阵再把 `KIRO_HOME` 指向一次性工作区，
 所以不碰操作者的 session。

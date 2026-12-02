@@ -23,7 +23,8 @@ carry their setup notes: Hermes reads its provider from `~/.hermes`, Kiro reuses
 
 Both are **privately installable** in the verification harness: add `hermes` and/or `kiro` to
 `OAC_VERIFY_INSTALLER_AGENTS` (Hermes clones a pinned source checkout and syncs the ACP extra; Kiro
-runs the vendor installer with a fake `HOME`). A private run that did not provision them skips the
+runs the vendor installer with a fake `HOME`, fetching the zip in parallel when `python3` is
+available because the CDN stalls a single connection). A private run that did not provision them skips the
 cell unless `OAC_VERIFY_ALLOW_GLOBAL=1`, so it never falls through to the machine's global CLI. When
 they run, the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME` and share the
 operator's config/login by reference, so the real agent state is not written.

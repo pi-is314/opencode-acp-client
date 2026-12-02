@@ -392,7 +392,9 @@ operator's login — no test session lands in their store.
 `deepseek-3.2`.
 
 ★ **Privately installable**: `OAC_VERIFY_INSTALLER_AGENTS=kiro bash scripts/verify-provision.sh`
-runs the vendor installer with a fake `HOME` (the only relocation it supports) and the same env on
+runs the vendor installer with a fake `HOME` (the only relocation it supports; when `python3` is
+present the provisioner fetches the 142 MB zip in parallel because the CDN stalls a single
+connection, and the installer still verifies the manifest's SHA-256) and the same env on
 `verify-run.sh` runs it. If it was not provisioned, the cell is skipped unless
 `OAC_VERIFY_ALLOW_GLOBAL=1`. Either way the runner links the login store at
 `<XDG_DATA_HOME>/kiro-cli` (a reference, not a copy) and the matrix points `KIRO_HOME` at a
