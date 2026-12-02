@@ -9,6 +9,18 @@ know what changed.
 ---
 ---
 
+## Unreleased
+
+### Two more real agents in the verification matrix
+
+`hermes acp` (Hermes Agent) and `kiro-cli acp` (Kiro CLI) are now cells in both real-agent
+matrices — the screen-based `scripts/e2e-agent-matrix.sh` and the cross-TUI
+`scripts/e2e-matrix-real.mjs`. Both were driven end to end on 2026-12-02: three turns each through
+the bridge, history intact, and the real model recorded on every row (`custom:deepseek-v4-pro` for
+Hermes, `deepseek-3.2` for Kiro). The README and [docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md)
+carry their setup notes: Hermes reads its provider from `~/.hermes`, Kiro reuses `kiro-cli login`
+(or `KIRO_API_KEY`), and a signed-out Kiro may hang on `initialize` rather than answer an auth error.
+
 ## v0.3.1
 
 ### Highlights

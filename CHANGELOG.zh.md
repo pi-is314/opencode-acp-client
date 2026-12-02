@@ -8,6 +8,18 @@
 ---
 ---
 
+## Unreleased
+
+### 真 agent 验证矩阵多了两个 agent
+
+`hermes acp`（Hermes Agent）与 `kiro-cli acp`（Kiro CLI）现在同时进入两个真 agent 矩阵：
+按屏幕断言的 `scripts/e2e-agent-matrix.sh`，以及跨 TUI 版本的 `scripts/e2e-matrix-real.mjs`。
+两者都在 2026-12-02 跑通：各自通过桥完成三轮对话，历史完整，每一行都记录真实模型
+（Hermes 为 `custom:deepseek-v4-pro`，Kiro 为 `deepseek-3.2`）。README 与
+[docs/AGENT-CAPABILITIES.zh.md](docs/AGENT-CAPABILITIES.zh.md) 记录了它们的配置方式：
+Hermes 的 provider 来自 `~/.hermes`，Kiro 复用 `kiro-cli login`（或 `KIRO_API_KEY`）；
+未登录的 Kiro 可能卡在 `initialize` 而不是返回鉴权错误。
+
 ## v0.3.1
 
 ### 重点

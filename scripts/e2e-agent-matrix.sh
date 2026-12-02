@@ -89,7 +89,7 @@ if [ "${USE_REAL_TUI_CONFIG:-0}" = "1" ]; then
 else
   export OPENCODE_CONFIG_DIR="$TUI_CONFIG_DIR"
 fi
-ONLY="${ONLY:-claude,codex,opencode,dsh-acp,qwen,gemini}"
+ONLY="${ONLY:-claude,codex,opencode,dsh-acp,qwen,gemini,hermes,kiro}"
 FAILED=0
 BLOCKED=0
 PASSED=0
@@ -543,6 +543,24 @@ fi
 
 if [[ ",$ONLY," == *",gemini,"* ]] && command -v gemini >/dev/null 2>&1; then
   cell gemini "gemini --acp" "Gemini" "" reply
+fi
+
+# Hermes Agent (Nous Research): `hermes acp` is its official ACP stdio server. The
+# provider/model live in the agent's own config (`~/.hermes`), never in this script, so a
+# machine without one reports the agent's own error (BLOCKED). Its installer puts a wrapper
+# in `~/.local/bin`, which the tmux login shell may not carry — resolve it here.
+if [[ ",$ONLY," == *",hermes,"* ]] && command -v hermes >/dev/null 2>&1; then
+  cell hermes "$(command -v hermes) acp" "${HERMES_MODEL_FRAGMENT:-deepseek}" "" reply
+fi
+
+# Kiro CLI (AWS): `kiro-cli acp` is its documented ACP entry point. It reuses the operator's
+# `kiro-cli login` state; a signed-out install can hang on `initialize` instead of answering an
+# auth error, so this cell needs a real login (or KIRO_API_KEY) and reports a timeout otherwise.
+if [[ ",$ONLY," == *",kiro,"* ]] && command -v kiro-cli >/dev/null 2>&1; then
+  # KIRO_HOME moves settings/agents/sessions into the throwaway workspace while the credential
+  # store stays in the real home (`~/.local/share/kiro-cli`), so the operator's login is reused
+  # and the test does not add session files to their store.
+  cell kiro "$(command -v kiro-cli) acp" "${KIRO_MODEL_FRAGMENT:-deepseek}" "KIRO_HOME=$WORK/kiro-home" reply
 fi
 
 # ---------------------------------------------------------------- verdict

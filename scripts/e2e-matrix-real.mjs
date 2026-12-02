@@ -257,6 +257,28 @@ function discoverAgents() {
       id: 'kimi',
       command: ['kimi', 'acp'],
     },
+    {
+      // Hermes Agent (Nous Research). `hermes acp` is its official ACP stdio server; the
+      // provider/model live in the agent's own `~/.hermes` config, never in this script. The
+      // installer puts a wrapper in `~/.local/bin`, which a launcher's PATH may not carry.
+      id: 'hermes',
+      command:
+        installedBinary(join(process.env.HOME ?? '', '.local', 'bin', 'hermes'), 'acp') ?? [
+          'hermes',
+          'acp',
+        ],
+    },
+    {
+      // Kiro CLI (AWS). `kiro-cli acp` is its documented ACP entry point; it reuses the
+      // operator's login state. A signed-out install may hang on `initialize` instead of
+      // answering an auth error — `kiro-cli whoami` is what decides that.
+      id: 'kiro',
+      command:
+        installedBinary(join(process.env.HOME ?? '', '.local', 'bin', 'kiro-cli'), 'acp') ?? [
+          'kiro-cli',
+          'acp',
+        ],
+    },
   ];
   return candidates;
 }

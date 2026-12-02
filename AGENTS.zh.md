@@ -199,7 +199,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
   穷尽式的**逐 schema** 校验在 `scripts/check-openapi.py`（52 探针，需要 python3+jsonschema+网络），由 `pnpm verify` 跑。
 - ⚠️ `scripts/e2e-smoke.sh` 里 `[ -f dist/index.js ] || tsc …`：**dist 已存在就不会重建**，
   而 `dist/` 可能还留着源码里已删掉的陈旧产物 → **跑 e2e 之前先 `pnpm build`**（`pnpm e2e` 不做这件事）。
-- ★ **`scripts/e2e-agent-matrix.sh`：真 agent 的端到端矩阵**（[claude-acp](https://github.com/agentclientprotocol/claude-agent-acp)、[codex-acp](https://github.com/agentclientprotocol/codex-acp)、`opencode acp`、`dsh --profile acp`、`qwen --acp`，以及 gemini 的 `--acp`）。
+- ★ **`scripts/e2e-agent-matrix.sh`：真 agent 的端到端矩阵**（[claude-acp](https://github.com/agentclientprotocol/claude-agent-acp)、[codex-acp](https://github.com/agentclientprotocol/codex-acp)、`opencode acp`、`dsh --profile acp`、`qwen --acp`、gemini 的 `--acp`、`hermes acp`、`kiro-cli acp`）。
   每个 agent 在**真终端**里跑一次完整回合，断言在**屏幕上**：起来、footer 是**真实模型**、回合走完、
   回复或 agent 自己的错误上屏、退出行是我们的。agent 自己的凭证/配置问题记为 **BLOCKED**（不是我们的失败）——
   如实传递错误本身就是桥的职责。每个 agent 的坑都写在脚本里（codex 的 catalog 拒 `"effort": "max"`；

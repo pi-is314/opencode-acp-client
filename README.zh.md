@@ -65,7 +65,9 @@ oc-acp-client -- qwen --acp
 [gemini --acp](https://geminicli.com/)、
 [copilot --acp](https://docs.github.com/en/copilot/how-tos/copilot-cli)、
 [qodercli --acp](https://qoder.com/cli)（国内版 [qoder.cn/cli](https://qoder.cn/cli)）、
-[kimi acp](https://www.kimi.com/code)，等 7 个。理论上，其他 ACP 兼容的 agent 也能驱动，
+[kimi acp](https://www.kimi.com/code)、
+[hermes acp](https://hermes-agent.nousresearch.com/)、
+[kiro-cli acp](https://kiro.dev/docs/cli/acp/)，等 9 个。理论上，其他 ACP 兼容的 agent 也能驱动，
 这里列出了所有兼容 ACP 的 agents：<https://agentclientprotocol.com/get-started/agents>
 
 **恢复会话**：
