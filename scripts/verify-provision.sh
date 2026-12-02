@@ -182,13 +182,24 @@ fi
 # ── the opencode binary is a real binary, not a shim ────────────────────────
 OC_BIN="$PREFIX/node_modules/.bin/opencode"
 [ -e "$OC_BIN" ] || die "opencode was not installed ($OC_BIN missing)"
-OC_SIZE="$(node -p 'require("node:fs").statSync(process.argv[1]).size' "$OC_BIN" 2>/dev/null || echo 0)"
-if [ "${OC_SIZE:-0}" -lt 1000000 ]; then
-  # Measured: pnpm skips `@opencode/cli`'s postinstall by default and leaves a 229-byte shim that
-  # exists and fails only when executed. `existsSync` cannot tell, so the size is checked.
-  die "opencode at $OC_BIN is only ${OC_SIZE} bytes — the postinstall that copies the real binary did not run"
+
+# ★ Prove it by RUNNING it, not by its size.
+#
+# The first version checked the file was >1 MB, because a skipped postinstall leaves a 229-byte shim
+# that exists and only fails when executed. That heuristic is right on macOS/Linux and WRONG on
+# Windows, where `.bin/opencode` is a 288-byte POSIX wrapper by design and the real binary lives
+# inside the package — measured: the Windows run aborted with "only 288 bytes" while
+# `opencode --version` worked perfectly. A version probe has one meaning everywhere, and it is also
+# the check that matters: the bridge gates on the major version anyway.
+OC_VERSION_OUT="$("$OC_BIN" --version 2>/dev/null | head -1)"
+OC_MAJOR="$(printf '%s' "$OC_VERSION_OUT" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)"
+if [ -z "$OC_MAJOR" ]; then
+  die "opencode at $OC_BIN does not answer --version (output: '${OC_VERSION_OUT:-none}') — its postinstall did not copy the binary in"
 fi
-say "opencode $(node -p 'require(process.argv[1]).version' "$PREFIX/node_modules/@opencode/cli/package.json" 2>/dev/null || echo '?') ($((OC_SIZE / 1024 / 1024)) MB)"
+if [ "$OC_MAJOR" -lt 2 ]; then
+  die "opencode at $OC_BIN is v$OC_MAJOR — this product needs v2 (policy: >=2.0.0)"
+fi
+say "opencode $OC_VERSION_OUT ($OC_MAJOR.x) at $OC_BIN"
 
 # ── report what can and cannot be private ──────────────────────────────────
 for id in $GLOBAL_ONLY_AGENTS; do
