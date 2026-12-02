@@ -107,11 +107,29 @@ else
   say "installing into $PREFIX (this is the only step that uses the network)"
   rm -rf "$PREFIX"
   mkdir -p "$PREFIX"
-  PKGS=("@opencode/cli@$OC_VERSION")
+  # ★ Every package is installed at a RESOLVED version, never at `*`.
+  #
+  # Measured on the Linux host: `npm install @deepseek-ai/dsh` fails with
+  # `No matching version found for @deepseek-ai/dsh@*`, because every published version of that
+  # package is a PRERELEASE (`0.2.2-rc.5`) and `*` does not match prereleases — while
+  # `npm view @deepseek-ai/dsh version` happily reports it. Pinning the version npm reports keeps
+  # the install working AND makes the run reproducible, which a floating range would not.
+  resolve_version() {
+    local spec="$1" out
+    out="$(npm_config_cache="$NPM_CACHE" npm view "$spec" version 2>/dev/null | tail -1)"
+    [ -n "$out" ] || die "no published version for $spec (npm view returned nothing)"
+    printf '%s' "$out"
+  }
+  if [ "$OC_VERSION" = "latest" ]; then
+    OC_PIN="$(resolve_version @opencode/cli)"
+  else
+    OC_PIN="$OC_VERSION"
+  fi
+  PKGS=("@opencode/cli@$OC_PIN")
   for id in $WANT; do
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
-    PKGS+=("$pkg")
+    PKGS+=("$pkg@$(resolve_version "$pkg")")
   done
   say "packages ${PKGS[*]}"
   # `--prefix` installs HERE, not globally; the npm *cache* is shared so a refresh is cheap.
