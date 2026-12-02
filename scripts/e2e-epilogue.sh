@@ -88,6 +88,18 @@ seed_map() {
   local home="$1" dir="$2"
   shift 2
   mkdir -p "$home/.opencode-acp-client"
+  # ★ The TUI needs a config too, or it never reaches a session route.
+  #
+  # v2.4 opens a RELEASE HIGHLIGHTS screen once after an update (`highlights`, default on); this
+  # script hands the TUI a FRESH `HOME`, so that screen is always "first run" and the client waits
+  # on it instead of opening the session — every assertion then fails with "the TUI never reached a
+  # session route". `e2e-real-tui.sh` has written these two files for the same reason since v2.4;
+  # this script was missing them and only passed while the version in use had no such screen.
+  # Measured: with the private opencode 2.4.3 it failed all five checks; `e2e-real-tui.sh` in the
+  # same run passed.
+  mkdir -p "$home/.config/opencode"
+  printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$home/.config/opencode/cli.json"
+  printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$home/.config/opencode/tui.json"
   python3 - "$home/.opencode-acp-client/sessions.json" "$dir" "$@" <<'PY'
 import json, os, sys, time
 path, directory, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
