@@ -168,6 +168,7 @@ snapshot() {
       const { statSync, existsSync } = require("node:fs");
       const { join } = require("node:path");
       const home = process.env.HOME;
+      const { lstatSync, readlinkSync } = require("node:fs");
       for (const p of [
         join(home, ".opencode", "bin", "opencode"),
         join(home, ".nvm", "versions", "node", "v24.15.0", "bin", "oc-acp-client"),
@@ -175,8 +176,16 @@ snapshot() {
         "/opt/homebrew/bin/oc-acp-client",
       ]) {
         if (!existsSync(p)) continue;
-        const s = statSync(p);
-        console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`);
+        // A SYMLINK is described by where it points, never by its target's mtime: the install is a
+        // link into this checkout, so every `pnpm build` gives the target a new mtime — which is
+        // not the harness touching anybody's installation (measured: that false positive failed a
+        // whole gate run).
+        const s = lstatSync(p);
+        if (s.isSymbolicLink()) {
+          console.log(`${p} -> ${readlinkSync(p)}`);
+        } else {
+          console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`);
+        }
       }
     '
     echo "## npm global packages (names + versions)"

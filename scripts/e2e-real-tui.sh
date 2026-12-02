@@ -558,11 +558,26 @@ if [ "$MODE" = "rich-tools" ]; then
       || fail "$label Edit card did not render diff lines ($old_marker/$new_marker)"
     printf '%s' "$pane" | grep -qE "${read_file}[^0-9]*${read_range}" && ok "$label Read card renders line range" \
       || fail "$label Read card did not render ${read_file} ${read_range}"
-    printf '%s' "$pane" | grep -q "$shell_cmd" && ok "$label Shell card renders command" \
+    # ★ Match against the pane with its WRAPPING undone.
+    #
+    # The TUI wraps a card's body at the pane width, so at 140 columns `echo SHELL_CMD_OK` is drawn
+    # as `… && echo SHE` / `LL_CMD_OK` and a literal grep misses a card that is on screen. Both
+    # reconstructions are tried — lines glued with nothing between them (a wrap inside a word) and
+    # with a single space (a wrap between words) — and each line's own gutter/indent is trimmed
+    # first, or the continuation's leading spaces land inside the broken word.
+    local glued spaced
+    glued="$(printf '%s' "$pane" | tr -d '┃' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n')"
+    spaced="$(printf '%s' "$pane" | tr -d '┃' | tr '\n' ' ' | tr -s ' ')"
+    matches() { printf '%s' "$glued" | grep -qF "$1" || printf '%s' "$spaced" | grep -qF "$1"; }
+    matches "$shell_cmd" && ok "$label Shell card renders command" \
       || fail "$label Shell card did not render $shell_cmd"
-    # Workdir normalization makes `<Shell>` draw `cd <workdir> && <command>`.
-    printf '%s' "$pane" | grep -qF "cd sub/proj && $shell_cmd" && ok "$label Shell card renders cd <workdir> && command" \
-      || fail "$label Shell card did not render the workdir prefix (cd … && $shell_cmd)"
+    # Workdir normalization makes `<Shell>` draw `cd <workdir> && <command>`. The fixture sends
+    # `Cwd` as an ABSOLUTE `<session cwd>/sub/proj` (what a real agent sends), so both spellings are
+    # accepted — asserting only the relative one asserted the fixture's absence, not the card.
+    { printf '%s' "$spaced" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)" \
+      || printf '%s' "$glued" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)"; } \
+      && ok "$label Shell card renders cd <workdir> && command" \
+      || fail "$label Shell card did not render the workdir prefix (cd …/sub/proj && $shell_cmd)"
     printf '%s' "$pane" | grep -qF "$glob_pattern" && ok "$label Glob card renders input.pattern" \
       || fail "$label Glob card did not render the pattern $glob_pattern (stuck on Finding files…?)"
     printf '%s' "$pane" | grep -qF "$search_query" && ok "$label WebSearch card renders input.query" \
