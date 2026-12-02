@@ -50,12 +50,21 @@
  *   - **Not a directory mismatch.** The directory written is the one `/api/location` answers with,
  *     which is the one the session lives in.
  *
- * ★ What is left, and why this script stops here: the desktop's project tree is the CLIENT's own
- * persisted list (`createServerProjects`, `runtime/server/registry.tsx`); `/api/project` supplies
- * candidates only. A project enters that list through `home.project.add`, whose only UI route is
- * `choose()` → `pickDirectory()` → `platform.openDirectoryPickerDialog` — a NATIVE macOS dialog,
- * behind an IPC `MessagePort` the page cannot intercept. Closing it needs a stub for that port or
- * a desktop build with a non-native picker; neither belongs in a bridge repository.
+ * ★ A project enters the desktop's list through `home.project.add` → `choose()` → `pickDirectory()`
+ * → `directoryPickerKind()`, and WHICH picker that is depends on the URL the server was added with.
+ * `isLocalHost` (`packages/app/src/runtime/server/registry.tsx`) answers "local" for exactly
+ * `localhost` and `127.0.0.1`; `directoryPickerKind` picks the native panel only for
+ * `platform === "desktop" && local`. **Measured 2026-12-02 on this machine** (bridge on the LAN
+ * address `10.249.91.185`, desktop 2.0.26 from source): the in-app dialog opened
+ * (`dialogCount: 1`, `FILE-TREE-CONTAINER.directory-picker-tree`, text `打开项目 … 选择文件夹`),
+ * the bridge answered `GET /api/fs/list` for the workspace and for each directory expanded under
+ * it, and 选择文件夹 added **src** to the sidebar. A renderer screenshot proves it was not a native
+ * panel — `NSOpenPanel` cannot appear in CDP pixels.
+ *
+ * So this script binds the bridge to a NON-loopback address on purpose (`BRIDGE_HOST` below), and
+ * an earlier version of this header was wrong to conclude the flow was out of reach. The native
+ * panel still appears for a server added as `localhost`/`127.0.0.1`, which is the ordinary way a
+ * person adds one — that is the desktop's own behaviour, not a limit of this harness.
  */
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
