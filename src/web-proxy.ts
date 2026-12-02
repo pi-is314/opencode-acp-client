@@ -167,6 +167,28 @@ function decodeBase64(input: string): string | undefined {
  * reached by anything that can route to the port, and that is where a password has to be demanded.
  * The same line `--bridge-host` already draws.
  */
+/**
+ * Does this request need the password?
+ *
+ * ★ The rule, in one place so it can be tested without a network: a request needs the password when
+ * one is configured, the path is the agent's API (`/api/*`), and the caller is not the machine
+ * itself. Static assets never need it — the page has to be able to paint its own sign-in screen.
+ *
+ * Measured why this exists as a function rather than inline: the check was only inside the page
+ * handler, so `/api/*` answered `200` to any machine that could reach the port while the HTML asked
+ * for a password. A unit test over this function cannot regress that again without failing here.
+ */
+export function passwordRequiredFor(input: {
+  path: string;
+  password?: string;
+  remoteAddress?: string;
+}): boolean {
+  if (!input.password) return false;
+  if (!input.path.startsWith('/api/')) return false;
+  const address = input.remoteAddress ?? '';
+  return address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1';
+}
+
 export function isLoopback(request: http.IncomingMessage): boolean {
   const address = request.socket.remoteAddress ?? '';
   return (

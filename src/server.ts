@@ -82,7 +82,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 import { AcpClient, AcpError } from './acp/client.js';
-import { forwardStatic, isLoopback, passwordAccepted } from './web-proxy.js';
+import { forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
 import type {
@@ -490,6 +490,33 @@ export class BridgeServer {
       const qs = url.search && url.search !== '?' ? ` ${url.search}` : '';
       const summary = body === undefined ? '' : ` body=${JSON.stringify(body).slice(0, 120)}`;
       this.log(`[http] ${method} ${path}${qs}${summary}`);
+    }
+
+    // ★★ The password guards `/api/*`, not just the page.
+    //
+    // Measured: with `--hostname 0.0.0.0` and a password set, a request from ANOTHER machine got
+    // `200` from `/api/info` with no credentials — the check existed only inside `serveWebUi`, which
+    // `/api/*` never reaches. So the page asked to sign in while the API behind it answered anyone:
+    // the agent's whole execution surface was open to the network, and only the HTML was locked.
+    //
+    // Static assets stay public (the page must be able to paint its own sign-in screen), which is
+    // the rule `docs/WEB-UI.md` §4.2 already states; it is only the implementation that disagreed.
+    if (
+      passwordRequiredFor({
+        path,
+        ...(this.options.webPassword ? { password: this.options.webPassword } : {}),
+        ...(req.socket.remoteAddress ? { remoteAddress: req.socket.remoteAddress } : {}),
+      })
+    ) {
+      if (!passwordAccepted(req, this.options.webPassword!)) {
+        this.log(`[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'})`);
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': 'Basic realm="Secure Area"',
+        });
+        res.end(JSON.stringify({ error: 'authentication required' }));
+        return;
+      }
     }
 
     const json = (data: unknown, status = 200): void => {

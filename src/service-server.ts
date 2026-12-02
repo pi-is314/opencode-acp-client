@@ -34,6 +34,25 @@ import {
 export interface ServiceOptions {
   readonly host: string;
   readonly port: number;
+  /**
+   * Where the AGENT bridges listen (the opencode HTTP surface a client or browser talks to).
+   *
+   * ★ Separate from `host`, which is the service's own control port. The control port stays loopback
+   * on purpose: it is the supervisor's (`/health`, `/agents`, `/web-helper`), not a client surface,
+   * and exposing it would add a second thing to authenticate for no benefit. `service set hostname`
+   * therefore moves the surface people actually use, which is what "reach it from another machine"
+   * means here. Registered in `docs/UPSTREAM-DELTAS.md`.
+   */
+  readonly agentHost?: string;
+  /**
+   * A fixed port for the FIRST agent bridge (`service set port`). A second agent cannot share it,
+   * so it is refused rather than silently moved: the point of pinning is a stable address.
+   */
+  readonly agentPort?: number;
+  /** Extra environment for the bridges this service hosts (`service set env NAME value`). */
+  readonly agentEnv?: Record<string, string>;
+  /** CORS origins for the agent bridges (`service set cors a,b`). */
+  readonly cors?: string[];
   readonly version: string;
   /**
    * ★ The version to answer `/api/info` with — the OPENCODE binary's, not this package's.
@@ -410,13 +429,25 @@ export class Service {
     //
     // So a service restart must bring the bridge back on the same port. `previousPort` is read
     // from the record the last run left behind; `freePort()` is the fallback when it is taken.
-    const port = (await reusablePort(endpointFile)) ?? (await freePort());
+    // ★ `service set port` pins the FIRST bridge. A second agent is refused, not moved: a pinned
+    // address that silently changes agent is worse than an error the user can read.
+    const pinned = this.options.agentPort;
+    if (pinned !== undefined) {
+      const other = [...this.#agents.values()].find((managed) => managed.endpoint.port === pinned);
+      if (other) {
+        throw new Error(
+          `port ${pinned} is pinned by \`service set port\` and already serves '${other.endpoint.agent}'; ` +
+            `unset it (\`oc-acp-client service unset port\`) to run several agents.`,
+        );
+      }
+    }
+    const port = pinned ?? (await reusablePort(endpointFile)) ?? (await freePort());
     mkdirSync(dirname(endpointFile), { recursive: true });
     const endpoint: AgentEndpoint = {
       agent: identity.name,
       command: identity.command,
       args: identity.args,
-      host: this.options.host,
+      host: this.options.agentHost ?? this.options.host,
       port,
       directory: request.directory,
       pid: 0,
@@ -441,8 +472,8 @@ export class Service {
       args: identity.args,
       directory: request.directory,
       port,
-      host: this.options.host,
-      env: { ...process.env },
+      host: this.options.agentHost ?? this.options.host,
+      env: { ...process.env, ...(this.options.agentEnv ?? {}) },
       ...(this.options.clientVersion ? { clientVersion: this.options.clientVersion } : {}),
       ...(this.options.webPassword ? { webPassword: this.options.webPassword } : {}),
       // ★ The page's bytes live in the helper THIS service starts, so every bridge it hosts has to
@@ -454,6 +485,7 @@ export class Service {
         return `http://${helper.host}:${helper.port}`;
       },
       ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
+      ...(this.options.cors && this.options.cors.length > 0 ? { corsOrigins: this.options.cors } : {}),
       ...(request.resume?.agentSessionId
         ? { resumeSession: request.resume.agentSessionId }
         : {}),

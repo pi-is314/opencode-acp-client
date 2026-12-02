@@ -2238,8 +2238,16 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     process.stdout.write(`  a service is already running (pid ${running.record.pid})\n`);
     return;
   }
+  // ★ `service set password` wins, then `--web-password`, then the environment, then a fresh one.
+  // A pinned password is the difference between "remote access works tomorrow" and "the link in
+  // yesterday's chat no longer signs in".
+  const { readServiceConfig } = await import('./service-config.js');
+  const serviceConfig = readServiceConfig();
   const password =
-    args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
+    serviceConfig.password ??
+    args.webPassword ??
+    process.env['OPENCODE_WEB_PASSWORD'] ??
+    randomBytes(16).toString('hex');
   // ★ The version every bridge answers `/api/info` with is OPENCODE's, resolved here once because
   // the TUI compares it against its own and warns on a mismatch. `serve` already did this; the
   // service did not, so its bridges fell back to a hardcoded `'2.1.0'` and every service user saw
@@ -2248,8 +2256,13 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     resolveOpenCodeBinary(args.opencodeBin ? { OPENCODE_BIN: args.opencodeBin } : undefined),
   );
   const service = new Service({
+    // The control port stays loopback; `agentHost` is the surface people reach (see ServiceOptions).
     host: '127.0.0.1',
     port: args.servicePort ?? 0,
+    ...(serviceConfig.hostname ? { agentHost: serviceConfig.hostname } : {}),
+    ...(serviceConfig.port !== undefined ? { agentPort: serviceConfig.port } : {}),
+    ...(serviceConfig.env ? { agentEnv: serviceConfig.env } : {}),
+    ...(serviceConfig.cors ? { cors: serviceConfig.cors } : {}),
     version: PACKAGE_VERSION,
     // It is spawned detached with `stdio: 'ignore'`, so without this nothing it says survives.
     logFile: defaultLogPath(),
@@ -2732,6 +2745,82 @@ async function probeExistingBridge(url: string): Promise<{ version?: string }> {
   return typeof body.version === 'string' ? { version: body.version } : {};
 }
 
+/**
+ * `service get|set|unset …` — opencode's configuration commands.
+ *
+ * ★ Parsed HERE, ahead of `parseArgs`, and deliberately narrow: only the three words and
+ * `--env-value` are accepted. The main parser decides between "launch the TUI", "attach", "serve"
+ * and "native opencode subcommand" from bare words — a second positional consumer inside it is
+ * exactly where a lexing bug hides a whole branch (this repo has been bitten twice). A recogniser
+ * that only fires on `service get|set|unset` cannot affect any launch path.
+ */
+interface ServiceConfigInvocation {
+  action: 'get' | 'set' | 'unset';
+  key?: string;
+  value?: string;
+  name?: string;
+  envValue?: string;
+}
+
+function parseServiceConfigInvocation(argv: readonly string[]): ServiceConfigInvocation | undefined {
+  if (argv[0] !== 'service') return undefined;
+  const action = argv[1];
+  if (action !== 'get' && action !== 'set' && action !== 'unset') return undefined;
+  const words: string[] = [];
+  let envValue: string | undefined;
+  for (let i = 2; i < argv.length; i++) {
+    const word = argv[i]!;
+    if (word === '--env-value') {
+      envValue = argv[++i];
+      continue;
+    }
+    if (word.startsWith('--env-value=')) {
+      envValue = word.slice('--env-value='.length);
+      continue;
+    }
+    if (word.startsWith('-')) throw new Error(`\`service ${action}\`: unknown flag ${word}`);
+    words.push(word);
+  }
+  if (action === 'get') {
+    if (words.length > 1) throw new Error('`service get` takes at most one setting name');
+    return { action, ...(words[0] ? { key: words[0] } : {}) };
+  }
+  if (action === 'set') {
+    if (words.length === 0) throw new Error('`service set` needs a setting name');
+    // `env` is opencode's two-part form: the first word is the KEY, the second its name, and the
+    // value travels in --env-value.
+    if (words[0] === 'env') return { action, key: 'env', name: words[1], value: words[1], ...(envValue !== undefined ? { envValue } : {}) };
+    if (words.length < 2) throw new Error(`\`service set ${words[0]}\` needs a value`);
+    return { action, key: words[0], value: words.slice(1).join(' ') };
+  }
+  if (words.length === 0) throw new Error('`service unset` needs a setting name');
+  return { action, key: words[0], ...(words[1] ? { name: words[1] } : {}) };
+}
+
+async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Promise<void> {
+  const { readServiceConfig, setServiceConfig, unsetServiceConfig, formatServiceConfig } = await import(
+    './service-config.js'
+  );
+  if (invocation.action === 'set') {
+    if (invocation.key === 'env') {
+      // The variable NAME is the second word; `value` holds it from the recogniser above.
+      setServiceConfig('env', invocation.name, {
+        ...(invocation.envValue !== undefined ? { envValue: invocation.envValue } : {}),
+      });
+    } else {
+      setServiceConfig(invocation.key!, invocation.value);
+    }
+    // opencode prints nothing on success; a changed setting restarts the service on next start.
+    return;
+  }
+  if (invocation.action === 'unset') {
+    unsetServiceConfig(invocation.key!, invocation.name);
+    return;
+  }
+  const printed = formatServiceConfig(readServiceConfig(), invocation.key);
+  if (printed.length > 0) process.stdout.write(`${printed}\n`);
+}
+
 async function main(options: { attachTo?: string } = {}): Promise<void> {
   // ★ A closed stdout is normal, not an error: `service status | head -1` (the spelling that gives
   // the URL and nothing else, exactly like opencode) closes the pipe after one line, and the next
@@ -2745,6 +2834,11 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     throw error;
   });
 
+  const configInvocation = parseServiceConfigInvocation(process.argv.slice(2));
+  if (configInvocation) {
+    await runServiceConfigCommand(configInvocation);
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   // Set when the service already owns the bridge for this agent: skip starting one here, and
   // point the TUI at the daemon's URL.

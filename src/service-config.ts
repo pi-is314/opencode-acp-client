@@ -1,0 +1,184 @@
+/**
+ * The service's persistent configuration — opencode's `service get` / `service set` surface.
+ *
+ * ★ Why a file of our own: opencode stores this in its `service.json`, but OUR `service.json` is the
+ * REGISTRATION of a running service (`{id, version, url, password, pid, agents}`), and the two shapes
+ * would fight. So the configuration is `service-config.json` beside it, with opencode's keys and
+ * opencode's meaning. Registered in `docs/UPSTREAM-DELTAS.md`.
+ *
+ * The keys are opencode's (`packages/cli/src/services/service-config.ts`):
+ * `disabled`, `hostname`, `port`, `password`, `cors`, `env`, `remote`.
+ *
+ * ★ `hostname` and `port` mean something slightly different here, because one service serves SEVERAL
+ * agent bridges where opencode's serves one server:
+ *
+ *   - `hostname` is the bind address for EVERY agent bridge (the opencode HTTP surface a client or a
+ *     browser talks to).
+ *   - `port` pins the FIRST agent bridge to that exact port. A second agent cannot share it, so it is
+ *     refused rather than silently moved — the whole point of pinning is a stable address.
+ *   - The service's own control port (the one `service start` prints) stays loopback: it is the
+ *     supervisor's, not a client surface.
+ */
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+export const SERVICE_CONFIG_KEYS = ['disabled', 'hostname', 'port', 'password', 'cors', 'env', 'remote'] as const;
+export type ServiceConfigKey = (typeof SERVICE_CONFIG_KEYS)[number];
+
+export interface ServiceConfigInfo {
+  disabled?: boolean;
+  hostname?: string;
+  port?: number;
+  password?: string;
+  cors?: string[];
+  env?: Record<string, string>;
+  /**
+   * Remote access through a tunnel provider. `true` means "the user asked for it"; the route the
+   * provider assigns lives beside it (`{route}`), generated and never typed, exactly as opencode
+   * stores it.
+   */
+  remote?: boolean | { route?: string };
+}
+
+export function serviceConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env['OPENCODE_ACP_CLIENT_STATE'];
+  return override && override.trim() !== '' ? override : join(homedir(), '.opencode-acp-client');
+}
+
+export function serviceConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(serviceConfigDir(env), 'service-config.json');
+}
+
+/** Read it, tolerating a missing or half-written file (a config is advisory, never load-bearing). */
+export function readServiceConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfigInfo {
+  const file = serviceConfigPath(env);
+  if (!existsSync(file)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as ServiceConfigInfo) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeServiceConfig(config: ServiceConfigInfo, env: NodeJS.ProcessEnv = process.env): void {
+  const dir = serviceConfigDir(env);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(serviceConfigPath(env), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+}
+
+const fail = (message: string): never => {
+  throw new Error(message);
+};
+
+/** Coerce one `service set` word into the type opencode's schema declares for that key. */
+function coerce(key: ServiceConfigKey, value: string): unknown {
+  switch (key) {
+    case 'disabled':
+    case 'remote':
+      if (!/^(true|false)$/i.test(value)) fail(`\`${key}\` takes true or false, not "${value}"`);
+      return value.toLowerCase() === 'true';
+    case 'port': {
+      const port = Number(value);
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) fail(`\`port\` takes 1-65535, not "${value}"`);
+      return port;
+    }
+    case 'cors':
+      // opencode stores a list; a comma-separated word is the shell's way of writing one.
+      return value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+    case 'hostname':
+    case 'password':
+      return value;
+    case 'env':
+      // `service set env NAME value` — the name is the argument, the value is `--env-value`.
+      return value;
+    default:
+      return value;
+  }
+}
+
+/**
+ * `service set <key> [value]`.
+ *
+ * `env` is opencode's two-part form: `service set env <NAME> --env-value <VALUE>`, because the key's
+ * value is a *name*, not the value itself.
+ */
+export function setServiceConfig(
+  key: string,
+  value: string | undefined,
+  options: { envValue?: string; env?: NodeJS.ProcessEnv } = {},
+): ServiceConfigInfo {
+  if (!SERVICE_CONFIG_KEYS.includes(key as ServiceConfigKey)) {
+    fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
+  }
+  const typed = key as ServiceConfigKey;
+  const config = readServiceConfig(options.env);
+  /** `fail` returns never, but a ternary is what narrows the type for the compiler. */
+  const required = (given: string | undefined, what: string): string =>
+    given === undefined || given === '' ? fail(what) : given;
+  if (typed === 'env') {
+    const name = required(value, '`service set env` needs a variable name');
+    const envValue = required(options.envValue, '`service set env` needs `--env-value <value>`');
+    config.env = { ...(config.env ?? {}), [name]: envValue };
+  } else {
+    const given = required(value, `\`service set ${key}\` needs a value`);
+    (config as Record<string, unknown>)[typed] = coerce(typed, given);
+  }
+  writeServiceConfig(config, options.env);
+  return config;
+}
+
+/** `service unset <key>` — the whole key, or one variable when the key is `env`. */
+export function unsetServiceConfig(key: string, name?: string, env: NodeJS.ProcessEnv = process.env): ServiceConfigInfo {
+  if (!SERVICE_CONFIG_KEYS.includes(key as ServiceConfigKey)) {
+    fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
+  }
+  const typed = key as ServiceConfigKey;
+  const config = readServiceConfig(env);
+  if (typed === 'env' && name) {
+    if (config.env) {
+      delete config.env[name];
+      if (Object.keys(config.env).length === 0) delete config.env;
+    }
+  } else {
+    delete (config as Record<string, unknown>)[typed];
+  }
+  if (Object.keys(config).length === 0) {
+    rmSync(serviceConfigPath(env), { force: true });
+  } else {
+    writeServiceConfig(config, env);
+  }
+  return config;
+}
+
+/** What `service get [key]` prints: the value opencode prints, one per line. */
+export function formatServiceConfig(config: ServiceConfigInfo, key?: string): string {
+  if (key !== undefined) {
+    if (!SERVICE_CONFIG_KEYS.includes(key as ServiceConfigKey)) {
+      fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
+    }
+    const value = (config as Record<string, unknown>)[key];
+    if (value === undefined) return '';
+    if (key === 'env' && value && typeof value === 'object') {
+      return Object.entries(value as Record<string, string>)
+        .map(([name, v]) => `${name}=${v}`)
+        .join('\n');
+    }
+    return Array.isArray(value) ? value.join(',') : String(value);
+  }
+  const lines: string[] = [];
+  for (const setting of SERVICE_CONFIG_KEYS) {
+    const value = (config as Record<string, unknown>)[setting];
+    if (value === undefined) continue;
+    if (setting === 'env' && value && typeof value === 'object') {
+      for (const [name, v] of Object.entries(value as Record<string, string>)) lines.push(`env ${name}=${v}`);
+      continue;
+    }
+    lines.push(`${setting}=${Array.isArray(value) ? value.join(',') : String(value)}`);
+  }
+  return lines.join('\n');
+}
