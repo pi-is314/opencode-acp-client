@@ -188,6 +188,15 @@ export interface ElicitationProperty {
   description?: string;
   default?: unknown;
   enum?: unknown[];
+  /**
+   * Labelled choices in the two shapes agents actually send, neither of which is `enum`:
+   * `oneOf: [{const: 'Google', title: 'Google', description: '…'}]` and `anyOf` with the same
+   * members. ACP's form subset says `enum`, but degrading a real choice list to a free-text field
+   * silently changes the question — measured with an agent whose ask rendered as "Type your answer"
+   * while the six options sat in the tool card.
+   */
+  oneOf?: unknown[];
+  anyOf?: unknown[];
   format?: string;
   minLength?: number;
   maxLength?: number;

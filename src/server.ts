@@ -3916,19 +3916,35 @@ export class BridgeServer {
       id,
       command,
       cwd: workdir,
-      metadata: {},
+      // `background: true` is what the official session shell records
+      // (`packages/core/src/session/shell.ts`), and it is the honest label for a `!command`: the
+      // user started it, it is not the agent's foreground work.
+      metadata: { background: true },
       shell: process.env.SHELL ?? '/bin/sh',
       file: '',
       status: 'running',
       output: '',
+      truncated: false,
       time: { started: Date.now() },
       child,
       pid: child.pid,
     };
     this.shells.set(id, record);
 
+    // ★ A CAP, because the output is held in memory.
+    //
+    // The official server writes a shell's output to a FILE and pages it by cursor, capping a read
+    // at 1 MiB (`packages/core/src/session/shell.ts`: `shell.output(id, { limit: 1024 * 1024 })`).
+    // This bridge keeps it in a string, so `!yes` or `!cat huge.log` grew the process until it was
+    // killed — and a bridge that dies takes every session with it. Same ceiling as the official
+    // read, and the row says it was cut instead of pretending the output ended there.
     const append = (chunk: Buffer): void => {
+      if (record.truncated) return;
       record.output += chunk.toString('utf8');
+      if (record.output.length > SHELL_OUTPUT_LIMIT) {
+        record.output = record.output.slice(0, SHELL_OUTPUT_LIMIT);
+        record.truncated = true;
+      }
     };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
@@ -5774,8 +5790,20 @@ interface InboxEntry {
 }
 
 /** Server-side state for one `!` shell run; `child` never leaves the bridge. */
+/**
+ * How much of a `!command`'s output the bridge keeps.
+ *
+ * The official server stores it in a file and caps a read at 1 MiB
+ * (`packages/core/src/session/shell.ts`); this one holds it in a string, so the same ceiling has to
+ * be applied at write time. Past it the row carries `truncated: true`, so the client shows a cut
+ * output rather than believing the command ended silently.
+ */
+const SHELL_OUTPUT_LIMIT = 1024 * 1024;
+
 interface ShellRun extends ShellRecord {
   child: ChildProcess;
+  /** Past `SHELL_OUTPUT_LIMIT` the text is cut here, and the client is told so. */
+  truncated?: boolean;
   /** Required here, optional on the wire shape: internally we always hold the text. */
   output: string;
   /** The session this command belongs to, and the directory it ran in. */
@@ -6100,17 +6128,60 @@ function formFieldFromProperty(
     ...(typeof property.title === 'string' ? { title: property.title } : {}),
     ...(typeof property.description === 'string' ? { description: property.description } : {}),
   };
-  // Enum labels are the values: ACP's schema carries no separate display names,
-  // and inventing prettier ones would misrepresent what the agent accepts.
+  // A choice list, in every shape an agent has been seen to send.
+  //
+  // ★ The VALUE is always what the agent will accept back, the LABEL is what the user reads. For a
+  // bare string they are the same (ACP's `enum` carries no display name, and inventing a prettier
+  // one would misrepresent what the agent accepts). Agents also send `{const, title, description}`
+  // (JSON Schema's labelled choice) and `{label, description}` objects — the second is what an
+  // agent whose tool arguments use that shape emits, and dropping it turned a six-option question
+  // into a single free-text box ("Type your answer") on screen while the tool card showed every
+  // option.
   const optionsOf = (values: unknown): FormFieldOption[] | undefined => {
     if (!Array.isArray(values) || values.length === 0) return undefined;
-    const strings = values.filter((value): value is string => typeof value === 'string');
-    return strings.length > 0 ? strings.map((value) => ({ value, label: value })) : undefined;
+    const options: FormFieldOption[] = [];
+    for (const entry of values) {
+      if (typeof entry === 'string') {
+        options.push({ value: entry, label: entry });
+        continue;
+      }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      const labelOf = (): string | undefined => {
+        for (const key of ['label', 'title', 'const', 'value']) {
+          const candidate = record[key];
+          if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+        }
+        return undefined;
+      };
+      const label = labelOf();
+      if (label === undefined) continue;
+      // ★ The ANSWER is `value`/`const` when the agent named one; the label is only what is shown.
+      // Using the label as the value sent `Google` back where the agent expected `google` — the
+      // first version of this did exactly that and the test caught it.
+      const valueOf = (): string => {
+        for (const key of ['value', 'const']) {
+          const candidate = record[key];
+          if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+        }
+        return label;
+      };
+      const value = valueOf();
+      options.push({
+        value,
+        label,
+        ...(typeof record['description'] === 'string' ? { description: record['description'] } : {}),
+      });
+    }
+    return options.length > 0 ? options : undefined;
   };
+  /** The choice list a property declares, whichever spelling it used. */
+  const choicesOf = (property: ElicitationProperty): FormFieldOption[] | undefined =>
+    optionsOf(property.enum) ?? optionsOf(property.oneOf) ?? optionsOf(property.anyOf);
 
   switch (property.type) {
     case 'string': {
-      const options = optionsOf(property.enum);
+      const options = choicesOf(property);
       return {
         ...base,
         type: 'string',
@@ -6140,7 +6211,7 @@ function formFieldFromProperty(
     case 'array': {
       const items = property.items;
       if (!items || items.type !== 'string') return undefined;
-      const options = optionsOf(items.enum);
+      const options = choicesOf(items);
       if (!options) return undefined;
       return {
         ...base,
