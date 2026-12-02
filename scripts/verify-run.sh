@@ -161,12 +161,24 @@ snapshot() {
   local out="$1"
   {
     echo "## the binaries a person runs"
-    for p in "$HOME/.opencode/bin/opencode" \
-             "$HOME/.nvm/versions/node/v24.15.0/bin/oc-acp-client" \
-             "/usr/local/bin/oc-acp-client" \
-             "/opt/homebrew/bin/oc-acp-client"; do
-      [ -e "$p" ] && stat -f '%N %z %m' "$p" 2>/dev/null || stat -c '%n %s %Y' "$p" 2>/dev/null
-    done
+    # ★ `node` and not `stat`: `stat -f` means "filesystem" on Linux (block and inode counts, which
+    # change whenever anything else writes) and "format" on BSD, so the same shell snippet reported
+    # a global change on every Linux run. `fs.statSync` has one meaning everywhere.
+    node -e '
+      const { statSync, existsSync } = require("node:fs");
+      const { join } = require("node:path");
+      const home = process.env.HOME;
+      for (const p of [
+        join(home, ".opencode", "bin", "opencode"),
+        join(home, ".nvm", "versions", "node", "v24.15.0", "bin", "oc-acp-client"),
+        "/usr/local/bin/oc-acp-client",
+        "/opt/homebrew/bin/oc-acp-client",
+      ]) {
+        if (!existsSync(p)) continue;
+        const s = statSync(p);
+        console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`);
+      }
+    '
     echo "## npm global packages (names + versions)"
     npm ls -g --depth=0 --parseable 2>/dev/null | sed 's|.*/||' | sort
     echo "## the real state directory"
@@ -174,8 +186,12 @@ snapshot() {
     echo "## its records"
     ls -1 "$HOME/.opencode-acp-client/agents" 2>/dev/null | sort
     echo "## and the service record's mtime"
-    stat -f '%N %m' "$HOME/.opencode-acp-client/service.json" 2>/dev/null \
-      || stat -c '%n %Y' "$HOME/.opencode-acp-client/service.json" 2>/dev/null
+    node -e '
+      const { statSync, existsSync } = require("node:fs");
+      const { join } = require("node:path");
+      const p = join(process.env.HOME, ".opencode-acp-client", "service.json");
+      if (existsSync(p)) { const s = statSync(p); console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`); }
+    '
   } > "$out" 2>&1
 }
 
