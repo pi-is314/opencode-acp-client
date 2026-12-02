@@ -97,6 +97,24 @@ network, and it carries its own authentication (below).
 
 ---
 
+## 3.5 Reaching it from another machine
+
+Three ways, in the order this project recommends them:
+
+1. **SSH forward** (no port exposed, no password needed — the request arrives over loopback):
+   `ssh -N -L 4096:127.0.0.1:<agent port> <host>`, then open `http://127.0.0.1:4096`. The agent's port
+   is the one `service status` lists under the agent, not the service's own first line.
+2. **Your own proxy** in front of the agent port, then `pair --url https://<your host>` so the link it
+   prints names the address you actually reach.
+3. **`serve --hostname`** when the port itself must be reachable: `--web-password` is mandatory there
+   and it guards `/api/*`, not only the page (see §4.2 — that distinction was a real hole once).
+
+`service set hostname 0.0.0.0` moves the *service-hosted* bridges the same way, with the password
+from `service set password …`; it is the persistent form of option 3, and it is what makes "survives a
+restart" and "reachable from the LAN" true at the same time.
+
+**Not implemented:** opencode's `pair --remote` tunnel.
+
 ## 4. The conflicts, settled
 
 ### 4.1 Two servers, one origin

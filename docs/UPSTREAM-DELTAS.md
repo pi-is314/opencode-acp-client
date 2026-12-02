@@ -82,7 +82,7 @@ Three outcomes are possible per row, and only one of them is allowed to be silen
 | `upgrade` / `update` | ✅ | aligned | — |
 | `serve` | ✅ | aligned | incl. `--service`, which is how opencode starts its own background server |
 | `service start` / `restart` / `status` / `stop` | ✅ | aligned | `restart` is stop-then-start |
-| `service get` / `set` / `unset` | ❌ refused | not implemented | they read and write **opencode's** service configuration; there is no counterpart here |
+| `service get` / `set` / `unset` | ✅ | added | same keys, stored in `service-config.json` beside the running service's record (our `service.json` is a registration, theirs is the configuration — the shapes would fight). `hostname` binds EVERY agent bridge; `port` pins the first one and refuses a second agent; the service's control port stays loopback |
 | `session list` | ✅ | aligned | — |
 | `session delete` / `export` / `import` | ❌ refused | not implemented | they manage **opencode's** session store, not the agent's |
 | `pair` | ✅ | aligned | prints one link per agent, because we serve several |
@@ -101,7 +101,7 @@ which is a different product answering a question nobody asked.
 | `serve --service` | ✅ | aligned | how the background service is started |
 | `serve --stdio` | ❌ refused | not implemented | speaks the API over stdio; this bridge **is** the HTTP surface the TUI talks to, and a second transport is not implemented |
 | `pair --url <base>` | ✅ | added | builds the links against an address you reach (a proxy, your own tunnel) |
-| `pair --remote`, `--yes` / `-y` | ❌ refused | not implemented | they expose the server through a tunnel provider; this project has none |
+| `pair --remote`, `--yes` / `-y`, `service set remote` | ❌ refused | not implemented | they expose the server through a tunnel provider (`@opentunnel/client`, a blind-TLS reverse tunnel to a third-party relay: the service dials OUT, the provider gives it `https://<random-route>.<provider-host>` with a wildcard certificate, and `pair --remote` prints a one-time `/auth/connect/<code>` link plus a QR). Two reasons it is out of scope here: that package needs `effect@4` as a peer (this project depends only on the ACP SDK and zod), and the relay is a third party that cannot be exercised offline, so a gate could not cover it. The same reach is available without a provider: `serve --hostname 0.0.0.0 --port N --web-password …`, `pair --url http://<host>:N` behind your own proxy, or an SSH forward. |
 | `--wizard`, `--completions` | ❌ refused | not implemented | opencode's own CLI tooling, not the TUI's |
 
 ### Layout

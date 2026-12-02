@@ -82,7 +82,181 @@ bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了�
 
 ---
 
+## 3.5 从别的机器访问
+
+三条路，按本项目的推荐顺序：
+
+1. **SSH 转发**（不暴露端口、不需要密码 —— 请求从 loopback 进来）：
+   `ssh -N -L 4096:127.0.0.1:<agent 端口> <host>`，然后打开 `http://127.0.0.1:4096`。
+   agent 端口是 `service status` 里列在该 agent 后面的那个，不是第一行的 service 端口。
+2. **自己的反向代理**放在 agent 端口前面，再用 `pair --url https://<你的域名>` 让打印出来的链接
+   指向你真正访问的地址。
+3. **`serve --hostname`**（端口本身必须可达时）：必须配 `--web-password`，而且它守的是 `/api/*`，
+   不只是页面（见 §4.2 —— 这个区别一度是个真实的漏洞）。
+
+`service set hostname 0.0.0.0` 是第 3 条的持久形态：它移动由 service 托管的 bridge，密码来自
+`service set password …`，于是"重启后仍然有效"和"局域网可达"可以同时成立。
+
+**未实现**：opencode 的 `pair --remote` 隧道。
+
 ## 4. 那些冲突是怎么定的
+
+### 4.1 两个 server，一个 origin
+
+页面由桥发出；它的 API 调用落在桥上。helper 的 API 通过桥的 origin 根本不可达，所以"`/api/session` 是谁
+答的"只有一个答案。从 helper 那里只取静态字节。
+
+### 4.2 认证
+
+页面假设自己可以认证：真实服务器上每个 `/api/*` 调用都带 Basic 凭证，页面拿到 `401` 就显示登录页。而桥
+今天完全没有认证（见 `docs/DESKTOP.md` 的 `serve --hostname`）。**在这个基础上提供一个浏览器 UI，等于把
+agent 的执行权交给任何能连上端口的东西** —— 比 desktop 的情况更糟，因为 desktop 至少不是一个人会收藏的 URL。
+
+所以这个功能自带一个密码：
+
+- **密码自动生成**（除非设了 `OPENCODE_WEB_PASSWORD`），记在 `service.json` 的 `password` 里，和
+  opencode 自己的那个字段同一个位置、同一个用途。只对**非 loopback** 请求校验 —— 这是 `opencode serve`
+  的同一条规则，本机的浏览器、TUI、desktop 都走 loopback，从不带它。
+- 对 `/api/*`，除非请求带上了密码，桥回 `401` 加 `WWW-Authenticate: Basic realm="Secure Area"`。密码
+  以 Basic 形式给，或 `?auth_token=<base64("opencode:<pass>")>` 的形式给 —— 正是页面和 pair 链接已经在用的
+  两种。按 helper 的同一条规则实现，所以一个能对着 `opencode serve` 工作的 bundle 在这里不用改。
+- **范围：只到 `/api/*`。** 静态资源保持公开，和真实服务器一样，这样页面能先把登录界面画出来。资源里没有
+  任何秘密。
+
+### 4.3 桥自己的客户端
+
+TUI 和 desktop **不带凭证** —— 它们走 loopback，而且是那么验证的。要求它们出示密码会破坏每一个现有部署。
+
+分界画在请求从哪里来，不画在它是哪个客户端：
+
+| 请求来源 | 密码 |
+|---|---|
+| loopback（`127.0.0.1`、`::1`） | 不要求 |
+| 其它任何地方 | 要求 |
+
+★ 这和桥其它部分一直遵守的是同一条规则：`serve --hostname` 默认 `127.0.0.1` 就是因为没有认证；一旦它接受
+其它机器，就要求了。同机的 TUI 不用任何配置继续工作，别的机器上的浏览器必须登录。
+
+### 4.4 页面自己的路由 vs 我们的
+
+对未知路径，helper 回 SPA 回退（`200 text/html`）。而桥对未知 `/api/*` 一直是回一个形状正确的空信封
+（TUI 期待的 200/204），这条规则不变：**`/api/*` 永远是我们的。** 在 `/api/*` 之外，SPA 回退是对的，
+直接透传；桥不认领那些路径。
+
+### 4.5 流式
+
+页面会开一条事件流。它必须是**我们** origin 上的 `/api/event` —— 桥自己的 SSE，已经实现，也正是 TUI 和
+desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由永远到不了，这也是 helper 不需要密码的原因：
+它只发文件，别的什么都不问它。
+
+★ 依赖它之前已实测：bundle 的 `EventSource` 和 `fetch` 打的是同一个 origin（`location.origin`），没有
+第二条隐藏连接需要重定向。
+
+---
+
+## 5. 失败时的行为
+
+| 情况 | 结果 |
+|---|---|
+| 带 TUI 的启动（没有 `serve`）| 没有页面；每条路径的行为和以前一模一样 |
+| helper 的版本是 opencode v1 | **启动即拒绝**，并说出装的是哪个版本（v1 的页面说 v1 API）|
+| helper 连不上 | `GET /` 回 `502` 加一行文字；`/api/*` 不受影响 —— 那个桥上的 TUI 和 desktop 继续工作 |
+| helper 对某个资源回 404 | 那个资源就是 `404`；页面显示它自己的破损状态 |
+| helper 是另一个 opencode 版本 | 页面能加载并与**我们的** API 对话；bundle 期望而我们不答的那些 `/api/*` 是普通的兼容性问题，不是这个功能的问题 |
+
+★ 第三行是刻意的：**helper 不在不能把桥拖下水。** 用 TUI 的人从没要求过 web UI，而代理是唯一依赖另一个
+进程的部分。
+
+---
+
+## 5.5 Windows 曾经“看不到项目行” —— 那是**错误屏**，不是空状态
+
+**结论：桥从来没有问题，页面也没有平台差异。错的是 harness 递给浏览器的一个 URL。**
+
+一段长期存在的结论说 Windows 上“`/` 渲染出空状态、`/project/<dir>` 里什么都没有”，因此判定这是
+**一个无法在无头环境下完成的交互检查**。那个判定是错的，而错的原因是一行我们从来没有读过其文字的东西：
+
+页面自己有一块错误屏。`错误详情` 是个 `<label>`，堆栈是它下面 `<textarea>` 的 **`.value`** —— 用
+`.innerText` 读是**空的**，这正是“细节不在那儿”的全部原因。读对了就是：
+
+```
+Error: Unrecognised route!
+    at ml (.../_assets/current-pI1oTbKy.js:3:25484)     ← bundle 的路由器
+```
+
+**页面渲染的是它自己的错误屏，不是空状态。**
+
+### 真因：一个编码错误
+
+harness 在 Windows 上打开的是
+
+```js
+`${bridgeUrl}/project/${encodeURIComponent(workDir)}`
+```
+
+`encodeURIComponent` 把整条目录变成**一个路径段**（`%2FUsers%2Fpoet%2F…`）。而 bundle 的路由器要的是
+真实的分段：`/project/<dir>` 是它接受的路由，`%2F` 编码过的不是。
+
+**产品在两个平台上一模一样。** 实测真实 `opencode serve`（v2.4.3）：`/`、`/project/<dir>` 和一条
+**随手编的**路径，都返回**同一份 9401 字节**的文档 —— 这就是 SPA fallback，路径由**文档内部**的路由器读，
+不由服务器决定。我们的桥转发这些路径，逐字节和它一致。
+
+`scripts/e2e-web.mjs` 现在每个平台都打开 `/`，并按页面自己的方式打开会话，而不是往它脸上塞一个路由。
+
+### 顺带推翻的三个假设（都测过）
+
+| 假设 | 实测 |
+|---|---|
+| 路径的反斜杠 / 盘符大小写 | ❌ 页面自己就做 `replaceAll('\\','/')` |
+| `/api/project` 的 JSON 形状 | ❌ 实测完全正确，`canonical` 是真实的 Windows 路径 |
+| 无头浏览器做不到 | ❌ 同一个无头 Chrome 能正常渲染 home → 会话行 → 输入框，并跑通一轮对话 |
+
+**这个教训值得留着**：`错误详情` 的堆栈在 `.value` 里。**当一个页面“什么都没画”时，先去读它的
+`<textarea>.value`，再猜平台差异。**
+
+## 5.5 唯一真正的要求：helper 必须是 opencode v2
+
+★ **这个教训是付出很大代价才换来的。** 一台 Windows 虚拟机上装的是 **opencode 1.19.6**，它的
+web UI 是另一个程序：它请求 `/project`、`/session/status`、`/provider`、`/path` —— **没有 `/api/`
+前缀** —— 而本桥实现的是 v2 接口面。结果是页面加载了、画出了它的框架，`<main>` 却是空的，而它
+发出的每个请求都返回 200。花了好几个小时去怀疑浏览器（先 Edge 后 Chrome）、launcher、路径分隔符、
+目录和 DOM，最后是页面自己的请求列表一行就给出了答案。
+
+桥现在在启动时拒绝 v1 的 helper，并把版本写进错误信息。它没法让 v1 的页面说 v2 的话，而一个什么都
+不渲染的页面看起来和桥的 bug 一模一样。
+
+### 这对 Windows 的 web UI e2e 意味着什么
+
+那台 Windows 虚拟机上装的还是 v1，所以它的 web UI 运行报 11 项里的 8 项 —— **harness 是对的，
+环境不对**。同一个桥、同一个页面、同一组断言在装了 v2 的 macOS（15/15）和 Linux（15/15）上全部
+通过。在那边装上 opencode v2 之后重跑即可。
+
+### 机器上完全没有 opencode
+
+实测（`OPENCODE_BIN=/nonexistent/opencode`）：
+
+```
+GET /api/health -> 200                                  桥自己的工作不受影响
+GET /            -> 404 "not implemented: GET /"
+日志: [web] could not start the web-UI helper: … spawn /nonexistent/opencode ENOENT
+```
+
+★ **第一版比 404 更糟**：`spawn` 失败会在子进程上发 `error` 事件，而 ChildProcess 上未处理的
+`error` 是一次抛出 —— `serve` 就死在那上面，**把 `/api/*` 一起带走了**。页面的失败绝不该是桥的
+失败，所以现在 spawn 错误只让"这次页面请求"失败，其余照常应答。
+
+原因写在日志里而不是页面上：两个真相里这是更吵的那个，也是运维能据以行动的那个 —— 把
+`OPENCODE_BIN` 指向一个 v2 安装就能拿到页面。
+
+## 6. 测了什么，用什么测
+
+`scripts/e2e-web.mjs` —— 一个真实的 `opencode serve` 当 helper，桥挡在前面，无头浏览器驱动页面：需要登录
+就登录，开会话，发一句话，从屏幕上读到回复。它不在 `pnpm verify` 里（需要 `opencode` 二进制和浏览器），
+缺东西时它会明说而不是悄悄通过。
+
+desktop harness 的教训在这里同样适用，也是这里每一条断言都从**屏幕**上取、而不从桥日志取的原因：被应答的
+请求不等于渲染出来的页面，而 desktop 那九次失败里有三次正是 harness 在断言自己的假设。
+那些冲突是怎么定的
 
 ### 4.1 两个 server，一个 origin
 
