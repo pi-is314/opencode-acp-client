@@ -448,6 +448,49 @@ export function resolveSessionId(
   return requested;
 }
 
+/**
+ * The resume fields a BridgeServer may be given.
+ *
+ * ★ In ATTACHED mode the session belongs to the REMOTE bridge — it is the one the service asked to
+ * load it (`attachThroughService` → `requestAgent({ resume })`). Passing the resume here as well
+ * made this process build a BridgeServer that spawned its OWN agent for the same session: two
+ * writers, so the remote load was refused and the tab the TUI actually talks to showed "could not
+ * load this session" while an invisible second agent had succeeded.
+ *
+ * Measured (one `-s`, clean machine): two `dsh` processes — one child of this launcher, one of the
+ * service — and the TUI was pointed at the service's URL, which was the one that failed.
+ */
+export function bridgeResumeFields(input: {
+  attached: boolean;
+  resolvedSession?: string;
+  resumeAgentSession?: string;
+  visibleSessionId?: string;
+}): { resumeSession?: string; resumeVisibleSessionId?: string } {
+  if (input.attached) return {};
+  const session = input.resolvedSession ?? input.resumeAgentSession;
+  return {
+    ...(session ? { resumeSession: session } : {}),
+    ...(input.visibleSessionId ? { resumeVisibleSessionId: input.visibleSessionId } : {}),
+  };
+}
+
+/**
+ * ` (abc1234)` for a build that recorded its commit, or `''`.
+ *
+ * Read at runtime from `dist/build-info.json` (written by `scripts/build-info.mjs`) rather than
+ * compiled in, so the value travels with the shipped artefact and never goes stale against it.
+ */
+function buildStamp(): string {
+  try {
+    const raw = readFileSync(new URL('./build-info.json', import.meta.url), 'utf8');
+    const info = JSON.parse(raw) as { commit?: unknown; dirty?: unknown };
+    if (typeof info.commit !== 'string' || info.commit.length === 0) return '';
+    return ` (${info.commit}${info.dirty === true ? '+dirty' : ''})`;
+  } catch {
+    return '';
+  }
+}
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   let port = 0;
   let host = '127.0.0.1';
@@ -916,7 +959,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // state its own version. The number is this package's; the opencode binary it pairs
     // with is a separate question and deliberately not mixed in here.
     if (arg === '--version' || arg === '-v') {
-      process.stdout.write(`${PACKAGE_NAME} ${PACKAGE_VERSION}\n`);
+      // ★ The commit too, when `dist/build-info.json` is beside us. Two builds of the same
+      // version are otherwise indistinguishable, and that ambiguity once sent a session-recovery
+      // investigation after a version skew nobody could see.
+      process.stdout.write(`${PACKAGE_NAME} ${PACKAGE_VERSION}${buildStamp()}\n`);
       process.exit(0);
     }
     // Anything else is opencode's: TUI flags (`--auto`, `--prompt …`,
@@ -2922,8 +2968,14 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     host: args.host,
     port: args.port,
     clientVersion: clientVersionLabel,
-    resumeSession: resolvedSession ?? args.resumeAgentSession,
-    resumeVisibleSessionId: args.session,
+    // ★ The resume fields obey ONE rule, and it is exported so it can be tested: an attached
+    // launcher never asks its own BridgeServer to resume. See `bridgeResumeFields`.
+    ...bridgeResumeFields({
+      attached: attachedUrl !== undefined,
+      ...(resolvedSession !== undefined ? { resolvedSession } : {}),
+      ...(args.resumeAgentSession !== undefined ? { resumeAgentSession: args.resumeAgentSession } : {}),
+      ...(args.session !== undefined ? { visibleSessionId: args.session } : {}),
+    }),
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
     webProxy: args.webProxy,
     // ★ A daemon does not run the helper — the service owns it — so it asks on first use. The

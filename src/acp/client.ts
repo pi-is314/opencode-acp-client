@@ -103,6 +103,16 @@ export class AcpError extends Error {
   constructor(
     message: string,
     readonly code: number | string = 'acp-error',
+    /**
+     * The agent's own explanation, from JSON-RPC `error.data`.
+     *
+     * ★ ACP puts the useful sentence there and a useless one in `message`. Measured with dsh:
+     * `message: "Internal error"`, while `data.details` said
+     * `stored log is corrupt: … first frame is not exactly one header line (raw log: …)`.
+     * Keeping only `message` meant every failure looked like "Internal error" and this repo's
+     * notices were reduced to guessing at a cause. `details` is passed through verbatim.
+     */
+    readonly details?: string,
   ) {
     super(message);
     this.name = 'AcpError';
@@ -130,7 +140,26 @@ export function translateSdkError(method: string, err: unknown): AcpError {
   if (/ACP connection closed|connection closed/i.test(message)) {
     return new AcpError('agent exited: ACP connection closed', 'agent-exited');
   }
-  return new AcpError(message, typeof code === 'number' ? code : 'acp-error');
+  return new AcpError(message, typeof code === 'number' ? code : 'acp-error', errorDetails(err));
+}
+
+/**
+ * The sentence an agent actually wrote, from `error.data`.
+ *
+ * `data` may be a plain string or an object (`{details: "…"}` — what dsh sends); either way the
+ * longest usable string is the one worth showing. Nothing is invented when it is absent.
+ */
+export function errorDetails(err: unknown): string | undefined {
+  const data = (err as { data?: unknown } | null)?.data;
+  if (typeof data === 'string') return data.trim() || undefined;
+  if (data && typeof data === 'object') {
+    const record = data as Record<string, unknown>;
+    for (const key of ['details', 'detail', 'message', 'error']) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return undefined;
 }
 
 export class AcpMethodNotFound extends AcpError {

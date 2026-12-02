@@ -5599,9 +5599,15 @@ export class BridgeServer {
                 // a session that did not exist. Recovering is not enough on its own:
                 // say what happened, mark the session, and get them a working one.
                 const text = err instanceof Error ? err.message : String(err);
+                // The agent's own words, when it gave any: `message` is usually just
+                // "Internal error", while `error.data.details` is where dsh puts "stored log is
+                // corrupt: ... first frame is not exactly one header line (raw log: ...)". Showing
+                // only the former made this notice guess "another process is holding it" for a
+                // corrupt file, and that guess cost an evening of chasing the wrong cause.
+                const details = err instanceof AcpError ? err.details : undefined;
+                const reason = details ?? text;
                 this.log(
-                  `[bridge] could not load '${wanted}': ${text}. The conversation is untouched in the agent's own store; ` +
-                    `the usual cause is another process holding it (the backend allows one writer per session). ` +
+                  `[bridge] could not load '${wanted}': ${reason}. The conversation is untouched in the agent's own store. ` +
                     `Starting a NEW conversation under '${record.session.id}' so this tab is usable.`,
                 );
                 record.session.title = markTitle(record.session.title, wanted, '[new conversation]');
@@ -5612,8 +5618,10 @@ export class BridgeServer {
                 // `[new conversation]` and has no way to know the AGENT refused.
                 this.appendNotice(
                   record,
-                  `Agent could not load this session: ${text}. A new conversation was started here — ` +
-                    `the usual cause is another process still holding it (this agent allows one writer per session).`,
+                  `Agent could not load this session: ${reason}. A new conversation was started here — ` +
+                    (details
+                      ? `the conversation itself is untouched in the agent's own store.`
+                      : `the usual cause is another process still holding it (this agent allows one writer per session).`),
                 );
                 replay.length = 0; // discard whatever half arrived
                 const fresh = await agent.newSession(directory);
