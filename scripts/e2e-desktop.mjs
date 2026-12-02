@@ -258,8 +258,26 @@ const ADD_SERVER = (url) => `
   if (!item) return 'no 添加服务器 menu item';
   click(item);
   await sleep(1000);
-  // 4. fill and submit
-  const input = [...document.querySelectorAll('input')].find((i) => (i.placeholder || '').includes('http'));
+  // 4. ★ This dialog opens in PAIRING-LINK mode, and its first input's placeholder is itself an
+  // http URL ('http://192.168.1.2:4096/auth/connect/...'). Filling "the input whose placeholder
+  // mentions http" therefore wrote the server URL into the pairing field and never added anything —
+  // measured: the walk returned 'added' while Settings still listed only the local server.
+  // Choose the password mode first, then that stale match cannot happen.
+  const modeButton = [...document.querySelectorAll('[role=dialog] button, [aria-modal=true] button')].find((b) =>
+    /^(Use password|use password|使用密码)$/.test(text(b)),
+  );
+  if (modeButton) {
+    click(modeButton);
+    await sleep(700);
+  }
+  const dialogEl = document.querySelector('[role=dialog],[aria-modal=true]');
+  const scope = dialogEl || document.body;
+  const urlInputs = [...scope.querySelectorAll('input')].filter((i) => {
+    const hint = (i.placeholder || '') + ' ' + (i.name || '') + ' ' + (i.getAttribute('aria-label') || '');
+    return /url/i.test(hint) || /http/i.test(hint);
+  });
+  // Pairing-link input is identified by its own /auth/connect placeholder and is never a server URL.
+  const input = urlInputs.find((i) => !(i.placeholder || '').includes('/auth/connect')) ?? urlInputs[0];
   if (!input) return 'no URL input';
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
   setter.call(input, ${JSON.stringify(url)});
@@ -270,12 +288,25 @@ const ADD_SERVER = (url) => `
   const submit = [...dialog.querySelectorAll('button')].find((b) => text(b) === '添加服务器');
   if (!submit) return 'no submit';
   click(submit);
-  // wait until the dialog is gone AND a row for this URL exists
+  // ★ Wait for the dialog to CLOSE and for a row carrying this URL to exist, then REPORT what was
+  // actually achieved. The old version returned 'added' unconditionally after its wait loop, so a
+  // failed add was reported as success — the exact kind of silent pass this repo keeps paying for.
+  const hostPort = ${JSON.stringify(url.replace(/^https?:\/\//, ''))};
+  let added = false;
   for (let i = 0; i < 40; i++) {
     await sleep(500);
-    if (document.body.innerText.includes(${JSON.stringify(url.replace(/^https?:\/\//, ''))})) break;
+    const dialogGone = !document.querySelector('[role=dialog],[aria-modal=true]');
+    const row = [...document.querySelectorAll('[data-home-row]')].some((r) => (r.innerText || '').includes(hostPort));
+    if (dialogGone && row) {
+      added = true;
+      break;
+    }
   }
   await sleep(1500);
+  if (!added) {
+    const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
+    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows);
+  }
   return 'added';
 `;
 
@@ -584,7 +615,7 @@ async function main() {
     // let it through — the run deleted its own bridge and then asked why nothing listed.
     const shownRows = await cdp
       .eval(`
-        return [...document.querySelectorAll('[class~="group/server"]')]
+        return [...document.querySelectorAll('[data-home-row]')]
           .map((r) => (r.innerText || '').trim().split('\n')[0])
           .filter((row) => row.includes('127.0.0.1:'));
       `)
@@ -603,7 +634,7 @@ async function main() {
       const left = await cdp
         .eval(`
           return new Promise((resolve) => setTimeout(() => {
-            const rows = [...document.querySelectorAll('[class~="group/server"]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
+            const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
             resolve(rows);
           }, 2000));
         `)
@@ -655,7 +686,7 @@ async function main() {
     // without needing the app's internal signals.
     const selectionNow = await cdp
       .eval(`
-        const rows = [...document.querySelectorAll('[class~="group/server"]')];
+        const rows = [...document.querySelectorAll('[data-home-row]')];
         return rows.map((r) => ({
           label: (r.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60),
           selected: r.hasAttribute('data-selected') || !!r.querySelector('[data-selected]'),
@@ -688,7 +719,7 @@ async function main() {
       .eval(`
         const want = ${JSON.stringify(bridgeUrl)};
         const hostPort = want.slice(want.indexOf('//') + 2);
-        const row = [...document.querySelectorAll('[class~="group/server"]')].find(
+        const row = [...document.querySelectorAll('[data-home-row]')].find(
           (r) => (r.innerText || '').indexOf(hostPort) >= 0,
         );
         if (!row) return { error: 'row not found' };
@@ -800,19 +831,12 @@ async function main() {
       .then((r) => r.json())
       .then((b) => b.directory)
       .catch(() => undefined);
-    // ★ Narrow the window first. `home/route.tsx` renders the project **dropdown** only under
-    // `mobile()` (max-width: 767px), and that dropdown is the ONLY place a per-server
-    // "add project" control exists (`data-action="home-add-project-row"`). The wide layout has just
-    // the header button, which always calls `onChooseProject(props.servers[0])` — the desktop's own
-    // local server — so adding the bridge's project from it is impossible by construction.
-    const resized = await cdp
-      .call('Emulation.setDeviceMetricsOverride', { width: 720, height: 900, deviceScaleFactor: 0, mobile: false })
-      .then(() => 'ok')
-      .catch((error) => `failed: ${String(error).slice(0, 80)}`);
-    console.log('  … setDeviceMetricsOverride:', resized);
-    await sleep(2500);
-    const viewport = await cdp.eval('return { w: window.innerWidth, mobile: matchMedia("(max-width: 767px)").matches };').catch(() => ({}));
-    console.log('  … viewport:', JSON.stringify(viewport));
+    // ★ No viewport narrowing. An earlier version emulated 720px to reach a mobile-only dropdown,
+    // because at that time the wide layout had only a header button that always targeted
+    // `props.servers[0]` (the desktop's own local server). The current build renders the add control
+    // PER ROW — `data-action="home-add-project"` inside `data-slot="home-row-actions"`, revealed on
+    // hover by opacity but clickable programmatically — so the bridge's own row can be targeted at
+    // desktop width. Measured 2026-12-02: the per-row button opened the picker without any resize.
 
     const openedPicker = await cdp
       .eval(`
@@ -821,22 +845,33 @@ async function main() {
           for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
           el.click();
         };
-        // The per-server control is the one that uses THAT server; the header button always uses
-        // servers[0], which here is the desktop's own local server. Prefer the row, and report what
-        // was found so a missing row is visible rather than silently falling back.
-        const rows = [...document.querySelectorAll('[data-action="home-add-project-row"]')];
+        // ★ The bridge's OWN row, not the header button and not a mobile-only dropdown.
+        //
+        // The header button always uses servers[0] (the desktop's own local server), so clicking it
+        // adds the wrong project. The current build puts the add control inside each row
+        // (data-slot="home-row-actions" -> data-action="home-add-project"), revealed on hover by
+        // opacity but clickable programmatically — measured 2026-12-02, with no viewport change.
+        const hostPort = ${JSON.stringify(bridgeHostPort)};
+        const rowEl = [...document.querySelectorAll('[data-home-row]')].find(
+          (r) => ((r.innerText || '').includes(hostPort)),
+        );
+        const inRow = rowEl
+          ? rowEl.querySelector('[data-slot="home-row-actions"] [data-action="home-add-project"]') ||
+            rowEl.querySelector('[data-action="home-add-project"]')
+          : null;
         const allActions = [...document.querySelectorAll('[data-action]')].map((x) => x.getAttribute('data-action'));
         const header = document.querySelector('[data-action="home-add-project"]');
-        const button = rows[0] ?? header;
-        if (!button) return { clicked: false, reason: 'no add-project control' };
+        const button = inRow ?? header;
+        if (!button) return { clicked: false, reason: 'no add-project control', hostPort };
         click(button);
         await sleep(2500);
         const dialog = document.querySelector('[role=dialog]');
         const inputs = [...document.querySelectorAll('input')].map((i) => i.getAttribute('placeholder') || i.type).slice(0, 8);
         return {
           clicked: true,
-          which: rows[0] ? 'row' : 'header',
-          rowCount: rows.length,
+          which: inRow ? 'row' : 'header',
+          rowCount: document.querySelectorAll('[data-home-row]').length,
+          rowFound: !!rowEl,
           actionsOnScreen: [...new Set(allActions)].slice(0, 12),
           hasHeader: !!header,
           dialog: !!dialog,
@@ -865,7 +900,7 @@ async function main() {
         // strip the scheme without a regex literal: backslashes inside this template are consumed
         // before the page ever sees them, and a regex here fails to even parse
         const hostPort = WANT.slice(WANT.indexOf('//') + 2);
-        const rows = () => [...document.querySelectorAll('[class~="group/server"]')];
+        const rows = () => [...document.querySelectorAll('[data-home-row]')];
         const row = rows().find((r) => text(r).includes(hostPort));
         // ★ Click the FOCUS control, not the first button in the row. The row's first button is
         // the collapse chevron (data-action=home-server-collapse); focusing the server is
