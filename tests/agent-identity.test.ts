@@ -14,7 +14,14 @@ describe('resolving the agent command', () => {
   it('turns a bare name into the absolute path a shell would run', () => {
     const directory = mkdtempSync(join(tmpdir(), 'oac-identity-'));
     try {
-      const program = join(directory, 'fake-agent');
+      // ★ Windows cannot execute an extensionless file, so `resolveCommand` there looks for the
+      // names in PATHEXT (`fake-agent.CMD`, …) and would never find a file literally called
+      // `fake-agent`. That is the resolver being right about the platform, not a bug: a bare
+      // `fake-agent` on Windows is not something a shell can run either. The fixture has to be a
+      // name the platform can actually start — measured: this test failed on the Windows VM with
+      // `expected 'fake-agent' to be 'C:\…\fake-agent'` while macOS and Linux passed.
+      const name = process.platform === 'win32' ? 'fake-agent.cmd' : 'fake-agent';
+      const program = join(directory, name);
       writeFileSync(program, '#!/bin/sh\n');
       chmodSync(program, 0o755);
       const env = { PATH: directory } as NodeJS.ProcessEnv;
@@ -24,7 +31,7 @@ describe('resolving the agent command', () => {
       // home is `/private/var/…` — the expectation has to be the real path too, or this test would
       // be asserting against the platform's symlink layout rather than the resolver's behaviour.
       const real = realpathSync(program);
-      expect(resolveCommand('fake-agent', env)).toBe(real);
+      expect(resolveCommand(name, env)).toBe(real);
       expect(resolveCommand(program, env)).toBe(real);
     } finally {
       rmSync(directory, { recursive: true, force: true });
