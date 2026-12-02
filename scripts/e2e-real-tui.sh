@@ -402,8 +402,13 @@ save_pane() {
 cleanup() {
   tmux kill-session -t "$CLIENT" 2>/dev/null || true
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
-  # Our own server, so nothing it holds can outlive this run.
-  tmux kill-server 2>/dev/null || true
+  # ★ NOT `tmux kill-server`. The two `kill-session` lines above already clean up everything this
+  # run created, and `kill-server` takes down EVERY session on the machine — the operator's own
+  # work, and the tmux server the next script in the gate was about to use. That last part is
+  # measured: `e2e-epilogue.sh` runs right after this script's last mode and failed a whole gate
+  # with "the TUI never reached a session route" because there was no server left to open a pane
+  # in (the same failure appeared on Linux, where `tmux ls` answered "no server running").
+  # It is the same mistake `pkill -f` makes, one namespace over.
   if [ "$FAILED" = "0" ] && [ "$KEEP" = "0" ]; then
     rm -rf "$WORK"
   else

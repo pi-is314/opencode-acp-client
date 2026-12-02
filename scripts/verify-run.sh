@@ -72,7 +72,12 @@ FAILED=0
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 PLATFORM="$(node -p 'process.platform')"
 ARCH="$(node -p 'process.arch')"
-OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-latest}"
+# ★ The same default as `verify-provision.sh`, and for the same reason: a pin applied to only
+# one of the two scripts is not a pin. Measured — the gate kept running 2.4.3 (its pane headers
+# said `v2.4.3`, and the run wrapper exec'd a `prefix-…-oclatest-…` binary) while the provision
+# log said `opencode 2.4.1`; the isolation check only compared PATHS, so it printed
+# "✓ opencode → the provisioned binary" for a wrapper pointing at the wrong prefix.
+OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-2.4.1}"
 AGENT_KEY="$(printf '%s %s' "$WANT" "$INSTALLERS" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
 PREFIX="$CACHE/prefix-$PLATFORM-$ARCH-node$NODE_MAJOR-oc$OC_VERSION-$AGENT_KEY"
 [ -d "$PREFIX/node_modules" ] || die "not provisioned: $PREFIX
