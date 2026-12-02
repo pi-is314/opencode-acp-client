@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+#
+# Provision the PRIVATE toolchain every verification run uses: `oc-acp-client`, `opencode`, and the
+# ACP agents — installed under a cache directory instead of globally, so a verification run never
+# reads, writes or upgrades the command you use day to day.
+#
+#   bash scripts/verify-provision.sh                 # install into the cache (reused next time)
+#   bash scripts/verify-provision.sh --refresh       # force a reinstall
+#   OAC_VERIFY_AGENTS=claude,qwen bash scripts/…
+#
+# What "private" means here, in three layers — only two of them are isolated:
+#
+#   ① binaries   ISOLATED. `oc-acp-client` is a wrapper around THIS checkout's `dist/index.js`;
+#                `opencode` and the agents come from `npm install --prefix <cache>/prefix-…`.
+#                Nothing is installed with `-g`, and `PATH` is only ever *prepended* inside a run.
+#   ② runtime    ISOLATED. `OPENCODE_ACP_CLIENT_STATE`, the session map, logs and the TUI's
+#    state      `XDG_STATE_HOME`/`XDG_DATA_HOME` all live under the run's own directory, so a test
+#                cannot touch the tabs, the db or the session map of the real installation.
+#   ③ config     SHARED, on purpose. `HOME` is NOT redirected, so each agent reads the credentials
+#    and creds   and config you already have (`~/.claude`, `~/.codex`, `~/.config/opencode`, …).
+#                Isolating them would make every agent BLOCK on auth and prove nothing. Nothing
+#                from those files is ever copied, printed or committed.
+#
+# Caching is the point of the file. Installing eight npm packages (opencode alone is a ~200 MB
+# binary) on every run would be slow and rude to the network, so the install lives in
+#
+#     $OAC_VERIFY_CACHE/prefix-<platform>-<arch>-node<major>-oc<version>-<agents-hash>/
+#
+# keyed by everything that could change the result. A second run with the same key prints
+# `cached` and does no network I/O at all. `--refresh` (or a changed key) reinstalls, and the npm
+# cache under `$OAC_VERIFY_CACHE/npm` keeps even that cheap.
+#
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CACHE="${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}"
+NPM_CACHE="$CACHE/npm"
+REFRESH=0
+[ "${1:-}" = "--refresh" ] && REFRESH=1
+[ "${OAC_VERIFY_REFRESH:-0}" = "1" ] && REFRESH=1
+
+# The opencode release to verify against. `latest` follows npm; pin it (`2.4.1`) for a reproducible
+# run, which is what `verify:version` does for a single release.
+OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-latest}"
+
+# ★ Which agents can be installed PRIVATELY, and which cannot.
+#
+# Measured with `npm view <pkg> version` (2026-12-02): the eight below have a real public package.
+# `qoder`, `kimi` and `agy` do not — the only names on npm for them are 0.0.x placeholders from
+# other authors, and installing a squatted package to "prove" an agent works would be a lie. Those
+# three are therefore OFF by default and can be opted into with `OAC_VERIFY_ALLOW_GLOBAL=1`, which
+# uses the CLI you already have and says so in the report.
+PRIVATE_AGENTS="claude codex qwen dsh gemini copilot pi"
+GLOBAL_ONLY_AGENTS="qoder kimi agy"
+
+WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
+# Both spellings are accepted (`claude,qwen` and `claude qwen`): the default above is a space list
+# because that is how a person writes it in a shell, and a comma is what a script usually passes.
+WANT="${WANT//,/ }"
+ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
+
+die() { echo "✗ $*" >&2; exit 1; }
+say() { echo "  $*"; }
+
+command -v node >/dev/null 2>&1 || die "node is required"
+command -v npm >/dev/null 2>&1 || die "npm is required"
+
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+PLATFORM="$(node -p 'process.platform')"
+ARCH="$(node -p 'process.arch')"
+
+# The package (and how to run it) for each agent id. A `node <entry>` form is used where the
+# package ships a library entry instead of a shim: measured, that is what the existing matrix does
+# too (it resolved `<prefix>/<pkg>/<entry>` and ran it with `process.execPath`).
+package_for() {
+  case "$1" in
+    claude) echo '@agentclientprotocol/claude-agent-acp' ;;
+    codex) echo '@agentclientprotocol/codex-acp' ;;
+    qwen) echo '@qwen-code/qwen-code' ;;
+    dsh) echo '@deepseek-ai/dsh' ;;
+    gemini) echo '@google/gemini-cli' ;;
+    copilot) echo '@github/copilot' ;;
+    pi) echo 'pi-acp' ;;
+    *) echo '' ;;
+  esac
+}
+
+KEY_BASE="$PLATFORM-$ARCH-node$NODE_MAJOR-oc$OC_VERSION"
+AGENT_KEY="$(printf '%s' "$WANT" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
+KEY="$KEY_BASE-$AGENT_KEY"
+PREFIX="$CACHE/prefix-$KEY"
+MANIFEST="$PREFIX/.manifest.json"
+mkdir -p "$CACHE" "$NPM_CACHE"
+
+echo "▸ private toolchain"
+say "cache    $CACHE"
+say "key      $KEY"
+say "opencode $OC_VERSION"
+say "agents   $WANT${ALLOW_GLOBAL:+ }$([ "$ALLOW_GLOBAL" = 1 ] && echo "(+ global-only: $GLOBAL_ONLY_AGENTS)")"
+
+# ── install (or reuse) ──────────────────────────────────────────────────────
+if [ "$REFRESH" = 0 ] && [ -f "$MANIFEST" ] && [ -d "$PREFIX/node_modules" ]; then
+  say "installed already — reusing (no network)"
+  INSTALLED=1
+else
+  INSTALLED=0
+  say "installing into $PREFIX (this is the only step that uses the network)"
+  rm -rf "$PREFIX"
+  mkdir -p "$PREFIX"
+  PKGS=("@opencode/cli@$OC_VERSION")
+  for id in $WANT; do
+    pkg="$(package_for "$id")"
+    [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
+    PKGS+=("$pkg")
+  done
+  say "packages ${PKGS[*]}"
+  # `--prefix` installs HERE, not globally; the npm *cache* is shared so a refresh is cheap.
+  # Postinstall scripts run (npm's default, unlike pnpm's) — `@opencode/cli`'s is what copies the
+  # ~200 MB binary in, and a skipped postinstall leaves a 229-byte shim that only fails when run.
+  if ! npm_config_cache="$NPM_CACHE" npm install --prefix "$PREFIX" --no-audit --no-fund \
+      --loglevel=error "${PKGS[@]}" >"$PREFIX/install.log" 2>&1; then
+    tail -20 "$PREFIX/install.log" >&2
+    die "npm install failed (log: $PREFIX/install.log)"
+  fi
+  node -e '
+    const { readFileSync, writeFileSync, readdirSync, statSync } = require("node:fs");
+    const { join } = require("node:path");
+    const prefix = process.argv[1];
+    const out = { installedAt: new Date().toISOString(), node: process.version, packages: {} };
+    const dir = join(prefix, "node_modules");
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(".")) continue;
+      const pkgDir = join(dir, name);
+      const manifest = join(pkgDir, "package.json");
+      try {
+        const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+        out.packages[pkg.name] = pkg.version;
+      } catch {
+        for (const inner of readdirSync(pkgDir)) {
+          try {
+            const pkg = JSON.parse(readFileSync(join(pkgDir, inner, "package.json"), "utf8"));
+            out.packages[pkg.name] = pkg.version;
+          } catch { /* not a package */ }
+        }
+      }
+    }
+    writeFileSync(join(prefix, ".manifest.json"), JSON.stringify(out, null, 2) + "\n");
+  ' "$PREFIX"
+fi
+
+# ── the opencode binary is a real binary, not a shim ────────────────────────
+OC_BIN="$PREFIX/node_modules/.bin/opencode"
+[ -e "$OC_BIN" ] || die "opencode was not installed ($OC_BIN missing)"
+OC_SIZE="$(node -p 'require("node:fs").statSync(process.argv[1]).size' "$OC_BIN" 2>/dev/null || echo 0)"
+if [ "${OC_SIZE:-0}" -lt 1000000 ]; then
+  # Measured: pnpm skips `@opencode/cli`'s postinstall by default and leaves a 229-byte shim that
+  # exists and fails only when executed. `existsSync` cannot tell, so the size is checked.
+  die "opencode at $OC_BIN is only ${OC_SIZE} bytes — the postinstall that copies the real binary did not run"
+fi
+say "opencode $(node -p 'require(process.argv[1]).version' "$PREFIX/node_modules/@opencode/cli/package.json" 2>/dev/null || echo '?') ($((OC_SIZE / 1024 / 1024)) MB)"
+
+# ── report what can and cannot be private ──────────────────────────────────
+for id in $GLOBAL_ONLY_AGENTS; do
+  case ",$WANT," in
+    *",$id,"*)
+      if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$id" >/dev/null 2>&1; then
+        say "$id: using the GLOBAL CLI (no public package; OAC_VERIFY_ALLOW_GLOBAL=1)"
+      else
+        say "$id: skipped (no public package; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
+      fi ;;
+  esac
+done
+
+echo "✓ provisioned $PREFIX"

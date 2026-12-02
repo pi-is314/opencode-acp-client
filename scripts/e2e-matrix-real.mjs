@@ -150,7 +150,13 @@ function discoverAgents() {
   // On Windows the adapters live in a scratch prefix and their shims are `.cmd`, which `spawn`
   // cannot execute without a shell — so the real JS entry is invoked through `node` instead.
   // Probing for the entry rather than assuming it keeps this working on all three platforms.
-  const probe = join(ROOT, '_probe', 'node_modules');
+  // ★ `verify-run.sh` provisions a private toolchain and exports its prefix; when that is set it
+  // WINS over the repo-local `_probe` directory, because the whole point of a private run is that
+  // no agent comes from a global install. Both are just `node_modules` roots, so the same
+  // `adapter()` lookup works either way.
+  const probe = process.env.OAC_VERIFY_PREFIX
+    ? join(process.env.OAC_VERIFY_PREFIX, 'node_modules')
+    : join(ROOT, '_probe', 'node_modules');
   // ★ The flags come from the caller and must survive. An earlier version of this helper
   // returned `[node, entry]` only, dropping `--acp` — so qwen started as a plain CLI, never
   // spoke ACP, and every cell timed out waiting for `initialize` (measured: a 117-119 s hang

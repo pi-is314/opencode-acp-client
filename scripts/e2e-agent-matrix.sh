@@ -450,11 +450,18 @@ save_pane() {
 # to cover; `npx -y <package>` is the fallback so the matrix still runs on a machine
 # without those checkouts.
 CODEX_ACP_RUN="npx -y @agentclientprotocol/codex-acp"
-if [ -f "$HERE/../codex-acp/dist/index.js" ]; then
+# ★ A private toolchain wins over both the sibling checkout and `npx`: `verify-run.sh` sets this
+# when it provisioned the packages under a cache directory, and a private run must not fall back to
+# a global/npx install. Order: private prefix → sibling checkout → npx.
+if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ -f "$OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/codex-acp/dist/index.js" ]; then
+  CODEX_ACP_RUN="node $OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/codex-acp/dist/index.js"
+elif [ -f "$HERE/../codex-acp/dist/index.js" ]; then
   CODEX_ACP_RUN="node $HERE/../codex-acp/dist/index.js"
 fi
 CLAUDE_ACP_RUN="npx -y @agentclientprotocol/claude-agent-acp"
-if [ -f "$HERE/../claude-agent-acp/dist/index.js" ]; then
+if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ -f "$OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js" ]; then
+  CLAUDE_ACP_RUN="node $OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+elif [ -f "$HERE/../claude-agent-acp/dist/index.js" ]; then
   CLAUDE_ACP_RUN="node $HERE/../claude-agent-acp/dist/index.js"
 fi
 
