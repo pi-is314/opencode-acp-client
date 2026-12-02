@@ -254,9 +254,21 @@ const ADD_SERVER = (url) => `
       if (document.querySelector('[class*="settings-nav"]')) break;
     }
     // 2. the 服务器 nav item. ★ Any element, not just <button>: the settings nav is rendered as
-    // tabs/links on some builds, and "no 服务器 nav" named nothing about what WAS there — this
-    // returns the labels it did find, so the next failure is diagnosable.
-    const navCandidates = [...document.querySelectorAll('button, a, [role=tab], [role=menuitem], [data-slot]')];
+    //    tabs/links on some builds, and "no 服务器 nav" named nothing about what WAS there — this
+    //    returns the labels it did find, so the next failure is diagnosable.
+    //    ★★ The FIRST match is not the control. This build renders each tab as a wrapper div
+    //    (data-slot=tabs-v2-trigger-wrapper, data-value=servers) around the real
+    //    button[role=tab][data-slot=tabs-v2-trigger], and the wrapper comes first in document
+    //    order and carries the same text. Clicking the wrapper dispatches events that bubble UP, so
+    //    the tab's own handler never runs: the settings stayed on 偏好设置 and the walk reported
+    //    "servers panel did not open" while the nav was on screen the whole time (measured: the
+    //    picked candidate was a DIV, and the tab's aria-selected stayed "false" after the click).
+    //    So resolve a candidate to the interactive element inside it before clicking.
+    const inner = (el) =>
+      el.matches('button, a, [role=tab], [role=menuitem]')
+        ? el
+        : el.querySelector('button, a, [role=tab], [role=menuitem]') || el;
+    const navCandidates = [...document.querySelectorAll('button, a, [role=tab], [role=menuitem], [data-slot]')].map(inner);
     const nav = navCandidates.find((el) => text(el) === '服务器' || text(el) === 'Servers');
     if (!nav) {
       const labels = [...new Set(navCandidates.map(text).filter((x) => x && x.length < 24))].slice(0, 20);
@@ -306,16 +318,25 @@ const ADD_SERVER = (url) => `
   const submit = [...dialog.querySelectorAll('button')].find((b) => text(b) === '添加服务器');
   if (!submit) return 'no submit';
   click(submit);
-  // ★ Wait for the dialog to CLOSE and for a row carrying this URL to exist, then REPORT what was
-  // actually achieved. The old version returned 'added' unconditionally after its wait loop, so a
+  // ★ Wait for the dialog to CLOSE and for something carrying this URL to exist, then REPORT what
+  // was actually achieved. The old version returned 'added' unconditionally after its wait loop, so a
   // failed add was reported as success — the exact kind of silent pass this repo keeps paying for.
+  // ★★ The success signal is NOT a [data-home-row]. Adding a server leaves Settings on the new
+  // server's own page (onSave → surface.openServer), and while Settings is up the project list is
+  // unmounted — measured: "rows now: []" on the very run whose next check found the server in the
+  // sidebar. So accept either the sidebar row or the settings SCREEN naming this URL. "Screen", not
+  // "panel": the second server flips Settings into its multi-server layout, where the servers tab is
+  // replaced by one nav item per server (labelled with this URL) and the panel itself falls back to
+  // General — measured: the panel said "偏好设置 … 常规" while the nav listed the new server.
   const hostPort = ${JSON.stringify(url.replace(/^https?:\/\//, ''))};
   let added = false;
   for (let i = 0; i < 40; i++) {
     await sleep(500);
     const dialogGone = !document.querySelector('[role=dialog],[aria-modal=true]');
     const row = [...document.querySelectorAll('[data-home-row]')].some((r) => (r.innerText || '').includes(hostPort));
-    if (dialogGone && row) {
+    const screen = document.querySelector('[data-testid="settings-screen"]') || document.querySelector('.settings-content') || document.body;
+    const page = (screen.innerText || '').includes(hostPort);
+    if (dialogGone && (row || page)) {
       added = true;
       break;
     }
@@ -323,7 +344,8 @@ const ADD_SERVER = (url) => `
   await sleep(1500);
   if (!added) {
     const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
-    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows);
+    const screen = document.querySelector('[data-testid="settings-screen"]') || document.querySelector('.settings-content') || document.body;
+    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows) + ' — screen: ' + JSON.stringify((screen.innerText || '').slice(0, 300));
   }
   return 'added';
 `;
@@ -507,10 +529,16 @@ async function main() {
     // right after the attach threw `SecurityError: Failed to read the 'localStorage' property …
     // Access is denied for this document` — the target was still the pre-navigation document, whose
     // origin has no storage. Wait for a real http origin before touching the page.
+    // ★★ The window can open BEFORE Vite listens, and an Electron window whose URL failed to load
+    // never retries on its own: measured once, CDP attached and the page sat at origin "null" for
+    // the whole 30s while the very same command worked on the next attempt. One reload halfway is
+    // what a person does when the dev app comes up blank, and it re-requests the same URL — so the
+    // run survives that race instead of dying before it touches any UI.
     let origin = '';
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 120; i++) {
       origin = await cdp.eval('return String(location.origin)').catch(() => '');
       if (typeof origin === 'string' && origin.startsWith('http')) break;
+      if (i === 40) await cdp.eval('location.reload(); return 1;').catch(() => undefined);
       await sleep(500);
     }
     if (!String(origin).startsWith('http')) {
@@ -975,7 +1003,14 @@ async function main() {
           // a second pass: the first click can land before the tree has painted
           // The sidebar renders a session's TITLE, not its id; accept either so the retry pass
           // recognises a row that is already there under its name.
-          const ident = [session.id, session.title, String(session.directory ?? '').split(/[\\/]/).filter(Boolean).pop()].filter(Boolean);
+          // ★ Interpolated from Node: a bare "session" inside this page script is a ReferenceError,
+          // which waitFor swallows as "not yet" — so this retry never ran and the whole check
+          // reported "the session never appeared" while the sidebar showed it.
+          const ident = ${JSON.stringify(
+            [session.id, session.title, String(session.directory ?? '').split(/[\\/]/).filter(Boolean).pop()].filter(
+              (value) => typeof value === 'string' && value.length > 0,
+            ),
+          )};
           if (!ident.some((value) => document.body.innerText.includes(value))) {
             const again = rows().find((r) => text(r).includes(hostPort));
             if (again) { click(focusButton(again)); await sleep(3000); }
@@ -1130,6 +1165,18 @@ async function main() {
             .map((line) => `      | ${line}`)
             .join('\n')}`,
         );
+        // ★ And WHICH components the app did draw: a card rendered under another name, a card that
+        // is missing from the projection, and a card scrolled out of the virtualized window look the
+        // same in a text dump. One line per component, so the next failure names its own cause.
+        const parts = await cdp
+          .eval(`
+            const nodes = [...document.querySelectorAll('[data-component],[data-slot]')]
+              .filter((el) => (el.innerText || '').trim())
+              .map((el) => (el.getAttribute('data-component') || el.getAttribute('data-slot')) + ' :: ' + (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 50));
+            return [...new Set(nodes)].slice(0, 50);
+          `)
+          .catch(() => []);
+        console.log(`    components on screen: ${JSON.stringify(parts)}`);
       }
     } else {
       // The fake agent only emits a tool call under FAKE_ACP_TOOL; say so rather than pass silently.
