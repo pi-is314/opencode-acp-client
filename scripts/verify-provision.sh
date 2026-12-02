@@ -49,9 +49,18 @@ REFRESH=0
 [ "${1:-}" = "--refresh" ] && REFRESH=1
 [ "${OAC_VERIFY_REFRESH:-0}" = "1" ] && REFRESH=1
 
-# The opencode release to verify against. `latest` follows npm; pin it (`2.4.1`) for a reproducible
-# run, which is what `verify:version` does for a single release.
-OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-latest}"
+# ★ The opencode release to verify against — PINNED, not `latest`.
+#
+# `docs/COMPAT-OPENCODE.md` is the register of versions this project has actually verified, and its
+# highest entry is the one a gate should use. A floating `latest` means the gate can go red because
+# upstream shipped a new TUI, which is not a regression here and cannot be fixed here without
+# understanding that release first. Measured: with `latest` (2.4.3) `e2e-epilogue` failed on macOS
+# while every other step passed, and the same step passed 12/12 with the machine's verified 2.4.1 —
+# the TUI exited with status 1 and printed nothing, so there was nothing for the harness to read.
+#
+# Moving this forward is a deliberate act: verify the new release (`pnpm verify:version <v>`), record
+# it in COMPAT-OPENCODE.md, then bump this line.
+OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-2.4.1}"
 
 # ★ Which agents can be installed PRIVATELY, and which cannot.
 #
