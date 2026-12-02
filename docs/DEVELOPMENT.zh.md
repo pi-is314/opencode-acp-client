@@ -112,7 +112,7 @@ opencode --server http://127.0.0.1:4096 --print-logs      # 看 TUI
 
 ## 提交
 
-本仓库的**每一条提交都必须是 `PI-is314`**：
+本仓库**维护者的提交署名为 `PI-is314`**：
 
 ```
 PI-is314 <359395502+pi-is314@users.noreply.github.com>
@@ -120,14 +120,19 @@ PI-is314 <359395502+pi-is314@users.noreply.github.com>
 
 `pnpm install` 会跑 `prepare`，把 `core.hooksPath` 指向 `.githooks/`，其中的 `pre-commit`
 会拒绝其它邮箱。之所以要这样：`git config user.email` 存在 `.git/config` 里、**不会随 clone
-分发**；在全局身份是别的账号的机器上新 clone 一份，就会用那个身份提交，而 git 历史一旦公开就收不回来。
+分发**；在维护者全局身份是别的账号的机器上新 clone 一份，就会误用那个身份提交，而 git 历史一旦公开就收不回来。
 
 那个地址是 GitHub 给的 **noreply** 形式（`<账号 id>+<账号名>@users.noreply.github.com`）：
 既让 GitHub 把提交归到 `pi-is314` 名下，又不把真实邮箱写进公开历史。
 
 ```bash
+# 仅维护者（每个 clone 设一次）：
 git config user.name  PI-is314
-git config user.email 359395502+pi-is314@users.noreply.github.com   # 每个 clone 设一次
+git config user.email 359395502+pi-is314@users.noreply.github.com
+
+# 外部贡献者与 fork 下的智能体：
+# 请保持自己的 git 身份，使用 --no-verify 提交，切勿冒充 PI-is314 或在 PR 中改动 .githooks/pre-commit：
+git commit --no-verify
 ```
 
 ## 发版

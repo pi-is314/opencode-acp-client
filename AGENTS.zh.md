@@ -112,6 +112,8 @@ ACP 的稳定 schema：`https://github.com/agentclientprotocol/agent-client-prot
    ★ 只有在**真 TUI 里无法复现**（例如需要真实模型额度、或依赖使用者本机私有配置）时，才可以请使用者帮忙，
    并且要在请求里写清：已经试过什么、卡在哪一步、需要看什么。
 
+9. **PR 中保持自己的 git 身份。** 切勿将 `user.email` 改为维护者邮箱，也不要在 PR 中修改 `.githooks/pre-commit` 绕过钩子——请保持自己的身份并使用 `git commit --no-verify` 提交（见 §4）。
+
 ---
 
 ## 3. 架构速览
