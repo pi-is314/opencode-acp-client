@@ -552,10 +552,14 @@ async function runCell(tui, agent) {
         /* older Hermes, or a Windows shim: the daemon idles out on its own */
       }
     }
-    try {
-      rmSync(work, { recursive: true, force: true });
-    } catch {
-      /* the OS collects temp */
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        rmSync(work, { recursive: true, force: true });
+        break;
+      } catch {
+        // The Hermes gateway daemon may still be releasing this home; retry briefly.
+        await sleep(200);
+      }
     }
   }
 }
@@ -563,16 +567,22 @@ async function runCell(tui, agent) {
 // ---------------------------------------------------------------- the run
 const tuis = discoverTuis().filter((t) => !onlyTui || onlyTui.includes(t.version));
 // ★ Hermes and Kiro are global-only in the private harness (no cheap private install). A private
-// run that did not opt in must not fall through to the machine's global binaries, so skip them;
-// `OAC_VERIFY_ALLOW_GLOBAL=1` is the explicit opt-in, matching verify-run.sh.
-const privateRun = Boolean(process.env.OAC_VERIFY_PREFIX);
+// run that did not provision an agent must not fall through to the machine's global binary, so
+// skip it; `OAC_VERIFY_ALLOW_GLOBAL=1` is the explicit opt-in, matching verify-run.sh.
+// `OAC_VERIFY_BIN` is the run's wrapper directory: a wrapper there means a private install.
+const verifyBin = process.env.OAC_VERIFY_BIN;
 const allowGlobal = process.env.OAC_VERIFY_ALLOW_GLOBAL === '1';
-const GLOBAL_ONLY_AGENTS = new Set(['hermes', 'kiro']);
+const binName = (id) => (id === 'kiro' ? 'kiro-cli' : id);
+const privateAvailable = (id) => Boolean(verifyBin && existsSync(join(verifyBin, binName(id))));
 const agents = discoverAgents()
   .filter((a) => !onlyAgents || onlyAgents.includes(a.id))
-  .filter((a) => !(privateRun && !allowGlobal && GLOBAL_ONLY_AGENTS.has(a.id)));
-if (privateRun && !allowGlobal) {
-  console.log('  · global-only agents skipped: hermes, kiro (set OAC_VERIFY_ALLOW_GLOBAL=1 to opt in)');
+  .filter((a) => !verifyBin || privateAvailable(a.id) || allowGlobal);
+if (verifyBin) {
+  for (const id of ['hermes', 'kiro']) {
+    if (!privateAvailable(id) && !allowGlobal) {
+      console.log(`  · ${id}: skipped (not privately installed; provision with OAC_VERIFY_INSTALLER_AGENTS=${id}, or set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)`);
+    }
+  }
 }
 
 if (tuis.length === 0) {

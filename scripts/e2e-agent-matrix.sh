@@ -94,6 +94,18 @@ FAILED=0
 BLOCKED=0
 PASSED=0
 
+# A private run must not fall through to the machine's PATH for an agent it did not provision.
+# `OAC_VERIFY_BIN` is the runner's wrapper directory; a resolved command under it is private.
+private_agent_available() {
+  local bin
+  bin="$(command -v "$1" 2>/dev/null || true)"
+  [ -n "$bin" ] || return 1
+  case "$bin" in
+    "${OAC_VERIFY_BIN:-/nonexistent}/"*) return 0 ;;
+  esac
+  [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" = 1 ]
+}
+
 note() { echo "  · $1"; }
 ok() { echo "  ✓ $1"; PASSED=$((PASSED + 1)); }
 fail() {
@@ -112,7 +124,12 @@ cleanup() {
   if [ "${KEEP:-0}" = "1" ]; then
     echo "  (kept for post-mortem: $WORK)" >&2
   else
-    rm -rf "$WORK"
+    # A Hermes gateway daemon can still be writing into its throwaway home for a moment after the
+    # cell's `gateway stop`; a single rm can then fail with "directory not empty". Retry briefly.
+    for _attempt in 1 2 3 4 5; do
+      rm -rf "$WORK" 2>/dev/null && break
+      sleep 1
+    done
   fi
 }
 trap cleanup EXIT
@@ -555,8 +572,8 @@ fi
 # the cell. When it does run, `HERMES_HOME` points at a throwaway home with the operator's config
 # linked in, so sessions/state never land in their real `~/.hermes`.
 if [[ ",$ONLY," == *",hermes,"* ]] && command -v hermes >/dev/null 2>&1; then
-  if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" != 1 ]; then
-    note "hermes: skipped (global-only agent; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  if [ -n "${OAC_VERIFY_BIN:-}" ] && ! private_agent_available hermes; then
+    note "hermes: skipped (not privately installed; provision with OAC_VERIFY_INSTALLER_AGENTS=hermes, or set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
   else
     HERMES_TEST_HOME="$WORK/hermes-home"
     mkdir -p "$HERMES_TEST_HOME"
@@ -574,8 +591,8 @@ fi
 # Global-only in the private harness for the same reason as Hermes: `KIRO_HOME` isolates
 # settings/agents/sessions, while the credential store is shared (`~/.local/share/kiro-cli`).
 if [[ ",$ONLY," == *",kiro,"* ]] && command -v kiro-cli >/dev/null 2>&1; then
-  if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" != 1 ]; then
-    note "kiro: skipped (global-only agent; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  if [ -n "${OAC_VERIFY_BIN:-}" ] && ! private_agent_available kiro-cli; then
+    note "kiro: skipped (not privately installed; provision with OAC_VERIFY_INSTALLER_AGENTS=kiro, or set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
   else
     # ★ Pass the run's XDG roots explicitly. A tmux server that already exists does not inherit
     # the exports of the shell that started THIS run, and Kiro's login store is anchored to

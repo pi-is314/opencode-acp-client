@@ -364,10 +364,11 @@ script already does this.
 and every row records the real model — `custom:deepseek-v4-pro` served by an OpenAI-compatible
 endpoint configured in `~/.hermes/config.yaml`.
 
-★ In the private harness (`scripts/verify-run.sh`) Hermes is **global-only**: it is skipped unless
-`OAC_VERIFY_ALLOW_GLOBAL=1`. With that flag its wrapper still resolves inside the run's bin dir, and
-the matrix gives it a throwaway `HERMES_HOME` with the operator's config linked in, so a test never
-writes the real `~/.hermes` state.
+★ **Privately installable**: `OAC_VERIFY_INSTALLER_AGENTS=hermes bash scripts/verify-provision.sh`
+clones the pinned Hermes source and syncs the ACP extra into the cache (it needs `uv`); the same env
+on `verify-run.sh` runs it. If it was not provisioned, the cell is skipped unless
+`OAC_VERIFY_ALLOW_GLOBAL=1`; either way the matrix gives it a throwaway `HERMES_HOME` with the
+operator's config linked in, so a test never writes the real `~/.hermes` state.
 
 ### 2.13 `kiro-cli acp` (Kiro CLI, AWS)
 
@@ -390,10 +391,12 @@ operator's login — no test session lands in their store.
 **Measured (2026-12-02)**: three turns through the bridge, history intact, model recorded as
 `deepseek-3.2`.
 
-★ In the private harness (`scripts/verify-run.sh`) Kiro is **global-only**: skipped unless
-`OAC_VERIFY_ALLOW_GLOBAL=1`. With it, the runner links the login store into the private
-`XDG_DATA_HOME` (a reference, not a copy) and the matrix points `KIRO_HOME` at a throwaway
-workspace, so the operator's sessions are not touched.
+★ **Privately installable**: `OAC_VERIFY_INSTALLER_AGENTS=kiro bash scripts/verify-provision.sh`
+runs the vendor installer with a fake `HOME` (the only relocation it supports) and the same env on
+`verify-run.sh` runs it. If it was not provisioned, the cell is skipped unless
+`OAC_VERIFY_ALLOW_GLOBAL=1`. Either way the runner links the login store at
+`<XDG_DATA_HOME>/kiro-cli` (a reference, not a copy) and the matrix points `KIRO_HOME` at a
+throwaway workspace, so the operator's sessions are not touched.
 
 ## 3. The general mapping: lose a capability, see what
 

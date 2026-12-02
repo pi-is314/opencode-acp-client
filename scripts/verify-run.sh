@@ -48,17 +48,23 @@ CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
 # `not provisioned: …-agy-claude-…-qoder-qwen` because this file counted the three installer-backed
 # agents and the provisioner did not.
 #
-# Eleven agents are privately installable (eight from npm, three from their vendor's installer).
-# Hermes and Kiro are global-only (no private install here): a private run skips them unless
-# `OAC_VERIFY_ALLOW_GLOBAL=1`, in which case their CLI is wrapped and state is isolated by the
-# matrices (`HERMES_HOME` / `KIRO_HOME`).
-# The three installer ones are opt-in, because turning them on adds ~600 MB to the FIRST provision:
-#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-provision.sh
-#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-run.sh matrix
+# Thirteen agents are privately installable (eight from npm, five from a vendor installer or a
+# source checkout). The five installer-backed ones are opt-in, because turning them on adds
+# ~1.5 GB to the FIRST provision:
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder,kiro,hermes bash scripts/verify-provision.sh
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder,kiro,hermes bash scripts/verify-run.sh matrix
+# A private run skips an installer agent that was not provisioned, unless the caller explicitly
+# opts into the machine's own CLI with OAC_VERIFY_ALLOW_GLOBAL=1.
 WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
 INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
 INSTALLERS="${INSTALLERS//,/ }"
 WANT="${WANT//,/ }"
+# ★ The installer agents must be wrapped like the npm ones, or the matrix's bare command falls
+# through to the machine's PATH. The cache key already names them separately, so adding them to
+# WANT here does not change the key (the next line de-duplicates both lists).
+for id in $INSTALLERS; do
+  case " $WANT " in *" $id "*) ;; *) WANT="$WANT $id" ;; esac
+done
 GLOBAL_ONLY="qoder kimi agy hermes kiro"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
 KEEP="${OAC_VERIFY_KEEP:-0}"
@@ -128,6 +134,8 @@ agent_cmd() {
     agy)      echo "$PREFIX/antigravity/agy" ;;
     qoder)    found="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)"
               [ -n "$found" ] && echo "$found" || echo '' ;;
+    kiro)     [ -x "$PREFIX/kiro/bin/kiro-cli" ] && echo "$PREFIX/kiro/bin/kiro-cli" || echo '' ;;
+    hermes)   [ -x "$PREFIX/hermes/bin/hermes" ] && echo "$PREFIX/hermes/bin/hermes" || echo '' ;;
     *) echo '' ;;
   esac
 }
@@ -158,6 +166,7 @@ for id in $WANT; do
   name="$id"
   [ "$id" = "pi" ] && name="pi-acp"       # the matrix types `pi-acp`
   [ "$id" = "qoder" ] && name="qoderclicn" # …and `qoderclicn`
+  [ "$id" = "kiro" ] && name="kiro-cli"    # …and `kiro-cli`
   # shellcheck disable=SC2086
   wrapper "$name" $cmd '"$@"'
   PRIVATE_NAMES="$PRIVATE_NAMES $name"
@@ -203,7 +212,8 @@ export XDG_CACHE_HOME="$RUN/xdg/cache"
 # store into the run (a reference, never a copy) when the global Kiro CLI is explicitly allowed;
 # otherwise Kiro would look signed out here. Measured: the CLI looks at `<XDG>/kiro-cli`, not at
 # `<XDG>/.local/share/kiro-cli`.
-if [ "$ALLOW_GLOBAL" = 1 ] && [ -d "$HOME/.local/share/kiro-cli" ]; then
+if { [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ "$ALLOW_GLOBAL" = 1 ]; } \
+   && [ -d "$HOME/.local/share/kiro-cli" ]; then
   # `ln -sfn` into an existing directory would put the link INSIDE it; remove first so a re-used
   # run dir cannot leave an empty store that makes a logged-in CLI look signed out (measured).
   rm -rf "$RUN/xdg/data/kiro-cli"
@@ -217,8 +227,10 @@ export OAC_VERIFY_SESSION_MAP="$OPENCODE_ACP_CLIENT_SESSION_MAP"
 # the private `node_modules`, so `e2e-matrix-real.mjs` and `e2e-agent-matrix.sh` use the provisioned
 # copies rather than whatever the machine has installed globally.
 export OAC_VERIFY_PREFIX="$PREFIX"
-# The matrices read this to decide whether a global-only agent (Hermes/Kiro) may run at all; keep
-# the explicit flag visible to them rather than only inside this script.
+# The matrices read these to decide whether an installer agent was really provisioned (and thus
+# must run) or would fall through to the machine's PATH (and thus is skipped). `OAC_VERIFY_BIN` is
+# the run's wrapper directory; a resolved command under it is private by construction.
+export OAC_VERIFY_BIN="$RUN/bin"
 export OAC_VERIFY_ALLOW_GLOBAL="$ALLOW_GLOBAL"
 # `HOME` is NOT touched: the agents read the credentials you already have.
 

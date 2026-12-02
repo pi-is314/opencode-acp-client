@@ -21,10 +21,11 @@ Hermes, `deepseek-3.2` for Kiro). The README and [docs/AGENT-CAPABILITIES.md](do
 carry their setup notes: Hermes reads its provider from `~/.hermes`, Kiro reuses `kiro-cli login`
 (or `KIRO_API_KEY`), and a signed-out Kiro may hang on `initialize` rather than answer an auth error.
 
-They are **global-only in the private verification harness**: `scripts/verify-run.sh` skips them
-unless `OAC_VERIFY_ALLOW_GLOBAL=1` (the same escape hatch as the other agents without a private
-install), so a default private run never falls through to the machine's global CLI. When they do
-run, the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME` and share the
+Both are **privately installable** in the verification harness: add `hermes` and/or `kiro` to
+`OAC_VERIFY_INSTALLER_AGENTS` (Hermes clones a pinned source checkout and syncs the ACP extra; Kiro
+runs the vendor installer with a fake `HOME`). A private run that did not provision them skips the
+cell unless `OAC_VERIFY_ALLOW_GLOBAL=1`, so it never falls through to the machine's global CLI. When
+they run, the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME` and share the
 operator's config/login by reference, so the real agent state is not written.
 
 ## v0.3.1

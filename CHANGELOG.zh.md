@@ -20,10 +20,11 @@
 Hermes 的 provider 来自 `~/.hermes`，Kiro 复用 `kiro-cli login`（或 `KIRO_API_KEY`）；
 未登录的 Kiro 可能卡在 `initialize` 而不是返回鉴权错误。
 
-它们在**私有验证框架**里是 **global-only**：`scripts/verify-run.sh` 默认跳过，除非显式
-`OAC_VERIFY_ALLOW_GLOBAL=1`（和其他没有私有安装方式的 agent 用同一个逃生口），所以默认的私有运行
-不会再落到机器上的全局 CLI。真正运行时，矩阵用一次性的 `HERMES_HOME` / `KIRO_HOME` 隔离状态，
-只按引用共享操作者的配置/登录态，不写真实 agent 的存储。
+两者都**可以私有安装**：把 `hermes` / `kiro` 加进 `OAC_VERIFY_INSTALLER_AGENTS`
+（Hermes 克隆固定版本源码并同步 ACP extra；Kiro 用假的 `HOME` 跑官方安装器）。没有私有安装时，
+除非显式 `OAC_VERIFY_ALLOW_GLOBAL=1`，否则该 cell 跳过，所以默认不会落到机器上的全局 CLI。
+真正运行时，矩阵用一次性的 `HERMES_HOME` / `KIRO_HOME` 隔离状态，只按引用共享操作者的配置/登录态，
+不写真实 agent 的存储。
 
 ## v0.3.1
 
