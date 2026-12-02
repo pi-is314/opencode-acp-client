@@ -253,9 +253,15 @@ const ADD_SERVER = (url) => `
       for (let i = 0; i < 16 && !document.querySelector('[class*="settings-nav"]'); i++) await sleep(500);
       if (document.querySelector('[class*="settings-nav"]')) break;
     }
-    // 2. the 服务器 nav item
-    const nav = [...document.querySelectorAll('button')].find((b) => text(b) === '服务器');
-    if (!nav) return 'no 服务器 nav';
+    // 2. the 服务器 nav item. ★ Any element, not just <button>: the settings nav is rendered as
+    // tabs/links on some builds, and "no 服务器 nav" named nothing about what WAS there — this
+    // returns the labels it did find, so the next failure is diagnosable.
+    const navCandidates = [...document.querySelectorAll('button, a, [role=tab], [role=menuitem], [data-slot]')];
+    const nav = navCandidates.find((el) => text(el) === '服务器' || text(el) === 'Servers');
+    if (!nav) {
+      const labels = [...new Set(navCandidates.map(text).filter((x) => x && x.length < 24))].slice(0, 20);
+      return 'no 服务器 nav; labels on screen: ' + JSON.stringify(labels);
+    }
     click(nav);
     for (let i = 0; i < 24 && !panelUp(); i++) await sleep(500);
     if (!panelUp()) return 'servers panel did not open';
@@ -497,6 +503,19 @@ async function main() {
     dev.unref();
     cdp = await Cdp.attach(DEBUG_PORT);
     if (!cdp) throw new Error(`the dev desktop's CDP port ${DEBUG_PORT} never opened`);
+    // ★ The port opening is not the app being there. Measured: evaluating `Object.keys(localStorage)`
+    // right after the attach threw `SecurityError: Failed to read the 'localStorage' property …
+    // Access is denied for this document` — the target was still the pre-navigation document, whose
+    // origin has no storage. Wait for a real http origin before touching the page.
+    let origin = '';
+    for (let i = 0; i < 60; i++) {
+      origin = await cdp.eval('return String(location.origin)').catch(() => '');
+      if (typeof origin === 'string' && origin.startsWith('http')) break;
+      await sleep(500);
+    }
+    if (!String(origin).startsWith('http')) {
+      throw new Error(`the dev desktop\'s page never reached an http origin (last: ${JSON.stringify(origin)})`);
+    }
     ok('source desktop reachable over CDP');
     // ★ Let the freshly launched app finish starting before touching its UI. Measured: a desktop
     // that had been running for a while asked for `GET /api/session?limit=5000…` and listed the
@@ -860,6 +879,17 @@ async function main() {
           for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
           el.click();
         };
+        // ★ Go HOME first. After the server is added the app is sitting in a SESSION view (body text
+        // began with 会话), where no project row exists — measured: the walk reported
+        // "clicked:false, reason: no add-project control" while the sidebar was showing the local
+        // project only. The home button is labelled 主页 (Home in an English locale).
+        if (!document.querySelector('[data-home-row]')) {
+          const home = [...document.querySelectorAll('button')].find((b) => /^(主页|Home)$/.test((b.innerText || '').trim()));
+          if (home) {
+            click(home);
+            for (let i = 0; i < 20 && !document.querySelector('[data-home-row]'); i++) await sleep(400);
+          }
+        }
         // ★ The bridge's OWN row, not the header button and not a mobile-only dropdown.
         //
         // The header button always uses servers[0] (the desktop's own local server), so clicking it
