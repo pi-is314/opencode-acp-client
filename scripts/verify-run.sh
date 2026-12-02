@@ -42,12 +42,19 @@ posix_path() {
 }
 SUITE="${1:-gate}"
 CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
-WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi kimi agy qoder}"
-INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-kimi agy qoder}"
-# ★ All eleven agents this project has driven are now privately installable: eight from npm and
-# three from their vendor's own installer (each vendor publishes a relocation flag — see
-# `verify-provision.sh`). `OAC_VERIFY_ALLOW_GLOBAL=1` stays as the escape hatch for an agent whose
-# installer refuses in a given environment.
+# ★ These two lists and their DEFAULTS must be identical to `verify-provision.sh`'s, because the
+# cache key is the agent set: a default that differs by one name means the run looks for a prefix
+# that was never built. Measured — the first three-platform attempt failed on all three hosts with
+# `not provisioned: …-agy-claude-…-qoder-qwen` because this file counted the three installer-backed
+# agents and the provisioner did not.
+#
+# Eleven agents are privately installable (eight from npm, three from their vendor's installer).
+# The three installer ones are opt-in, because turning them on adds ~600 MB to the FIRST provision:
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-provision.sh
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-run.sh matrix
+WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
+INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
+INSTALLERS="${INSTALLERS//,/ }"
 WANT="${WANT//,/ }"
 GLOBAL_ONLY="qoder kimi agy"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
@@ -66,7 +73,7 @@ NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 PLATFORM="$(node -p 'process.platform')"
 ARCH="$(node -p 'process.arch')"
 OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-latest}"
-AGENT_KEY="$(printf '%s' "$WANT" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
+AGENT_KEY="$(printf '%s %s' "$WANT" "$INSTALLERS" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
 PREFIX="$CACHE/prefix-$PLATFORM-$ARCH-node$NODE_MAJOR-oc$OC_VERSION-$AGENT_KEY"
 [ -d "$PREFIX/node_modules" ] || die "not provisioned: $PREFIX
   run: bash scripts/verify-provision.sh"
