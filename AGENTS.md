@@ -278,7 +278,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   - When unsure, lean towards asking rather than guessing.
 - **If you changed the shape of the HTTP surface, run the spec conformance check**: `pnpm verify` runs it; to run it on its own use
   `python3 scripts/check-openapi.py --spec .cache/openapi.json`. Its `ALLOWED` table is the register of "we deliberately differ",
-  and every entry states why. Current baseline: **32 pass / 20 notes, each informed / 0 fail** (52 probes).
+  and every entry states why. Current baseline: **31 pass / 21 notes, each informed / 0 fail** (52 probes).
   Explicitly registered examples: the `location` envelope is only `{directory}`, `parts` coexists with the typed message fields,
   both the `/api/form` and `/api/form/request` spellings are served, and both `/api/health` and `/api/info` are served (the client's health-probe endpoint moved).
 - **Do not let a unit test depend on a real opencode v2 install**: the version-gate path just needs `OPENCODE_BIN=<path>` pointing at a fake binary

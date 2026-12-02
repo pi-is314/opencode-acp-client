@@ -82,7 +82,7 @@ Three outcomes are possible per row, and only one of them is allowed to be silen
 | `upgrade` / `update` | ✅ | aligned | — |
 | `serve` | ✅ | aligned | incl. `--service`, which is how opencode starts its own background server |
 | `service start` / `restart` / `status` / `stop` | ✅ | aligned | `restart` is stop-then-start |
-| `service get` / `set` / `unset` | ✅ | added | same keys, stored in `service-config.json` beside the running service's record (our `service.json` is a registration, theirs is the configuration — the shapes would fight). `hostname` binds EVERY agent bridge; `port` pins the first one and refuses a second agent; the service's control port stays loopback |
+| `service get` / `set` / `unset` | ✅ | added (partial) | `hostname`, `port`, `password`, `cors`, `env` are stored and honoured; `remote` and `disabled` are REFUSED with a reason rather than stored and ignored (no tunnel provider; no "do not auto-start" switch). Stored in `service-config.json` beside the running service's record (our `service.json` is a registration, theirs is the configuration — the shapes would fight). `hostname` binds EVERY agent bridge; `port` pins the first one and refuses a second agent; the service's control port stays loopback |
 | `session list` | ✅ | aligned | — |
 | `session delete` / `export` / `import` | ❌ refused | not implemented | they manage **opencode's** session store, not the agent's |
 | `pair` | ✅ | aligned | prints one link per agent, because we serve several |

@@ -34,7 +34,6 @@ describe('the service configuration', () => {
     setServiceConfig('password', 'secret', { env: e });
     setServiceConfig('cors', 'https://a.test,https://b.test', { env: e });
     setServiceConfig('env', 'FOO', { envValue: 'bar', env: e });
-    setServiceConfig('remote', 'true', { env: e });
     // Every key opencode knows is accepted; nothing else is.
     expect(SERVICE_CONFIG_KEYS).toEqual(['disabled', 'hostname', 'port', 'password', 'cors', 'env', 'remote']);
     expect(readServiceConfig(e)).toEqual({
@@ -43,14 +42,15 @@ describe('the service configuration', () => {
       password: 'secret',
       cors: ['https://a.test', 'https://b.test'],
       env: { FOO: 'bar' },
-      remote: true,
     });
   });
 
   it('refuses a value of the wrong shape instead of storing it', () => {
     const e = env();
     expect(() => setServiceConfig('port', 'http', { env: e })).toThrow(/1-65535/);
-    expect(() => setServiceConfig('remote', 'yes', { env: e })).toThrow(/true or false/);
+    // Refused, with a reason the reader can act on — never stored and silently ignored.
+    expect(() => setServiceConfig('remote', 'true', { env: e })).toThrow(/tunnel provider/);
+    expect(() => setServiceConfig('disabled', 'true', { env: e })).toThrow(/not implemented/);
     expect(() => setServiceConfig('nonsense', 'x', { env: e })).toThrow(/unknown service setting/);
     expect(() => setServiceConfig('env', 'FOO', { env: e })).toThrow(/--env-value/);
     expect(readServiceConfig(e)).toEqual({});

@@ -116,6 +116,26 @@ export function setServiceConfig(
     fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
   }
   const typed = key as ServiceConfigKey;
+  // ★ Refused settings are refused HERE, not stored and silently ignored.
+  //
+  // `remote` needs a tunnel provider this project does not ship (see docs/UPSTREAM-DELTAS.md), and
+  // `disabled` would have to change whether the launcher may auto-start a service — accepting either
+  // and doing nothing with it is the "silent no-op" this repo treats as a bug, and the user would
+  // only find out when the thing they asked for did not happen.
+  if (typed === 'remote') {
+    fail(
+      '`remote` needs a tunnel provider, which this build does not ship.\n' +
+        '  Reach the page another way: `oc-acp-client serve --hostname 0.0.0.0 --port N --web-password …`,\n' +
+        '  an SSH forward (`ssh -N -L N:127.0.0.1:<agent port> <host>`), or your own proxy with `pair --url`.\n' +
+        '  See docs/UPSTREAM-DELTAS.md and docs/WEB-UI.md §3.5.',
+    );
+  }
+  if (typed === 'disabled') {
+    fail(
+      '`disabled` is not implemented: this build has no "do not auto-start the service" switch.\n' +
+        '  Stop it instead with `oc-acp-client service stop`. See docs/UPSTREAM-DELTAS.md.',
+    );
+  }
   const config = readServiceConfig(options.env);
   /** `fail` returns never, but a ternary is what narrows the type for the compiler. */
   const required = (given: string | undefined, what: string): string =>
