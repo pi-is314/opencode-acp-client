@@ -52,7 +52,10 @@
     "e2e:conversation": "node scripts/e2e-real-conversation.mjs",
     "verify:win": "node scripts/verify-windows.mjs",
     "e2e:web": "node scripts/e2e-web.mjs",
-    "e2e:capabilities": "bash scripts/e2e-capabilities.sh"
+    "e2e:capabilities": "bash scripts/e2e-capabilities.sh",
+    "verify:provision": "bash scripts/verify-provision.sh",
+    "verify:private": "bash scripts/verify-run.sh",
+    "verify:all": "bash scripts/verify-all.sh"
   },
   "engines": {
     "node": ">=20"

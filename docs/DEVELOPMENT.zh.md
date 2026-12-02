@@ -299,3 +299,46 @@ docker build \
 Linux 这一轮不是走形式：它抓出了四处 macOS 假设——默认 `dsh` 在 PATH 上、链接检查
 依赖 `git`、两处回复断言与异步 POST 抢跑、`/cd` 断言写死 `/var/folders/…`。让这个
 镜像保持可构建，因为只有它会抓到这类问题。
+
+---
+
+## 三平台验证，但不碰你自己的安装
+
+验证跑起来时不能读取、改写或升级开发者日常在用的 `oc-acp-client`、`opencode` 和 agent。
+三个脚本负责做到这一点，并且**检查**它。
+
+```bash
+bash scripts/verify-provision.sh          # 一次性：把私有工具链装进缓存
+bash scripts/verify-run.sh gate           # 在它里面跑一个 suite（gate|smoke|capabilities|matrix|agents）
+bash scripts/verify-all.sh                # mac + linux + windows，各自同步并自行构建
+```
+
+三层，只有两层隔离——第三层是**有意的例外**：
+
+| 层 | 行为 |
+|---|---|
+| **二进制** | **隔离**。`oc-acp-client` 是指向本仓库 `dist/index.js` 的 wrapper；`opencode` 和 agent 来自 `npm install --prefix <cache>/prefix-…`。绝不用 `-g` 安装，`PATH` 只在一次运行内被**前置**。 |
+| **运行状态** | **隔离**。`OPENCODE_ACP_CLIENT_STATE`、session map、日志、TUI 的 `XDG_STATE_HOME`/`XDG_DATA_HOME` 都在本次运行的目录下，测试碰不到真实安装的 tabs、db、session map。 |
+| **配置与凭证** | **共享，刻意为之**。不重定向 `HOME`，所以每个 agent 读的还是你现有的账号（`~/.claude`、`~/.codex`、`~/.config/opencode` 等）。隔离它们会让所有 agent 因鉴权 BLOCKED，什么也证明不了。这些文件里的任何内容都不会被复制、打印或提交。 |
+
+**缓存是重点。** 安装放在
+`$OAC_VERIFY_CACHE/prefix-<platform>-<arch>-node<major>-oc<version>-<agents>/`，键覆盖所有可能改变结果的因素，
+旁边还有 npm 缓存。第二次运行会打印 `installed already — reusing (no network)`，大约一秒完成。
+`--refresh`（或键变化）才重装，而且那时仍然复用 npm 缓存。
+
+**哪些 agent 能私装。** 2026-12-02 用 `npm view` 实测：八个有真正的公开包（`@opencode/cli`、
+`claude-agent-acp`、`codex-acp`、`@qwen-code/qwen-code`、`@deepseek-ai/dsh`、`@google/gemini-cli`、
+`@github/copilot`、`pi-acp`）。`qoder`、`kimi`、`agy` 没有——npm 上同名包是别人发的 0.0.x 占位包，
+装一个抢注包来"证明" agent 能用是撒谎。它们默认关闭；`OAC_VERIFY_ALLOW_GLOBAL=1` 才用机器上已有的
+CLI，并在报告里标明。
+
+**两条承诺，都是检查出来的而不是写出来的：**
+
+1. 运行时用到的每条命令都解析到私有目录下。任何一条落到系统 `PATH` 上就是**硬失败**——那正是
+   "私有"跑法悄悄变成全局跑法的方式。
+2. 前后对全局安装做快照（两个二进制、`npm ls -g`、真实状态目录及其记录）。任何差异都会让运行失败
+   并打印 diff。那个 diff 就是"不影响我日常使用"的定义。
+
+★ **远端自己构建。** `dist/` 在 gitignore 里，所以 `verify-all.sh` 只传源码（按提交 `git bundle`），
+每个平台自己执行 `pnpm install` + `pnpm build`。手工 `tar | ssh` 把 `dist/` 带过去，等于让其他机器
+验证本机产出的 JavaScript——而"源文件已删除、产物还在"正是本仓库踩过的坑。

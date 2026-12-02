@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+#
+# Run a verification suite against the PRIVATE toolchain, and prove it stayed private.
+#
+#   bash scripts/verify-run.sh gate              # scripts/verify.sh  (or verify-windows.mjs)
+#   bash scripts/verify-run.sh capabilities      # scripts/e2e-capabilities.sh
+#   bash scripts/verify-run.sh matrix            # scripts/e2e-matrix-real.mjs   (spends tokens)
+#   bash scripts/verify-run.sh agents            # scripts/e2e-agent-matrix.sh   (spends tokens)
+#   bash scripts/verify-run.sh smoke             # scripts/e2e-smoke.sh
+#
+# Prerequisites: `bash scripts/verify-provision.sh` once (it caches; see that file).
+#
+# ★ This script exists to make two promises checkable rather than asserted:
+#
+#   1. **Every command resolves inside the private toolchain.** `$RUN/bin` is prepended to PATH and
+#      holds `oc-acp-client` (a wrapper around THIS checkout) plus one wrapper per installed agent
+#      and `opencode`. Before anything runs, each of those names is resolved and must land under
+#      `$RUN/bin` or the cache — a name that falls through to the system PATH is a HARD FAILURE,
+#      not a warning, because that is exactly how a "private" run silently becomes a global one.
+#
+#   2. **Nothing global changed.** A snapshot is taken before and after (the global
+#      `oc-acp-client`, `~/.opencode/bin/opencode`, `npm ls -g --depth=0`, and the real state
+#      directory `~/.opencode-acp-client`). Any difference fails the run and is printed. This is
+#      the definition of "it does not affect my daily use": not a promise in a comment, a diff.
+#
+# Credentials and config are deliberately NOT isolated — `HOME` is untouched, so each agent reads
+# the account you already have. Nothing is copied out of those files, and this script never prints
+# a value it finds there.
+#
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ★ Windows gives paths in `C:/…` form, and Git bash reads that as a RELATIVE path: `mkdir -p
+# "C:/x"` creates `./C:/x` instead of `C:/x`, so the bin directory the wrappers go into never lands
+# on PATH and every command falls through to the global one. Measured: the first Windows private run
+# reported "oc-acp-client does not resolve at all" and `gemini/copilot/pi-acp` resolving to
+# `~/AppData/Roaming/npm`. `cygpath -u` is the conversion Git bash ships for exactly this.
+posix_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"
+  else printf '%s' "$1"; fi
+}
+SUITE="${1:-gate}"
+CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
+# ★ These two lists and their DEFAULTS must be identical to `verify-provision.sh`'s, because the
+# cache key is the agent set: a default that differs by one name means the run looks for a prefix
+# that was never built. Measured — the first three-platform attempt failed on all three hosts with
+# `not provisioned: …-agy-claude-…-qoder-qwen` because this file counted the three installer-backed
+# agents and the provisioner did not.
+#
+# Eleven agents are privately installable (eight from npm, three from their vendor's installer).
+# The three installer ones are opt-in, because turning them on adds ~600 MB to the FIRST provision:
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-provision.sh
+#     OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder bash scripts/verify-run.sh matrix
+WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
+INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
+INSTALLERS="${INSTALLERS//,/ }"
+WANT="${WANT//,/ }"
+GLOBAL_ONLY="qoder kimi agy"
+ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
+KEEP="${OAC_VERIFY_KEEP:-0}"
+RUN="$(posix_path "${OAC_VERIFY_RUN:-$CACHE/run-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$$}")"
+
+
+fail() { echo "✗ $*" >&2; FAILED=1; }
+die()  { echo "✗ $*" >&2; exit 1; }
+ok()   { echo "  ✓ $*"; }
+say()  { echo "  $*"; }
+FAILED=0
+
+# ── find the provisioned prefix ─────────────────────────────────────────────
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+PLATFORM="$(node -p 'process.platform')"
+ARCH="$(node -p 'process.arch')"
+# ★ The same default as `verify-provision.sh`, and for the same reason: a pin applied to only
+# one of the two scripts is not a pin. Measured — the gate kept running 2.4.3 (its pane headers
+# said `v2.4.3`, and the run wrapper exec'd a `prefix-…-oclatest-…` binary) while the provision
+# log said `opencode 2.4.1`; the isolation check only compared PATHS, so it printed
+# "✓ opencode → the provisioned binary" for a wrapper pointing at the wrong prefix.
+OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-2.4.1}"
+AGENT_KEY="$(printf '%s %s' "$WANT" "$INSTALLERS" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
+PREFIX="$CACHE/prefix-$PLATFORM-$ARCH-node$NODE_MAJOR-oc$OC_VERSION-$AGENT_KEY"
+[ -d "$PREFIX/node_modules" ] || die "not provisioned: $PREFIX
+  run: bash scripts/verify-provision.sh"
+
+[ -f "$ROOT/dist/index.js" ] || die "dist/index.js is missing — run: pnpm build"
+
+mkdir -p "$RUN/bin" "$RUN/state" "$RUN/xdg/state" "$RUN/xdg/data" "$RUN/xdg/cache"
+
+# ── the private bin directory ───────────────────────────────────────────────
+# A wrapper, not a symlink: `oc-acp-client` must run THIS checkout's build with the current node,
+# and on Windows a `.cmd` shim cannot be spawned by name anyway.
+wrapper() {
+  local name="$1"; shift
+  local target="$RUN/bin/$name"
+  {
+    printf '#!/bin/sh\n# private toolchain wrapper — see scripts/verify-run.sh\n'
+    printf 'exec %s\n' "$*"
+  } > "$target"
+  chmod +x "$target"
+}
+
+wrapper oc-acp-client "$(command -v node)" "$ROOT/dist/index.js" '"$@"'
+wrapper opencode "$PREFIX/node_modules/.bin/opencode" '"$@"'
+
+# ★ A wrapper is the BARE program — no flags.
+#
+# The suites pass their own (`qwen --acp`, `dsh --profile acp`, `gemini --acp`). Baking them in here
+# would double them at the call site (`dsh --profile acp --profile acp`), which is a class of bug
+# that looks like "the agent refused to start" rather than "the harness is wrong". The name is what
+# the suite types; the path is what makes it private.
+agent_cmd() {
+  case "$1" in
+    claude)   echo "$(command -v node) $PREFIX/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js" ;;
+    codex)    echo "$(command -v node) $PREFIX/node_modules/@agentclientprotocol/codex-acp/dist/index.js" ;;
+    qwen)     echo "$(command -v node) $PREFIX/node_modules/@qwen-code/qwen-code/cli-entry.js" ;;
+    dsh)      echo "$(command -v node) $PREFIX/node_modules/@deepseek-ai/dsh/lib/bin.js" ;;
+    gemini)   echo "$(command -v node) $PREFIX/node_modules/@google/gemini-cli/bundle/gemini.js" ;;
+    copilot)  echo "$PREFIX/node_modules/.bin/copilot" ;;
+    pi)       echo "$PREFIX/node_modules/.bin/pi-acp" ;;
+    # The three with a self-updating installer (see verify-provision.sh). The wrapper NAME is what
+    # the suites type — `qoderclicn --acp`, `kimi acp`, `agy …` — and the path is what makes it
+    # private.
+    kimi)     echo "$PREFIX/kimi/bin/kimi" ;;
+    agy)      echo "$PREFIX/antigravity/agy" ;;
+    qoder)    found="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)"
+              [ -n "$found" ] && echo "$found" || echo '' ;;
+    *) echo '' ;;
+  esac
+}
+
+PRIVATE_NAMES="oc-acp-client opencode"
+for id in $WANT; do
+  cmd="$(agent_cmd "$id")"
+  if [ -z "$cmd" ]; then
+    # A globally-installed agent the user opted into: wrapped only if the flag allows it.
+    if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$id" >/dev/null 2>&1; then
+      wrapper "$id" "$(command -v "$id")" '"$@"'
+      PRIVATE_NAMES="$PRIVATE_NAMES $id"
+      say "$id: global CLI, explicitly allowed"
+    else
+      say "$id: skipped (not privately installable)"
+    fi
+    continue
+  fi
+  name="$id"
+  [ "$id" = "pi" ] && name="pi-acp"       # the matrix types `pi-acp`
+  [ "$id" = "qoder" ] && name="qoderclicn" # …and `qoderclicn`
+  # shellcheck disable=SC2086
+  wrapper "$name" $cmd '"$@"'
+  PRIVATE_NAMES="$PRIVATE_NAMES $name"
+done
+
+# ── the environment a run gets ──────────────────────────────────────────────
+export PATH="$RUN/bin:$PATH"
+export OPENCODE_BIN="$RUN/bin/opencode"
+# ★ Several suites read `OC`, not `OPENCODE_BIN` (`e2e-real-tui.sh` and `e2e-epilogue.sh` default to
+# `$HOME/.opencode/bin/opencode`). Measured on the Linux gate: the isolation check said
+# "✓ opencode → the provisioned binary" while every TUI pane was headed
+# `tui: /home/…/.opencode/bin/opencode (v2.4.2)` — the GLOBAL binary, one minor version behind the
+# private one. `OC` is the suites' documented override, so a private run must set it too; otherwise
+# the run proves things about an installation it claims not to use.
+export OC="$RUN/bin/opencode"
+export OPENCODE_ACP_CLIENT_STATE="$RUN/state"
+export OPENCODE_ACP_CLIENT_SESSION_MAP="$RUN/state/sessions.json"
+export XDG_STATE_HOME="$RUN/xdg/state"
+export XDG_DATA_HOME="$RUN/xdg/data"
+export XDG_CACHE_HOME="$RUN/xdg/cache"
+export npm_config_cache="$CACHE/npm"
+export NO_PROXY="${NO_PROXY:-127.0.0.1,localhost,::1}"
+export OAC_VERIFY_SESSION_MAP="$OPENCODE_ACP_CLIENT_SESSION_MAP"
+# ★ The suite scripts resolve agents through this instead of `command -v` / `npx -y`: it points at
+# the private `node_modules`, so `e2e-matrix-real.mjs` and `e2e-agent-matrix.sh` use the provisioned
+# copies rather than whatever the machine has installed globally.
+export OAC_VERIFY_PREFIX="$PREFIX"
+# `HOME` is NOT touched: the agents read the credentials you already have.
+
+echo "▸ private run"
+say "suite    $SUITE"
+say "run dir  $RUN"
+say "prefix   $PREFIX"
+
+# ── promise 1: every command is privately resolved ──────────────────────────
+for name in $PRIVATE_NAMES; do
+  resolved="$(command -v "$name" 2>/dev/null || true)"
+  [ -n "$resolved" ] || { fail "$name does not resolve at all"; continue; }
+  case "$resolved" in
+    "$RUN/bin/"*) ok "$name → $resolved" ;;
+    *) fail "$name resolved to $resolved — NOT the private toolchain (that is a global one)" ;;
+  esac
+done
+# The TUI a run spawns must also be the private one: several suites call `opencode` directly.
+case "$(command -v opencode 2>/dev/null)" in
+  "$RUN/bin/opencode") ok "opencode → the provisioned binary" ;;
+  *) fail "opencode is not the provisioned binary" ;;
+esac
+[ "$FAILED" = 0 ] || die "refusing to run: the toolchain is not private"
+
+# ── promise 2: snapshot the global installation before/after ────────────────
+# What the user's own machine looks like from outside this run: the two binaries they invoke, the
+# packages npm knows about globally, and the state directory a real run writes. Ages are recorded as
+# `mtime + size` rather than a bare path so an upgrade or a rewrite shows up as a diff.
+snapshot() {
+  local out="$1"
+  {
+    echo "## the binaries a person runs"
+    # ★ `node` and not `stat`: `stat -f` means "filesystem" on Linux (block and inode counts, which
+    # change whenever anything else writes) and "format" on BSD, so the same shell snippet reported
+    # a global change on every Linux run. `fs.statSync` has one meaning everywhere.
+    node -e '
+      const { statSync, existsSync } = require("node:fs");
+      const { join } = require("node:path");
+      const home = process.env.HOME;
+      const { lstatSync, readlinkSync } = require("node:fs");
+      for (const p of [
+        join(home, ".opencode", "bin", "opencode"),
+        join(home, ".nvm", "versions", "node", "v24.15.0", "bin", "oc-acp-client"),
+        "/usr/local/bin/oc-acp-client",
+        "/opt/homebrew/bin/oc-acp-client",
+        // The three installer-backed agents live in well-known global places; a private run must
+        // leave all of them alone.
+        join(home, ".local", "bin", "agy"),
+        join(home, ".local", "bin", "qoderclicn"),
+        join(home, ".kimi-code", "bin", "kimi"),
+      ]) {
+        if (!existsSync(p)) continue;
+        // A SYMLINK is described by where it points, never by its target's mtime: the install is a
+        // link into this checkout, so every `pnpm build` gives the target a new mtime — which is
+        // not the harness touching anybody's installation (measured: that false positive failed a
+        // whole gate run).
+        const s = lstatSync(p);
+        if (s.isSymbolicLink()) {
+          console.log(`${p} -> ${readlinkSync(p)}`);
+        } else {
+          console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`);
+        }
+      }
+    '
+    echo "## npm global packages (names + versions)"
+    npm ls -g --depth=0 --parseable 2>/dev/null | sed 's|.*/||' | sort
+    echo "## the real state directory"
+    ls -1 "$HOME/.opencode-acp-client" 2>/dev/null | sort
+    echo "## its records"
+    ls -1 "$HOME/.opencode-acp-client/agents" 2>/dev/null | sort
+    echo "## and the service record's mtime"
+    node -e '
+      const { statSync, existsSync } = require("node:fs");
+      const { join } = require("node:path");
+      const p = join(process.env.HOME, ".opencode-acp-client", "service.json");
+      if (existsSync(p)) { const s = statSync(p); console.log(`${p} ${s.size} ${Math.floor(s.mtimeMs)}`); }
+    '
+  } > "$out" 2>&1
+}
+
+echo "▸ global snapshot (before)"
+snapshot "$RUN/global-before.txt"
+say "$(wc -l < "$RUN/global-before.txt" | tr -d ' ') lines recorded"
+
+# ── run the suite ───────────────────────────────────────────────────────────
+echo "▸ $SUITE"
+START=$(date +%s)
+SUITE_STATUS=0
+case "$SUITE" in
+  gate)
+    if [ "$(node -p 'process.platform')" = "win32" ]; then
+      node "$ROOT/scripts/verify-windows.mjs" || SUITE_STATUS=$?
+    else
+      bash "$ROOT/scripts/verify.sh" || SUITE_STATUS=$?
+    fi ;;
+  capabilities) bash "$ROOT/scripts/e2e-capabilities.sh" || SUITE_STATUS=$? ;;
+  smoke)        bash "$ROOT/scripts/e2e-smoke.sh" || SUITE_STATUS=$? ;;
+  matrix)       node "$ROOT/scripts/e2e-matrix-real.mjs" || SUITE_STATUS=$? ;;
+  agents)       bash "$ROOT/scripts/e2e-agent-matrix.sh" || SUITE_STATUS=$? ;;
+  *) die "unknown suite '$SUITE' (gate|capabilities|smoke|matrix|agents)" ;;
+esac
+ELAPSED=$(( $(date +%s) - START ))
+
+# ── promise 2, checked ──────────────────────────────────────────────────────
+echo "▸ global snapshot (after)"
+snapshot "$RUN/global-after.txt"
+if diff -u "$RUN/global-before.txt" "$RUN/global-after.txt" > "$RUN/global-diff.txt" 2>&1; then
+  ok "the global installation is byte-identical before and after"
+elif [ "${OAC_VERIFY_GLOBAL_MAY_CHANGE:-0}" = 1 ]; then
+  # ★ An escape hatch that has to be asked for by name.
+  #
+  # The snapshot exists to prove a private run does not touch what a person uses. There are
+  # legitimate reasons for the global installation to change deliberately — pointing the machine's
+  # `oc-acp-client` at a new build, upgrading opencode on purpose — and without this flag the run
+  # would report its own operator's action as a harness failure. It must be explicit: a silent pass
+  # would make promise #2 meaningless.
+  echo "  --- the global installation changed, and OAC_VERIFY_GLOBAL_MAY_CHANGE=1 was set:"
+  sed 's/^/  /' "$RUN/global-diff.txt" | head -20
+  ok "the global installation changed deliberately (OAC_VERIFY_GLOBAL_MAY_CHANGE=1)"
+else
+  echo "  --- the global installation CHANGED:"
+  sed 's/^/  /' "$RUN/global-diff.txt" | head -30
+  fail "a private run modified the global installation"
+fi
+
+echo
+if [ "$SUITE_STATUS" = 0 ] && [ "$FAILED" = 0 ]; then
+  echo "✓ $SUITE passed in ${ELAPSED}s (private toolchain, global installation untouched)"
+else
+  echo "✗ $SUITE failed in ${ELAPSED}s (suite exit $SUITE_STATUS, isolation failures $FAILED)"
+  echo "  artifacts kept in $RUN"
+  exit 1
+fi
+
+[ "$KEEP" = 1 ] || rm -rf "$RUN"
+exit 0

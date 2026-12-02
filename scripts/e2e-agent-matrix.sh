@@ -211,8 +211,19 @@ EOF
   for _ in $(seq 1 150); do
     sleep 2
     body="$(tmux capture-pane -p -t "$session" 2>/dev/null)"
-    # 1. The agent's own answer, with the echo of the prompt we typed excluded.
-    if printf '%s' "$body" | grep -v "Reply with exactly" | grep -q 'MATRIX_OK\|Authentication required'; then
+    # 1. The agent's own answer, with the echo of the prompt we typed excluded — OR the agent's
+    #    own credential/refusal error, which is a finished turn too.
+    #
+    # ★ Measured: codex rendered `invalid_api_key` ("Incorrect API key provided") and gemini
+    # `400 INVALID_ARGUMENT / API key not valid`, both on screen with the turn finished, and both
+    # were graded FAIL ("no reply text") because this matcher only accepted `MATRIX_OK |
+    # Authentication required`. The classification below already knows the shape of an agent
+    # credential failure (it BLOCKS on those); the matcher has to agree with it, or a bad key reads
+    # as a bridge regression. The pattern is deliberately about the AGENT's words, never a
+    # catch-all: our own bridge errors are matched in step 3 and must NOT be mistaken for these.
+    if printf '%s' "$body" \
+        | grep -v "Reply with exactly" \
+        | grep -qiE 'MATRIX_OK|Authentication required|invalid_api_key|api key not valid|invalid api key|401 Unauthorized|permission_denied|quota exceeded|insufficient_quota'; then
       done_turn=1
       break
     fi
@@ -262,7 +273,28 @@ EOF
     if printf '%s' "$body" | grep -v "Reply with exactly" | grep -q 'MATRIX_OK'; then
       ok "$name: the reply rendered on screen"
     else
-      fail "$name: no reply text on screen"
+      # ★ A `reply` cell whose agent has no usable credential must BLOCK, not FAIL.
+      #
+      # Measured: codex rendered `invalid_api_key` ("Incorrect API key provided") and gemini
+      # `400 INVALID_ARGUMENT / API key not valid`, both on screen, both graded
+      # `no reply text on screen` — which reads as a bridge regression when it is the agent's own
+      # account. The repo's rule is explicit: an agent's credentials produce BLOCKED, because
+      # carrying its error faithfully is the job. The `error` arm already knew that shape, so the
+      # verdict depended on which arm a cell happened to be written with.
+      #
+      # OUR OWN failure is excluded first: `could not start the agent: … agent exited` is a dead
+      # process, and matching it here would turn a real regression into a BLOCKED cell.
+      local reply_agent_error
+      reply_agent_error="$(printf '%s' "$body" |
+        grep -v "Reply with exactly" |
+        grep -v 'could not start the agent' |
+        grep -oiE '(Error|Authentication|invalid_api_key|API key not valid|API key|401 Unauthorized|permission_denied|quota)[^\n]{0,60}' |
+        grep -viE 'agent exited|ACP connection closed' | head -1)"
+      if [ -n "$reply_agent_error" ]; then
+        blocked "$name: the agent's own error rendered instead of a reply ($reply_agent_error)"
+      else
+        fail "$name: no reply text on screen"
+      fi
     fi
     ;;
   error)
@@ -280,8 +312,8 @@ EOF
     agent_error="$(printf '%s' "$body" | grep -v 'could not start the agent' | grep -oiE '(Error|Authentication)[^\n]{0,60}' | grep -viE 'agent exited|ACP connection closed' | head -1)"
     if [ -n "$agent_error" ]; then
       blocked "$name: the agent's own error rendered ($agent_error)"
-    elif grep -qiE '401 Unauthorized|Authentication required|unauthorized|invalid api key' "$log" 2>/dev/null; then
-      blocked "$name: the agent's own credential failure ($(grep -oiE '401 Unauthorized|Authentication required[^,]*|invalid api key' "$log" | head -1)) — it never reached a turn, so the screen has nothing to render"
+    elif grep -qiE '401 Unauthorized|Authentication required|unauthorized|invalid api key|invalid_api_key|api key not valid|permission_denied|insufficient_quota|quota exceeded' "$log" 2>/dev/null; then
+      blocked "$name: the agent's own credential failure ($(grep -oiE '401 Unauthorized|Authentication required[^,]*|invalid api key|invalid_api_key|api key not valid' "$log" | head -1)) — it never reached a turn, so the screen has nothing to render"
     else
       fail "$name: expected the agent's own error on screen, saw none"
     fi
@@ -450,11 +482,18 @@ save_pane() {
 # to cover; `npx -y <package>` is the fallback so the matrix still runs on a machine
 # without those checkouts.
 CODEX_ACP_RUN="npx -y @agentclientprotocol/codex-acp"
-if [ -f "$HERE/../codex-acp/dist/index.js" ]; then
+# ★ A private toolchain wins over both the sibling checkout and `npx`: `verify-run.sh` sets this
+# when it provisioned the packages under a cache directory, and a private run must not fall back to
+# a global/npx install. Order: private prefix → sibling checkout → npx.
+if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ -f "$OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/codex-acp/dist/index.js" ]; then
+  CODEX_ACP_RUN="node $OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/codex-acp/dist/index.js"
+elif [ -f "$HERE/../codex-acp/dist/index.js" ]; then
   CODEX_ACP_RUN="node $HERE/../codex-acp/dist/index.js"
 fi
 CLAUDE_ACP_RUN="npx -y @agentclientprotocol/claude-agent-acp"
-if [ -f "$HERE/../claude-agent-acp/dist/index.js" ]; then
+if [ -n "${OAC_VERIFY_PREFIX:-}" ] && [ -f "$OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js" ]; then
+  CLAUDE_ACP_RUN="node $OAC_VERIFY_PREFIX/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+elif [ -f "$HERE/../claude-agent-acp/dist/index.js" ]; then
   CLAUDE_ACP_RUN="node $HERE/../claude-agent-acp/dist/index.js"
 fi
 

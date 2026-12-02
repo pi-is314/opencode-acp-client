@@ -33,6 +33,11 @@ PORT="${PORT:-4589}"
 AGENT="$HERE/tests/fake-acp-agent.mjs"
 OUT="$(mktemp)"
 ERR="$(mktemp)"
+# ★ Windows runs a GBK console by default, and the inline python that asserts the event
+# stream prints `✓`. Without this it dies with
+#   UnicodeEncodeError: 'gbk' codec can't encode character '\u2713'
+# which reads like a failed assertion (measured on the Windows VM, first private run).
+export PYTHONIOENCODING=utf-8
 SSE="$(mktemp)"
 MAP_DIR="$(mktemp -d)"
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP_DIR/sessions.json"

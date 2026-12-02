@@ -317,11 +317,12 @@ export class BridgeServer {
    */
   private readonly pools = new Map<string, AcpClient>();
   /**
-   * The transcript load a *read* is currently waiting on. See the `/message` route: one
-   * at a time, because a client hydrates every remembered tab at once and each of those
-   * loads belongs to its own agent process here (unlike the native single-process server,
-   * where it is a database read). A second read while one is in flight answers from what
-   * we have instead of starting another load — that is what makes tab hydration lazy.
+   * The transcript load a *read* is currently waiting on. See the `/message` route:
+   * single-flight (one at a time) so workspace-locking backends (e.g. dsh) never see
+   * concurrent `session/load` calls. A concurrent `/message` read for another unloaded
+   * tab waits for this slot to clear and then loads its own transcript rather than
+   * returning `200 []`, because opencode's `createSync()` permanently caches any HTTP
+   * 200 response and will not re-read on tab switch.
    */
   private readLoad: { sessionId: string; done: Promise<void> } | null = null;
   /**
@@ -2083,8 +2084,6 @@ export class BridgeServer {
       // fall back to the TUI's native `opencode -s …`, naming neither this
       // product nor an id the native daemon knows.
       this.lastViewedSessionId = sessionId;
-      // A tab that was answered lazily during the startup burst gets its transcript
-      // now that the client says this is the one on screen.
       located(record.session);
       return;
     }

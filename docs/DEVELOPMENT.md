@@ -342,3 +342,52 @@ The Linux run is not a formality: it found four macOS assumptions in the tests �
 assumed on PATH, a link checker that needs `git`, two reply assertions racing the
 asynchronous POST, and a `/cd` assertion hardcoded to `/var/folders/…`. Keep the image
 building; it is the only place those are caught.
+
+---
+
+## Verifying on three platforms without touching your own install
+
+A verification run must not read, write or upgrade the `oc-acp-client`, `opencode` or agent
+installations a developer uses every day. Three scripts make that true and *check* it.
+
+```bash
+bash scripts/verify-provision.sh          # once: install the private toolchain into a cache
+bash scripts/verify-run.sh gate           # run a suite inside it  (gate|smoke|capabilities|matrix|agents)
+bash scripts/verify-all.sh                # mac + linux + windows, syncing and building each
+```
+
+Three layers, and only two of them are isolated — the third is a deliberate exception:
+
+| Layer | What happens |
+|---|---|
+| **binaries** | **isolated.** `oc-acp-client` is a wrapper around this checkout's `dist/index.js`; `opencode` and the agents come from `npm install --prefix <cache>/prefix-…`. Nothing is installed with `-g`, and `PATH` is only ever *prepended* inside a run. |
+| **runtime state** | **isolated.** `OPENCODE_ACP_CLIENT_STATE`, the session map, logs, and the TUI's `XDG_STATE_HOME` / `XDG_DATA_HOME` live under the run's own directory, so a test cannot touch the tabs, the db or the session map of the real installation. |
+| **config and credentials** | **SHARED, on purpose.** `HOME` is not redirected, so every agent reads the account you already have (`~/.claude`, `~/.codex`, `~/.config/opencode`, …). Isolating it would make every agent BLOCK on auth and prove nothing. Nothing from those files is copied, printed or committed. |
+
+**The cache is the point.** The install lives in
+`$OAC_VERIFY_CACHE/prefix-<platform>-<arch>-node<major>-oc<version>-<agents>/`, keyed by
+everything that could change the result, with the npm cache beside it. A second run prints
+`installed already — reusing (no network)` and finishes in about a second. `--refresh` (or a
+changed key) reinstalls; even that reuses the npm cache.
+
+**Which agents can be private.** Measured with `npm view` on 2026-12-02: eight have a real public
+package (`@opencode/cli`, `claude-agent-acp`, `codex-acp`, `@qwen-code/qwen-code`,
+`@deepseek-ai/dsh`, `@google/gemini-cli`, `@github/copilot`, `pi-acp`). `qoder`, `kimi` and `agy`
+do not — the only names on npm for them are 0.0.x placeholders by other authors, and installing a
+squatted package to "prove" an agent works would be a lie. They are off by default;
+`OAC_VERIFY_ALLOW_GLOBAL=1` uses the machine's own CLI and says so in the report.
+
+**Two promises, both checked rather than asserted:**
+
+1. Every command the run uses resolves under the private directory. A name that falls through to
+   the system `PATH` is a hard failure — that is exactly how a "private" run silently becomes a
+   global one.
+2. The global installation is snapshotted before and after (the two binaries, `npm ls -g`, the real
+   state directory and its records). Any difference fails the run and prints a diff. That diff is
+   the definition of "it does not affect my daily use".
+
+★ **The far side builds itself.** `dist/` is git-ignored, so `verify-all.sh` ships source (a `git
+bundle` at the exact commit) and each platform runs `pnpm install` + `pnpm build` on its own. A
+hand-rolled `tar | ssh` that carries `dist/` would have the other machines verifying JavaScript
+this one produced — and a stale artefact from a deleted source file is a trap this repo has fallen
+into before.

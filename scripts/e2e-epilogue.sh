@@ -53,6 +53,18 @@ if [ ! -f dist/index.js ]; then
 fi
 
 WORK="$(mktemp -d)"
+# ★ This script isolates each CASE with its own `HOME` (and seeds a session map there), so an
+# exported `OPENCODE_ACP_CLIENT_SESSION_MAP` / `OPENCODE_ACP_CLIENT_STATE` from a surrounding harness
+# OVERRIDES that isolation and the case cannot work. Measured under `scripts/verify-run.sh`: the
+# bridge 404'd the seeded id (`ses_epilogue_probe`), the TUI parked on its welcome screen, and five
+# assertions failed with "the TUI never reached a session route" — while the same script passed
+# 12/12 run on its own. The run's map proved it: it ended up holding only the two sessions the
+# `empty` and `viewed-quiet` cases created, never a seeded one.
+#
+# Unset rather than "prefer the case's own": a value the caller exported is a decision this script
+# cannot honour, and silently ignoring it would be worse than saying so.
+unset OPENCODE_ACP_CLIENT_SESSION_MAP OPENCODE_ACP_CLIENT_STATE
+
 ART="$REPO/.artifacts/epilogue"
 mkdir -p "$ART"
 PASSED=0
@@ -88,6 +100,18 @@ seed_map() {
   local home="$1" dir="$2"
   shift 2
   mkdir -p "$home/.opencode-acp-client"
+  # ★ The TUI needs a config too, or it never reaches a session route.
+  #
+  # v2.4 opens a RELEASE HIGHLIGHTS screen once after an update (`highlights`, default on); this
+  # script hands the TUI a FRESH `HOME`, so that screen is always "first run" and the client waits
+  # on it instead of opening the session — every assertion then fails with "the TUI never reached a
+  # session route". `e2e-real-tui.sh` has written these two files for the same reason since v2.4;
+  # this script was missing them and only passed while the version in use had no such screen.
+  # Measured: with the private opencode 2.4.3 it failed all five checks; `e2e-real-tui.sh` in the
+  # same run passed.
+  mkdir -p "$home/.config/opencode"
+  printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$home/.config/opencode/cli.json"
+  printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$home/.config/opencode/tui.json"
   python3 - "$home/.opencode-acp-client/sessions.json" "$dir" "$@" <<'PY'
 import json, os, sys, time
 path, directory, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]

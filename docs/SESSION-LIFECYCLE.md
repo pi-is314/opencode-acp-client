@@ -426,7 +426,7 @@ the full prefetch = N agent processes.
 
 ### 7.2 Serialized loading: one transcript loads at a time, and every read gets its own
 
-The `/message` read path has one gate: **only one transcript load at a time**.
+The `/message` read path has one gate: **only one transcript load (`readLoad`) runs at a time**.
 
 - the visible tab's mount read arrives first (client source comment: the visible session's mount sync
   claims the connection slot first) → it gets the load;
