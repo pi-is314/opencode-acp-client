@@ -30,14 +30,25 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# ★ Windows gives paths in `C:/…` form, and Git bash reads that as a RELATIVE path: `mkdir -p
+# "C:/x"` creates `./C:/x` instead of `C:/x`, so the bin directory the wrappers go into never lands
+# on PATH and every command falls through to the global one. Measured: the first Windows private run
+# reported "oc-acp-client does not resolve at all" and `gemini/copilot/pi-acp` resolving to
+# `~/AppData/Roaming/npm`. `cygpath -u` is the conversion Git bash ships for exactly this.
+posix_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"
+  else printf '%s' "$1"; fi
+}
 SUITE="${1:-gate}"
-CACHE="${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}"
+CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
 WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
 WANT="${WANT//,/ }"
 GLOBAL_ONLY="qoder kimi agy"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
 KEEP="${OAC_VERIFY_KEEP:-0}"
-RUN="${OAC_VERIFY_RUN:-$CACHE/run-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$$}"
+RUN="$(posix_path "${OAC_VERIFY_RUN:-$CACHE/run-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$$}")"
+
 
 fail() { echo "✗ $*" >&2; FAILED=1; }
 die()  { echo "✗ $*" >&2; exit 1; }

@@ -33,7 +33,17 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CACHE="${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}"
+
+# ★ Windows gives paths in `C:/…` form, and Git bash reads that as a RELATIVE path: `mkdir -p
+# "C:/x"` creates `./C:/x` instead of `C:/x`, so the bin directory the wrappers go into never lands
+# on PATH and every command falls through to the global one. Measured: the first Windows private run
+# reported "oc-acp-client does not resolve at all" and `gemini/copilot/pi-acp` resolving to
+# `~/AppData/Roaming/npm`. `cygpath -u` is the conversion Git bash ships for exactly this.
+posix_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1" 2>/dev/null || printf '%s' "$1"
+  else printf '%s' "$1"; fi
+}
+CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
 NPM_CACHE="$CACHE/npm"
 REFRESH=0
 [ "${1:-}" = "--refresh" ] && REFRESH=1
@@ -58,6 +68,7 @@ WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
 # because that is how a person writes it in a shell, and a comma is what a script usually passes.
 WANT="${WANT//,/ }"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
+
 
 die() { echo "✗ $*" >&2; exit 1; }
 say() { echo "  $*"; }
