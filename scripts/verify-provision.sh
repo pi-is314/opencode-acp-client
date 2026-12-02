@@ -135,10 +135,23 @@ else
   # `--prefix` installs HERE, not globally; the npm *cache* is shared so a refresh is cheap.
   # Postinstall scripts run (npm's default, unlike pnpm's) — `@opencode/cli`'s is what copies the
   # ~200 MB binary in, and a skipped postinstall leaves a 229-byte shim that only fails when run.
-  if ! npm_config_cache="$NPM_CACHE" npm install --prefix "$PREFIX" --no-audit --no-fund \
-      --loglevel=error "${PKGS[@]}" >"$PREFIX/install.log" 2>&1; then
+  # ★ Retried twice: a ~250 MB download over a VM's NAT fails for network reasons, not for ours.
+  # Measured on the Windows VM: `npm error code ECONNRESET / network aborted` on the first attempt,
+  # and the same command succeeded on the next one. `--prefer-offline` makes the retry cheap — the
+  # packages that already arrived come from the npm cache.
+  installed_ok=0
+  for attempt in 1 2 3; do
+    if npm_config_cache="$NPM_CACHE" npm install --prefix "$PREFIX" --no-audit --no-fund \
+        --prefer-offline --loglevel=error "${PKGS[@]}" >"$PREFIX/install.log" 2>&1; then
+      installed_ok=1
+      break
+    fi
+    say "install attempt $attempt failed; retrying"
+    sleep 2
+  done
+  if [ "$installed_ok" = 0 ]; then
     tail -20 "$PREFIX/install.log" >&2
-    die "npm install failed (log: $PREFIX/install.log)"
+    die "npm install failed after 3 attempts (log: $PREFIX/install.log)"
   fi
   node -e '
     const { readFileSync, writeFileSync, readdirSync, statSync } = require("node:fs");
