@@ -260,6 +260,12 @@ snapshot() {
     '
     echo "## npm global packages (names + versions)"
     npm ls -g --depth=0 --parseable 2>/dev/null | sed 's|.*/||' | sort
+    # ★ Everything below is the user's LIVE state: `service.json`, `sessions.json`, `logs/` change
+    # whenever they use this tool, which is not this run touching anything. Recorded and reported,
+    # never part of the pass/fail comparison — a gate that fails because the owner opened a session
+    # while it ran is measuring the owner, not the code. Measured: exactly that happened, and it
+    # turned an all-green run into GATE=1.
+    echo "## informational: the user's live state (not compared)"
     echo "## the real state directory"
     ls -1 "$HOME/.opencode-acp-client" 2>/dev/null | sort
     echo "## its records"
@@ -300,8 +306,19 @@ ELAPSED=$(( $(date +%s) - START ))
 # ── promise 2, checked ──────────────────────────────────────────────────────
 echo "▸ global snapshot (after)"
 snapshot "$RUN/global-after.txt"
-if diff -u "$RUN/global-before.txt" "$RUN/global-after.txt" > "$RUN/global-diff.txt" 2>&1; then
+# The hard promise: the installation this person uses (binaries + global packages).
+sed '/^## informational: /,$d' "$RUN/global-before.txt" > "$RUN/global-hard-before.txt"
+sed '/^## informational: /,$d' "$RUN/global-after.txt" > "$RUN/global-hard-after.txt"
+# The soft part: their live session/service state. Printed when it moved, never fatal.
+diff -u <(sed -n '/^## informational: /,$p' "$RUN/global-before.txt") \
+        <(sed -n '/^## informational: /,$p' "$RUN/global-after.txt") > "$RUN/global-live-diff.txt" 2>&1 \
+  && rm -f "$RUN/global-live-diff.txt"
+if diff -u "$RUN/global-hard-before.txt" "$RUN/global-hard-after.txt" > "$RUN/global-diff.txt" 2>&1; then
   ok "the global installation is byte-identical before and after"
+  if [ -f "$RUN/global-live-diff.txt" ]; then
+    say "note: your live state moved during the run (expected if you used the tool); not a failure"
+    sed 's/^/    /' "$RUN/global-live-diff.txt" | head -12
+  fi
 elif [ "${OAC_VERIFY_GLOBAL_MAY_CHANGE:-0}" = 1 ]; then
   # ★ An escape hatch that has to be asked for by name.
   #
