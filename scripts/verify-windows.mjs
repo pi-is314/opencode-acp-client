@@ -167,6 +167,19 @@ must('e2e: protocol (ready line → session → turn → catalog → model → i
   join('scripts', 'e2e-protocol.mjs'),
 ]);
 
+// ★ The web UI is a real surface a person uses, and it was NOT in this gate — so "the web UI works
+// on Windows" rested on a manual run, and the manual run said 8 of 11 for months because the VM had
+// opencode **v1** installed (no web bundle). Measured 2026-12-02 with the private opencode 2.4.1:
+// **15 passed, 0 failed**. The script SKIPs (exit 0) when the binary or a browser is missing and
+// says which, so adding it here cannot turn a machine without Chrome into a red gate.
+//
+// ★ It needs the EXECUTABLE image, not npm's `.bin/opencode` (a POSIX shell script) — the script now
+// resolves `@opencode/cli/bin/opencode.exe` itself. Here the pointer comes from the harness when it
+// provisioned one, so the step tests the same version as the rest of the run.
+must('e2e: web UI (headless Chrome over CDP; the page, not the log)', 'node', [
+  join('scripts', 'e2e-web.mjs'),
+]);
+
 if (process.env.VERIFY_SKIP_TODO === '1') {
   process.stdout.write('\n! e2e: todo SKIPPED (VERIFY_SKIP_TODO=1)\n');
 } else {

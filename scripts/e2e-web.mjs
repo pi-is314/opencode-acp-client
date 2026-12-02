@@ -22,7 +22,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const ENTRY = join(ROOT, 'dist', 'index.js');
@@ -118,9 +118,33 @@ function freePort() {
   });
 }
 
+/**
+ * The image Windows can actually execute, given a launcher path.
+ *
+ * ★ Measured on the VM: `node_modules/.bin/opencode` in an npm install is a **POSIX shell script**
+ * and `opencode.cmd` is a cmd.exe script — neither is an executable image, and `spawn` without a
+ * shell answers `ENOENT` for both even though the file is right there. The real binary sits in the
+ * package (`@opencode/cli/bin/opencode.exe`). Resolving it here is what lets this script run inside
+ * the private toolchain, whose `OPENCODE_BIN` is a wrapper by design (a wrapper is how the harness
+ * proves which binary a run used).
+ */
+function nativeBinary(candidate) {
+  if (process.platform !== 'win32' || !candidate) return candidate;
+  if (/\.exe$/i.test(candidate)) return candidate;
+  const dir = dirname(candidate);
+  for (const guess of [
+    join(dir, '..', '@opencode', 'cli', 'bin', 'opencode.exe'), // <prefix>/node_modules/.bin/opencode
+    join(dir, 'opencode.exe'),                                   // a directory holding only the shim
+    join(dir, '..', 'opencode', 'bin', 'opencode.exe'),          // ~/.opencode/bin layout
+  ]) {
+    if (existsSync(guess)) return guess;
+  }
+  return candidate;
+}
+
 function opencodeBinary() {
   const fromEnv = process.env.OPENCODE_BIN;
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  if (fromEnv && existsSync(fromEnv)) return nativeBinary(fromEnv);
   // ★ `which` is not a Windows command, and there the launcher is `opencode.cmd` — a wrapper Node
   // cannot spawn without a shell (ENOENT, measured). So ask the platform with a tool it has, and
   // accept what a package manager actually installs.
@@ -134,7 +158,7 @@ function opencodeBinary() {
         .map((line) => line.trim())
         .filter((line) => line.length > 0);
       const found = hits.find((line) => /\.(cmd|bat|exe)$/i.test(line)) ?? hits[0];
-      if (found && existsSync(found)) return found;
+      if (found && existsSync(found)) return nativeBinary(found);
     } catch {
       /* fall through */
     }
