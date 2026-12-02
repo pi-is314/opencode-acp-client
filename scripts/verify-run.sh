@@ -129,6 +129,13 @@ done
 # ── the environment a run gets ──────────────────────────────────────────────
 export PATH="$RUN/bin:$PATH"
 export OPENCODE_BIN="$RUN/bin/opencode"
+# ★ Several suites read `OC`, not `OPENCODE_BIN` (`e2e-real-tui.sh` and `e2e-epilogue.sh` default to
+# `$HOME/.opencode/bin/opencode`). Measured on the Linux gate: the isolation check said
+# "✓ opencode → the provisioned binary" while every TUI pane was headed
+# `tui: /home/…/.opencode/bin/opencode (v2.4.2)` — the GLOBAL binary, one minor version behind the
+# private one. `OC` is the suites' documented override, so a private run must set it too; otherwise
+# the run proves things about an installation it claims not to use.
+export OC="$RUN/bin/opencode"
 export OPENCODE_ACP_CLIENT_STATE="$RUN/state"
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$RUN/state/sessions.json"
 export XDG_STATE_HOME="$RUN/xdg/state"
