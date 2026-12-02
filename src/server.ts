@@ -2730,9 +2730,34 @@ export class BridgeServer {
         // deadline has to be enforced from out here — otherwise a command that
         // is not an ACP agent (it starts, then waits on stdin forever) would
         // hold up the ready line and the TUI for two full minutes.
-        await Promise.race([this.ensureAgent(record), delay(remaining)]);
+        // ★ `ensureAgent` resolving means the handshake ANSWERED (`session/new`, or
+        // load/resume). ACP puts the complete config state in that response and only reports later
+        // changes through `config_option_update`, so once it has answered with no options the
+        // catalog is empty for good — waiting out the deadline cannot learn anything more.
+        //
+        // Measured (fake agent, no config options): handshake done at 601 ms, the warning fired at
+        // 12 585 ms and the TUI launched at 12 709 ms — 11.7 s spent polling a settled question, in
+        // front of a blank terminal. With this early exit the same run launches at 905 ms. A hung
+        // non-ACP command still hits the deadline (12 694 ms), which is what it is for.
+        const answered = await Promise.race([
+          this.ensureAgent(record).then(() => true),
+          delay(remaining).then(() => false),
+        ]);
         lastError = undefined;
         failures = 0;
+        if (answered && !this.agentConfigReady) {
+          // A short grace for an agent that pushes `config_option_update` immediately after its
+          // reply — not required by the spec, but cheap to allow, and it keeps a picker that would
+          // otherwise appear 300 ms after we gave up.
+          await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+          if (!this.agentConfigReady) {
+            this.log(
+              '[bridge] the agent answered session/new with no config options; not waiting for a catalog',
+            );
+            this.adoptCatalogModels();
+            return;
+          }
+        }
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
         failures += 1;
