@@ -246,9 +246,9 @@ snapshot() {
         join(home, ".kimi-code", "bin", "kimi"),
       ]) {
         if (!existsSync(p)) continue;
-        // A SYMLINK is described by where it points, never by its target's mtime: the install is a
+        // A SYMLINK is described by where it points, never by the mtime of its target: the install is a
         // link into this checkout, so every `pnpm build` gives the target a new mtime — which is
-        // not the harness touching anybody's installation (measured: that false positive failed a
+        // not the harness touching the user installation (measured: that false positive failed a
         // whole gate run).
         const s = lstatSync(p);
         if (s.isSymbolicLink()) {
