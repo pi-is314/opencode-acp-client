@@ -191,7 +191,19 @@ class Cdp {
       this.#pending.set(id, (result) => {
         clearTimeout(timer);
         if (result?.exceptionDetails) {
-          reject(new Error(result.exceptionDetails.exception?.description ?? 'evaluation threw'));
+          // ★ Include WHERE in the injected script it failed. A page-context SyntaxError names no
+          // line of the outer file, and one of these cost a whole run to find: a `\n` written as a
+          // real newline inside a string literal is invisible in the harness source.
+          const line = result.exceptionDetails.lineNumber;
+          const snippet =
+            typeof line === 'number'
+              ? String(body).split('\n').slice(Math.max(0, line - 2), line + 2).join('\n')
+              : '';
+          reject(
+            new Error(
+              `${result.exceptionDetails.exception?.description ?? 'evaluation threw'}${snippet ? `\n  at page line ${line}:\n${snippet}` : ''}`,
+            ),
+          );
           return;
         }
         resolve(result?.result?.value);
@@ -304,7 +316,7 @@ const ADD_SERVER = (url) => `
   }
   await sleep(1500);
   if (!added) {
-    const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
+    const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
     return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows);
   }
   return 'added';
@@ -619,7 +631,7 @@ async function main() {
     const shownRows = await cdp
       .eval(`
         return [...document.querySelectorAll('[data-home-row]')]
-          .map((r) => (r.innerText || '').trim().split('\n')[0])
+          .map((r) => (r.innerText || '').trim().split('\\n')[0])
           .filter((row) => row.includes('127.0.0.1:'));
       `)
       .catch(() => []);
@@ -637,7 +649,7 @@ async function main() {
       const left = await cdp
         .eval(`
           return new Promise((resolve) => setTimeout(() => {
-            const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
+            const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
             resolve(rows);
           }, 2000));
         `)
