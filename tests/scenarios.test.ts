@@ -837,6 +837,38 @@ function parseSseEvents(stream: string): Array<{ type: string; data: Record<stri
     .map((line) => JSON.parse(line.slice(6)) as { type: string; data: Record<string, unknown> });
 }
 
+async function activeSessions(url: string): Promise<Record<string, unknown>> {
+  return ((await (await fetch(`${url}/api/session/active`)).json()) as {
+    data: Record<string, unknown>;
+  }).data;
+}
+
+async function interruptHeldTurn(
+  url: string,
+  session: string,
+  waitExtra?: () => Promise<boolean>,
+): Promise<Array<{ type: string; data: Record<string, unknown> }>> {
+  const stream = await sseDuring(url, async () => {
+    await fetch(`${url}/api/session/${session}/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'HOLD_ME' }),
+    });
+    expect(
+      await waitForCondition(async () => {
+        if ((await activeSessions(url))[session] === undefined) return false;
+        return waitExtra ? waitExtra() : true;
+      }, 10_000),
+    ).toBe(true);
+
+    const interrupt = await fetch(`${url}/api/session/${session}/interrupt`, { method: 'POST' });
+    expect(interrupt.status).toBe(200);
+    expect(await interrupt.json()).toEqual({ interrupted: true });
+    expect(await waitForCondition(async () => (await activeSessions(url))[session] === undefined, 10_000)).toBe(true);
+  });
+  return parseSseEvents(stream);
+}
+
 describe('an agent that reports usage only in the prompt result', () => {
   it('feeds per-turn tokens on session.step.ended and accumulates cumulative totals on session.usage.updated and GET /api/session/:id', async () => {
     // opencode's `PromptResponse.usage` is where it reports tokens; it never sends a
@@ -889,10 +921,6 @@ describe('an agent that reports usage only in the prompt result', () => {
       FAKE_ACP_REPLY: 'usage-ok',
     });
     const session = await createSession(url);
-    const active = async (): Promise<Record<string, unknown>> =>
-      ((await (await fetch(`${url}/api/session/active`)).json()) as {
-        data: Record<string, unknown>;
-      }).data;
 
     // Turn 1: establishes PromptResponse.usage on this session.
     const stream1 = await sseDuring(url, () => runTurn(url, session, 'turn-1'));
@@ -906,31 +934,12 @@ describe('an agent that reports usage only in the prompt result', () => {
 
     // Turn 2: emits mid-turn usage_update (337_161 / 1_048_576), then is interrupted
     // before PromptResponse.usage arrives.
-    const stream2 = await sseDuring(url, async () => {
-      await fetch(`${url}/api/session/${session}/prompt`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'HOLD_ME' }),
-      });
-      // Wait until the bridge has applied both active turn state and usage_update.
-      expect(
-        await waitForCondition(async () => {
-          const isActive = (await active())[session] !== undefined;
-          if (!isActive) return false;
-          const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
-            data: Array<{ limit?: { context?: number } }>;
-          };
-          return catalog.data.some((m) => m.limit?.context === 1_048_576);
-        }, 10_000),
-      ).toBe(true);
-
-      const interrupt = await fetch(`${url}/api/session/${session}/interrupt`, { method: 'POST' });
-      expect(interrupt.status).toBe(200);
-      expect(await interrupt.json()).toEqual({ interrupted: true });
-      expect(await waitForCondition(async () => (await active())[session] === undefined, 10_000)).toBe(true);
+    const events2 = await interruptHeldTurn(url, session, async () => {
+      const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+        data: Array<{ limit?: { context?: number } }>;
+      };
+      return catalog.data.some((m) => m.limit?.context === 1_048_576);
     });
-
-    const events2 = parseSseEvents(stream2);
     expect(events2.some((event) => event.type === 'session.execution.interrupted')).toBe(true);
     const step2 = events2.find((event) => event.type === 'session.step.ended')!;
     expect(step2['data']['tokens']).toEqual({
@@ -1018,6 +1027,32 @@ describe('an agent that reports usage', () => {
       data: Array<{ limit?: { context?: number } }>;
     };
     expect(catalog.data[0]?.limit?.context).toBe(200000);
+  });
+
+  it('preserves context tokens on session.step.ended when a pure usage_update session is interrupted on Turn 2', async () => {
+    const url = await start('usage', { FAKE_ACP_HOLD_ON: 'HOLD_ME' });
+    const session = await createSession(url);
+
+    // Turn 1: completes normally with usage_update (50_000 / 200_000) and no PromptResponse.usage.
+    const stream1 = await sseDuring(url, () => runTurn(url, session, 'turn-1'));
+    const step1 = parseSseEvents(stream1).find((event) => event.type === 'session.step.ended')!;
+    expect(step1['data']['tokens']).toEqual({
+      input: 50_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+
+    // Turn 2: interrupted before finishing; sidebar context meter relies on keeping lastContextTokens.
+    const events2 = await interruptHeldTurn(url, session);
+    expect(events2.some((event) => event.type === 'session.execution.interrupted')).toBe(true);
+    const step2 = events2.find((event) => event.type === 'session.step.ended')!;
+    expect(step2['data']['tokens']).toEqual({
+      input: 50_000,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
   });
 });
 

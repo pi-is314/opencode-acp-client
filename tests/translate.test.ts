@@ -1169,26 +1169,193 @@ describe('prompt usage accounting', () => {
     });
   });
 
-  it('keeps usage_update context fallback on session.step.ended for pure usage_update agents on normal turns', () => {
+  it('keeps usage_update context fallback on session.step.ended for pure usage_update agents on normal and subsequent interrupted turns', () => {
     const { translator, record, events } = harness();
 
+    // Turn 1 completes normally without PromptResponse.usage -> learns 'context' dialect.
     translator.beginTurn(record);
     translator.apply(record, {
       sessionUpdate: 'usage_update',
-      used: 26_921,
-      size: 1_048_576,
+      used: 17_801,
+      size: 1_000_000,
       cost: { amount: 0.05, currency: 'USD' },
     });
     translator.endTurn(record);
 
-    const step = events.find((e) => e.type === 'session.step.ended');
-    expect((step?.data as { tokens?: unknown; cost?: number })?.tokens).toEqual({
-      input: 26_921,
+    // Turn 2 receives an updated context snapshot and is interrupted -> preserves context meter.
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 17_802,
+      size: 1_000_000,
+      cost: { amount: 0.05, currency: 'USD' },
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    // Turn 3 is interrupted before any new usage_update -> still retains lastContextTokens.
+    translator.beginTurn(record);
+    translator.endTurn(record, { interrupted: true });
+
+    const steps = events.filter((e) => e.type === 'session.step.ended');
+    expect(steps).toHaveLength(3);
+    expect((steps[0]?.data as { tokens?: unknown; cost?: number })?.tokens).toEqual({
+      input: 17_801,
       output: 0,
       reasoning: 0,
       cache: { read: 0, write: 0 },
     });
-    expect((step?.data as { cost?: number })?.cost).toBe(0.05);
+    expect((steps[0]?.data as { cost?: number })?.cost).toBe(0.05);
+    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 17_802,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 17_802,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
+  it('does not lock context dialect on an errored Turn 1 and upgrades to prompt dialect once PromptResponse.usage arrives', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1 errors after a mid-turn usage_update -> emits step.failed, dialect stays unknown.
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 120_000,
+      size: 1_048_576,
+    });
+    translator.endTurn(record, { error: 'backend timeout' });
+
+    // Turn 2 is interrupted after another mid-turn usage_update -> still unknown, so zeroed.
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 125_000,
+      size: 1_048_576,
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    // Turn 3 delivers PromptResponse.usage -> upgrades to 'prompt' dialect; Turn 4 cancel zeroes.
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 1_000,
+      outputTokens: 50,
+      thoughtTokens: 5,
+      cachedReadTokens: 200,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 130_000,
+      size: 1_048_576,
+    });
+    translator.endTurn(record, { interrupted: true });
+
+    const steps = events.filter((e) => e.type === 'session.step.ended');
+    expect(steps).toHaveLength(3);
+    expect((steps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect((steps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 1_000,
+      output: 50,
+      reasoning: 5,
+      cache: { read: 200, write: 0 },
+    });
+    expect((steps[2]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
+  it('marks prompt dialect when PromptResponse.usage has all-zero numeric fields, and avoids learning context from a stale snapshot', () => {
+    // Case 1: all-zero PromptResponse.usage on Turn 1 after a mid-turn usage_update
+    // must mark the session as 'prompt' so a later cancel emits zeroed tokens.
+    const first = harness();
+    first.translator.beginTurn(first.record);
+    first.translator.apply(first.record, {
+      sessionUpdate: 'usage_update',
+      used: 50_000,
+      size: 1_048_576,
+    });
+    first.translator.recordPromptUsage(first.record, {
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+    });
+    first.translator.endTurn(first.record);
+
+    first.translator.beginTurn(first.record);
+    first.translator.apply(first.record, {
+      sessionUpdate: 'usage_update',
+      used: 60_000,
+      size: 1_048_576,
+    });
+    first.translator.endTurn(first.record, { interrupted: true });
+
+    const firstSteps = first.events.filter((e) => e.type === 'session.step.ended');
+    expect(firstSteps).toHaveLength(2);
+    expect((firstSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+    expect((firstSteps[1]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+
+    // Case 2: Turn 1 interrupted after usage_update leaves lastContextTokens populated;
+    // Turn 2 settling cleanly with NO usage_update in Turn 2 must NOT learn 'context'
+    // or replay Turn 1's stale snapshot.
+    const second = harness();
+    second.translator.beginTurn(second.record);
+    second.translator.apply(second.record, {
+      sessionUpdate: 'usage_update',
+      used: 90_000,
+      size: 1_048_576,
+    });
+    second.translator.endTurn(second.record, { interrupted: true });
+
+    second.translator.beginTurn(second.record);
+    second.translator.endTurn(second.record);
+
+    second.translator.beginTurn(second.record);
+    second.translator.apply(second.record, {
+      sessionUpdate: 'usage_update',
+      used: 95_000,
+      size: 1_048_576,
+    });
+    second.translator.endTurn(second.record, { interrupted: true });
+
+    const secondSteps = second.events.filter((e) => e.type === 'session.step.ended');
+    expect(secondSteps).toHaveLength(3);
+    for (const step of secondSteps) {
+      expect((step.data as { tokens?: unknown })?.tokens).toEqual({
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      });
+    }
   });
 });
 
