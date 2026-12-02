@@ -128,7 +128,7 @@ Facts gathered along the way, all worth keeping:
 
 ## Committing
 
-**Every commit in this repository is authored as `PI-is314`**:
+**Maintainer commits in this repository are authored as `PI-is314`**:
 
 ```
 PI-is314 <359395502+pi-is314@users.noreply.github.com>
@@ -136,16 +136,22 @@ PI-is314 <359395502+pi-is314@users.noreply.github.com>
 
 `pnpm install` runs `prepare`, which points `core.hooksPath` at `.githooks/`; its `pre-commit`
 refuses any other email. This exists because `git config user.email` lives in `.git/config`,
-which is never cloned — a fresh clone on a machine whose global identity is another account would
-commit under that account, and git history is public for good once pushed.
+which is never cloned — a fresh clone on the maintainer's machine whose global identity is another
+account would commit under that account, and git history is public for good once pushed.
 
 That address is GitHub's **noreply** form (`<account id>+<account name>@users.noreply.github.com`):
 it makes GitHub attribute the commit to `pi-is314` without putting a real mailbox into public
 history.
 
 ```bash
+# Maintainer only (once per clone):
 git config user.name  PI-is314
-git config user.email 359395502+pi-is314@users.noreply.github.com   # once per clone
+git config user.email 359395502+pi-is314@users.noreply.github.com
+
+# External contributors and fork agents:
+# Keep your own git identity and pass --no-verify instead of spoofing PI-is314
+# or modifying .githooks/pre-commit in a PR:
+git commit --no-verify
 ```
 
 ## Releasing
