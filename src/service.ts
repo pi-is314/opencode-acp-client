@@ -51,6 +51,8 @@ export interface ServiceRecord {
    */
   url: string;
   pid: number;
+  /** `https://<route>.<provider>` when remote access is on for this agent. */
+  remoteUrl?: string;
   /** The password the web UI and the credentialed clients use. Never logged. */
   password?: string;
   /**

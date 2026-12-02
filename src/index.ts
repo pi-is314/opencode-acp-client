@@ -40,6 +40,7 @@ import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregis
 import { findService, serviceDir } from './service.js';
 import { agentBindingKey, agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
+import { readServiceConfig } from './service-config.js';
 import {
   countSessions,
   DEFAULT_PAGE,
@@ -159,6 +160,8 @@ interface ParsedArgs {
   serverUrl?: string;
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
+  /** `pair --remote`: print the tunnel address instead of the local one. */
+  pairRemote?: boolean;
   /** `pair --url <base>`: build the links against this origin instead of the server's own. */
   pairUrl?: string;
   /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
@@ -512,6 +515,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let serviceMode = false;
   /** `pair --url <base>`. */
   let pairUrl: string | undefined;
+  let pairRemote = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
@@ -850,6 +854,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     //   `-y` need a tunnel service this project has no counterpart for, so they are refused BY NAME
     //   with the reason rather than swallowed — a flag that silently does nothing is worse than one
     //   that says it cannot.
+    if (bridgeCommand === 'pair' && arg === '--remote') {
+      pairRemote = true;
+      continue;
+    }
     if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
       pairUrl = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
       continue;
@@ -1098,6 +1106,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     stdinLease,
     serviceMode,
     pairUrl,
+    pairRemote,
     serverUrl,
     serveCommand,
     standalone,
@@ -2082,6 +2091,9 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
     process.stdout.write(
       `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
     );
+    // ★ The public address goes BELOW the local one: `service status | head -1` keeps behaving
+    // exactly like opencode's, and the remote line only appears when remote access is on.
+    if (endpoint.remoteUrl) process.stdout.write(`    remote: ${endpoint.remoteUrl}\n`);
   }
   // ★ Then the one child that has no agent name: the shared web-UI helper.
   //
@@ -2144,10 +2156,18 @@ function readSupervisedEndpoints(): Array<{
   host: string;
   port: number;
   directory: string;
+  remoteUrl?: string;
 }> {
   const directory = join(serviceDir(), 'agents');
   if (!existsSync(directory)) return [];
-  const rows: Array<{ agent: string; pid: number; host: string; port: number; directory: string }> = [];
+  const rows: Array<{
+    agent: string;
+    pid: number;
+    host: string;
+    port: number;
+    directory: string;
+    remoteUrl?: string;
+  }> = [];
   for (const name of readdirSync(directory)) {
     if (!name.endsWith('.json')) continue;
     try {
@@ -2157,12 +2177,14 @@ function readSupervisedEndpoints(): Array<{
         host?: string;
         port?: number;
         directory?: string;
+        remoteUrl?: string;
       };
       if (!record.agent || typeof record.pid !== 'number' || !isAlive(record.pid)) continue;
       rows.push({
         agent: record.agent,
         pid: record.pid,
         host: record.host ?? '127.0.0.1',
+        ...(record.remoteUrl ? { remoteUrl: record.remoteUrl } : {}),
         port: record.port ?? 0,
         directory: record.directory ?? '',
       });
@@ -2207,6 +2229,10 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   //   the one the server bound to": a reverse proxy, a tunnel, or another machine's view of this
   //   host. The path and the token are ours; only the origin changes.
   const base = args.pairUrl ? args.pairUrl.replace(/\/+$/, '') : undefined;
+  // ★ `pair --remote` answers the tunnel address. It is not `--url`'s job: this address is derived
+  // (salt + agent), not typed, and it only exists when `service set remote true` ran.
+  const remote = readServiceConfig().remote;
+  const remoteOn = remote !== undefined && remote !== false;
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
     const endpointPath = join(serviceDir(), 'agents');
@@ -2219,7 +2245,8 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
           port?: number;
         };
         if (endpoint.agent !== agent || !endpoint.port) continue;
-        const origin = base ?? `http://${endpoint.host}:${endpoint.port}`;
+        const tunnel = remoteOn && args.pairRemote ? (readSupervisedEndpoints().find((e) => e.agent === agent)?.remoteUrl ?? undefined) : undefined;
+        const origin = base ?? tunnel ?? `http://${endpoint.host}:${endpoint.port}`;
         process.stdout.write(`    ${agent}: ${origin}/?auth_token=${token}\n`);
       } catch {
         /* a half-written record is not worth failing the whole command for */
@@ -2263,6 +2290,9 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     ...(serviceConfig.port !== undefined ? { agentPort: serviceConfig.port } : {}),
     ...(serviceConfig.env ? { agentEnv: serviceConfig.env } : {}),
     ...(serviceConfig.cors ? { cors: serviceConfig.cors } : {}),
+    ...(typeof serviceConfig.remote === 'object' && serviceConfig.remote?.salt
+      ? { remoteSalt: serviceConfig.remote.salt }
+      : {}),
     version: PACKAGE_VERSION,
     // It is spawned detached with `stdio: 'ignore'`, so without this nothing it says survives.
     logFile: defaultLogPath(),
@@ -2802,6 +2832,29 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
     './service-config.js'
   );
   if (invocation.action === 'set') {
+    if (invocation.key === 'remote') {
+      const { ensureTunnel, newSalt } = await import('./remote.js');
+      const { readServiceConfig: read } = await import('./service-config.js');
+      if (invocation.value === 'false') {
+        // Forgetting the address is deliberate: enabling again issues a new unguessable one.
+        const { unsetServiceConfig } = await import('./service-config.js');
+        unsetServiceConfig('remote');
+        process.stderr.write('  remote access off; the address is forgotten\n');
+        return;
+      }
+      if (invocation.value !== 'true') {
+        throw new Error(`\`service set remote\` takes true or false, not "${invocation.value}"`);
+      }
+      process.stderr.write('  setting up remote access; this can take a minute...\n');
+      const hostname = await ensureTunnel((stage) => process.stderr.write(`  ${stage}\n`));
+      const { patchServiceConfig } = await import('./service-config.js');
+      const existing = read().remote;
+      const salt = (typeof existing === 'object' && existing?.salt) || newSalt();
+      patchServiceConfig({ remote: { salt } });
+      process.stdout.write(`  ${hostname}\n`);
+      process.stderr.write('  restart the service to attach it: `oc-acp-client service restart`\n');
+      return;
+    }
     if (invocation.key === 'env') {
       // The variable NAME is the second word; `value` holds it from the recogniser above.
       setServiceConfig('env', invocation.name, {

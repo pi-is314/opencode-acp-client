@@ -38,7 +38,13 @@ export interface ServiceConfigInfo {
    * provider assigns lives beside it (`{route}`), generated and never typed, exactly as opencode
    * stores it.
    */
-  remote?: boolean | { route?: string };
+  /**
+   * Remote access through a tunnel provider.
+   *
+   * `{salt}` makes the per-agent route stable across restarts (see `src/remote.ts`); a legacy
+   * `true` is read as "on" and upgraded the next time it is written.
+   */
+  remote?: boolean | { salt?: string; route?: string };
 }
 
 export function serviceConfigDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -122,14 +128,6 @@ export function setServiceConfig(
   // `disabled` would have to change whether the launcher may auto-start a service — accepting either
   // and doing nothing with it is the "silent no-op" this repo treats as a bug, and the user would
   // only find out when the thing they asked for did not happen.
-  if (typed === 'remote') {
-    fail(
-      '`remote` needs a tunnel provider, which this build does not ship.\n' +
-        '  Reach the page another way: `oc-acp-client serve --hostname 0.0.0.0 --port N --web-password …`,\n' +
-        '  an SSH forward (`ssh -N -L N:127.0.0.1:<agent port> <host>`), or your own proxy with `pair --url`.\n' +
-        '  See docs/UPSTREAM-DELTAS.md and docs/WEB-UI.md §3.5.',
-    );
-  }
   if (typed === 'disabled') {
     fail(
       '`disabled` is not implemented: this build has no "do not auto-start the service" switch.\n' +
@@ -149,6 +147,13 @@ export function setServiceConfig(
     (config as Record<string, unknown>)[typed] = coerce(typed, given);
   }
   writeServiceConfig(config, options.env);
+  return config;
+}
+
+/** Merge a partial update into the configuration and write it (used for `remote`'s salt). */
+export function patchServiceConfig(patch: Partial<ServiceConfigInfo>, env: NodeJS.ProcessEnv = process.env): ServiceConfigInfo {
+  const config = { ...readServiceConfig(env), ...patch } as ServiceConfigInfo;
+  writeServiceConfig(config, env);
   return config;
 }
 

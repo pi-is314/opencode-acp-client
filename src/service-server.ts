@@ -53,6 +53,11 @@ export interface ServiceOptions {
   readonly agentEnv?: Record<string, string>;
   /** CORS origins for the agent bridges (`service set cors a,b`). */
   readonly cors?: string[];
+  /**
+   * The salt remote routes are derived from (`service set remote true`). Present = remote access is
+   * on; the routes themselves are `routeFor(salt, agent)` so they survive a restart.
+   */
+  readonly remoteSalt?: string;
   readonly version: string;
   /**
    * ★ The version to answer `/api/info` with — the OPENCODE binary's, not this package's.
@@ -333,6 +338,67 @@ export class Service {
     return { host: this.options.host, port };
   }
 
+  /** The tunnel this service owns, or undefined when remote access is off. */
+  #tunnel: { setRoutes(routes: Record<string, string>): Promise<void>; close(): Promise<void>; hostname: string } | undefined;
+
+  /**
+   * Give one agent a public route.
+   *
+   * ★ Routes are derived from a stored salt (`routeFor`), so the address survives a restart — a
+   * link handed out yesterday still works today. A failure here is logged and swallowed: remote
+   * access being down must never stop the local bridge from serving.
+   */
+  async #publishRemote(agent: string, port: number, endpointFile: string): Promise<void> {
+    const salt = this.options.remoteSalt;
+    if (!salt) return;
+    const { openTunnel, remoteUrl, routeFor } = await import('./remote.js');
+    const routes = this.#remoteRoutes ?? new Map<string, { route: string; port: number }>();
+    routes.set(agent, { route: routeFor(salt, agent), port });
+    this.#remoteRoutes = routes;
+    const table: Record<string, string> = {};
+    for (const [, entry] of routes) table[entry.route] = `127.0.0.1:${entry.port}`;
+    try {
+      if (!this.#tunnel) {
+        this.#tunnel = await openTunnel(table, {
+          onLog: (line) => this.log(line),
+        });
+      } else {
+        await this.#tunnel.setRoutes(table);
+      }
+      const url = remoteUrl(routeFor(salt, agent), this.#tunnel.hostname);
+      this.#remoteUrls.set(agent, url);
+      this.log(`[remote] ${agent} is reachable at ${url}`);
+      this.#writeEndpoint(endpointFile, { remoteUrl: url });
+    } catch (error) {
+      this.log(`[remote] could not attach the tunnel for ${agent}: ${String(error)} (local access is unaffected)`);
+    }
+  }
+
+  #remoteRoutes?: Map<string, { route: string; port: number }>;
+  #remoteUrls = new Map<string, string>();
+
+  /** Where each agent's remote URL lives, for `service status` and `pair --remote`. */
+  remoteUrls(): Record<string, string> {
+    return Object.fromEntries(this.#remoteUrls);
+  }
+
+  async #writeEndpoint(endpointFile: string, patch: { remoteUrl: string }): Promise<void> {
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    try {
+      const record = JSON.parse(readFileSync(endpointFile, 'utf8')) as Record<string, unknown>;
+      writeFileSync(endpointFile, `${JSON.stringify({ ...record, ...patch }, null, 2)}\n`);
+    } catch {
+      /* the record is a convenience; a miss must not fail the bridge */
+    }
+  }
+
+  /** Close the tunnel on shutdown; a tunnel outliving the service would forward to a dead port. */
+  async closeRemoteTunnel(): Promise<void> {
+    await this.#tunnel?.close().catch(() => {});
+    this.#tunnel = undefined;
+    this.#remoteUrls.clear();
+  }
+
   async #handle(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
     const url = new URL(request.url ?? '/', 'http://placeholder');
     const answer = (data: unknown, status = 200): void => {
@@ -497,6 +563,9 @@ export class Service {
     endpoint.pid = process.pid;
     try {
       await bridge.listen();
+      // ★ Remote access, per agent: one tunnel, one route per agent, forwarding to the bridge's
+      // loopback port. Adding a route later re-attaches through `setRoutes`.
+      await this.#publishRemote(identity.name, port, endpointFile);
     } catch (error) {
       throw new Error(
         `the bridge for ${identity.name} could not listen on port ${port}: ${String(error)}`,

@@ -48,8 +48,8 @@ describe('the service configuration', () => {
   it('refuses a value of the wrong shape instead of storing it', () => {
     const e = env();
     expect(() => setServiceConfig('port', 'http', { env: e })).toThrow(/1-65535/);
-    // Refused, with a reason the reader can act on — never stored and silently ignored.
-    expect(() => setServiceConfig('remote', 'true', { env: e })).toThrow(/tunnel provider/);
+    // `disabled` is still refused with a reason the reader can act on — never stored and silently
+    // ignored. (`remote` graduated: it stores `true`, and `service set remote true` adds the salt.)
     expect(() => setServiceConfig('disabled', 'true', { env: e })).toThrow(/not implemented/);
     expect(() => setServiceConfig('nonsense', 'x', { env: e })).toThrow(/unknown service setting/);
     expect(() => setServiceConfig('env', 'FOO', { env: e })).toThrow(/--env-value/);

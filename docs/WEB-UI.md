@@ -113,7 +113,11 @@ Three ways, in the order this project recommends them:
 from `service set password …`; it is the persistent form of option 3, and it is what makes "survives a
 restart" and "reachable from the LAN" true at the same time.
 
-**Not implemented:** opencode's `pair --remote` tunnel.
+4. **The provider tunnel** (`service set remote true`, then `service restart`): the service dials out and
+   the provider forwards to the agent's loopback port, so nothing has to be reachable and no certificate is
+   issued here. `service status` prints the address under its agent and `pair --remote` prints the tokenised
+   link. ★ Treat that URL as a password: the tunnel terminates in our own process, so a tunneled request
+   arrives as loopback and never meets the password rule — the random route is the only secret.
 
 ## 4. The conflicts, settled
 
