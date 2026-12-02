@@ -61,6 +61,22 @@ OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-latest}"
 # three are therefore OFF by default and can be opted into with `OAC_VERIFY_ALLOW_GLOBAL=1`, which
 # uses the CLI you already have and says so in the report.
 PRIVATE_AGENTS="claude codex qwen dsh gemini copilot pi"
+# ★ Three agents ship a self-updating installer instead of an npm package. Each one publishes a
+# relocation flag, so they are private too — measured from the installers' own `--help` (fetched
+# 2026-12-02) and from what is on this machine:
+#
+#   kimi   https://code.kimi.com/kimi-code/install.sh   KIMI_INSTALL_DIR=<dir>
+#   agy    https://antigravity.google/cli/install.sh    --dir <dir>
+#   qoder  https://qoder.cn/install                     (forwards "$@" to its own `install`, and
+#                                                        writes under $HOME → both are redirected)
+#
+# They are OFF by default (`OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder` turns them on) because the
+# first provision downloads another ~600 MB, and because an installer that decides to write outside
+# its flag would be the one thing this harness exists to prevent — the snapshot check catches it.
+INSTALLER_AGENTS="kimi agy qoder"
+WANT_INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
+# Same normalisation as `WANT`: a comma is what a script passes, a space is what a person types.
+WANT_INSTALLERS="${WANT_INSTALLERS//,/ }"
 GLOBAL_ONLY_AGENTS="qoder kimi agy"
 
 WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
@@ -97,7 +113,7 @@ package_for() {
 }
 
 KEY_BASE="$PLATFORM-$ARCH-node$NODE_MAJOR-oc$OC_VERSION"
-AGENT_KEY="$(printf '%s' "$WANT" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
+AGENT_KEY="$(printf '%s %s' "$WANT" "$WANT_INSTALLERS" | tr ' ' '\n' | sort -u | tr '\n' '-' | sed 's/-$//')"
 KEY="$KEY_BASE-$AGENT_KEY"
 PREFIX="$CACHE/prefix-$KEY"
 MANIFEST="$PREFIX/.manifest.json"
@@ -190,6 +206,53 @@ else
   ' "$PREFIX"
 fi
 
+# ── the three with a self-updating installer ────────────────────────────────
+# Run only when the prefix is fresh (or the agent was just added), so a cached run does no network.
+for id in $WANT_INSTALLERS; do
+  case "$id" in
+    kimi)
+      [ -x "$PREFIX/kimi/bin/kimi" ] && { say "kimi already installed"; continue; }
+      say "installing kimi (KIMI_INSTALL_DIR=$PREFIX/kimi)"
+      curl -fsSL --max-time 60 https://code.kimi.com/kimi-code/install.sh -o "$PREFIX/kimi-install.sh" ||
+        die "could not download the kimi installer"
+      # The script documents this variable in its own header; without it the binary lands in
+      # `$HOME/.kimi-code`, which is exactly the installation a private run must not touch.
+      KIMI_INSTALL_DIR="$PREFIX/kimi" bash "$PREFIX/kimi-install.sh" >"$PREFIX/kimi-install.log" 2>&1 ||
+        { tail -10 "$PREFIX/kimi-install.log" >&2; die "the kimi installer failed"; } ;;
+    agy)
+      [ -x "$PREFIX/antigravity/agy" ] && { say "agy already installed"; continue; }
+      say "installing agy (--dir $PREFIX/antigravity)"
+      curl -fsSL --max-time 60 https://antigravity.google/cli/install.sh -o "$PREFIX/antigravity-install.sh" ||
+        die "could not download the antigravity installer"
+      # `-d/--dir` is documented in `--help`; the default is `$HOME/.local/bin`.
+      bash "$PREFIX/antigravity-install.sh" --dir "$PREFIX/antigravity" >"$PREFIX/antigravity-install.log" 2>&1 ||
+        { tail -10 "$PREFIX/antigravity-install.log" >&2; die "the antigravity installer failed"; } ;;
+    qoder)
+      [ -n "$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn" 2>/dev/null)" ] &&
+        { say "qoder already installed"; continue; }
+      say "installing qoder (HOME=$PREFIX/qoder/home)"
+      curl -fsSL --max-time 60 https://qoder.cn/install -o "$PREFIX/qoder-install.sh" ||
+        die "could not download the qoder installer"
+      # This one has no documented directory flag: it downloads a binary and forwards `"$@"` to that
+      # binary's own `install`. So both channels are redirected — `HOME` (where it writes:
+      # `~/.qoder-cn/…`) and `--dir` (in case the inner installer understands it).
+      mkdir -p "$PREFIX/qoder/home"
+      # ★ `/usr/sbin` on PATH, or the installer dies with
+      #   `Error: Executable not found in $PATH: "sysctl"`
+      # (measured: macOS keeps `sysctl` in `/usr/sbin`, and a minimal PATH — which a CI shell has —
+      # does not include it). The `--dir` flag is NOT used: this bootstrap forwards `"$@"` to the
+      # binary's own `install`, which rejects it. `HOME` is the channel that works, and the
+      # installer's own `~/.bashrc` edit lands inside that redirected home.
+      if ! PATH="/usr/sbin:/sbin:$PATH" HOME="$PREFIX/qoder/home" bash "$PREFIX/qoder-install.sh" \
+          >"$PREFIX/qoder-install.log" 2>&1; then
+        tail -10 "$PREFIX/qoder-install.log" >&2
+        say "qoder: installer failed — left OUT of the private toolchain (use OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
+        continue
+      fi ;;
+    *) say "unknown installer agent '$id' — known: $INSTALLER_AGENTS" ;;
+  esac
+done
+
 # ── the opencode binary is a real binary, not a shim ────────────────────────
 OC_BIN="$PREFIX/node_modules/.bin/opencode"
 [ -e "$OC_BIN" ] || die "opencode was not installed ($OC_BIN missing)"
@@ -222,6 +285,19 @@ for id in $GLOBAL_ONLY_AGENTS; do
         say "$id: skipped (no public package; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
       fi ;;
   esac
+done
+
+for id in $WANT_INSTALLERS; do
+  case "$id" in
+    kimi) bin="$PREFIX/kimi/bin/kimi" ;;
+    agy) bin="$PREFIX/antigravity/agy" ;;
+    qoder) bin="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)" ;;
+  esac
+  if [ -n "${bin:-}" ] && [ -x "$bin" ]; then
+    say "$id: $bin ($("$bin" --version 2>/dev/null | head -1))"
+  else
+    say "$id: NOT installed privately"
+  fi
 done
 
 echo "✓ provisioned $PREFIX"

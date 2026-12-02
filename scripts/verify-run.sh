@@ -42,7 +42,12 @@ posix_path() {
 }
 SUITE="${1:-gate}"
 CACHE="$(posix_path "${OAC_VERIFY_CACHE:-$HOME/.cache/oac-verify}")"
-WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi}"
+WANT="${OAC_VERIFY_AGENTS:-claude codex qwen dsh gemini copilot pi kimi agy qoder}"
+INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-kimi agy qoder}"
+# ★ All eleven agents this project has driven are now privately installable: eight from npm and
+# three from their vendor's own installer (each vendor publishes a relocation flag — see
+# `verify-provision.sh`). `OAC_VERIFY_ALLOW_GLOBAL=1` stays as the escape hatch for an agent whose
+# installer refuses in a given environment.
 WANT="${WANT//,/ }"
 GLOBAL_ONLY="qoder kimi agy"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
@@ -101,6 +106,13 @@ agent_cmd() {
     gemini)   echo "$(command -v node) $PREFIX/node_modules/@google/gemini-cli/bundle/gemini.js" ;;
     copilot)  echo "$PREFIX/node_modules/.bin/copilot" ;;
     pi)       echo "$PREFIX/node_modules/.bin/pi-acp" ;;
+    # The three with a self-updating installer (see verify-provision.sh). The wrapper NAME is what
+    # the suites type — `qoderclicn --acp`, `kimi acp`, `agy …` — and the path is what makes it
+    # private.
+    kimi)     echo "$PREFIX/kimi/bin/kimi" ;;
+    agy)      echo "$PREFIX/antigravity/agy" ;;
+    qoder)    found="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)"
+              [ -n "$found" ] && echo "$found" || echo '' ;;
     *) echo '' ;;
   esac
 }
@@ -120,7 +132,8 @@ for id in $WANT; do
     continue
   fi
   name="$id"
-  [ "$id" = "pi" ] && name="pi-acp"   # the matrix types `pi-acp`, so that is the name on PATH
+  [ "$id" = "pi" ] && name="pi-acp"       # the matrix types `pi-acp`
+  [ "$id" = "qoder" ] && name="qoderclicn" # …and `qoderclicn`
   # shellcheck disable=SC2086
   wrapper "$name" $cmd '"$@"'
   PRIVATE_NAMES="$PRIVATE_NAMES $name"
@@ -192,6 +205,11 @@ snapshot() {
         join(home, ".nvm", "versions", "node", "v24.15.0", "bin", "oc-acp-client"),
         "/usr/local/bin/oc-acp-client",
         "/opt/homebrew/bin/oc-acp-client",
+        // The three installer-backed agents live in well-known global places; a private run must
+        // leave all of them alone.
+        join(home, ".local", "bin", "agy"),
+        join(home, ".local", "bin", "qoderclicn"),
+        join(home, ".kimi-code", "bin", "kimi"),
       ]) {
         if (!existsSync(p)) continue;
         // A SYMLINK is described by where it points, never by its target's mtime: the install is a
