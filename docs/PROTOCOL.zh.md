@@ -183,7 +183,7 @@ JSON 数组字符串；推理强度则是 `thought_level`。
 |---|---|
 | `GET /api/permission/request` | `{location, data:[…]}` |
 | `GET /api/session/:id/permission` | 同上，限制到单个会话 |
-| `POST /api/session/:id/permission/:rid/reply` | 204；接受 TUI 的 `{reply:"once"\|"always"\|"reject"}`。若该请求**已回答、已被 agent 过期、或已被 interrupt 取消**则回 **404** —— 这是**终态回答**，让对话框能恢复，而不是误以为自己回答成功 |
+| `POST /api/session/:id/permission/:rid/reply` | 204；接受 TUI 的 `{decision:"once"\|"always"\|"reject"}`（及旧版 `{reply}`）。若该请求**已回答、已被 agent 过期、或已被 interrupt 取消**则回 **404** —— 这是**终态回答**，让对话框能恢复，而不是误以为自己回答成功 |
 
 **路由注册顺序有讲究**：这条 reply 路由必须注册在 `/api/session/:id(/.*)` **之前**，
 否则后者会把它吞掉、回 204，并让那条 ACP 请求永久挂起。

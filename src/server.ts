@@ -6032,18 +6032,31 @@ export class BridgeServer {
       return false;
     }
     this.pendingPermissions.delete(requestId);
-    const raw = (body ?? {}) as { optionId?: string; response?: string; outcome?: string; reply?: string };
-    // The TUI sends {reply: "once" | "always" | "reject"}; older shapes accepted too.
-    const requested = raw.optionId ? undefined : (raw.reply ?? raw.response ?? raw.outcome);
-    const optionId =
-      raw.optionId ??
-      (requested ? mapPermissionResponse(requested, pending.request) : undefined) ??
-      pending.request.options?.[0]?.optionId;
-    pending.resolve(
-      optionId
-        ? { outcome: { outcome: 'selected', optionId } }
-        : { outcome: { outcome: 'cancelled' } },
-    );
+    const raw = (body ?? {}) as {
+      optionId?: string;
+      decision?: string;
+      reply?: string;
+      response?: string;
+      outcome?: string;
+    };
+    // OpenCode v2.4+ sends {decision: "once" | "always" | "reject", message?}; older shapes accepted too.
+    // ACP RequestPermissionResponse has no rejection-message field, so `message` is not forwarded.
+    const explicitOptionId = typeof raw.optionId === 'string' && raw.optionId.length > 0 ? raw.optionId : undefined;
+    const requested = explicitOptionId ? undefined : (raw.decision ?? raw.reply ?? raw.response ?? raw.outcome);
+    let resolution: RequestPermissionResponse;
+    if (explicitOptionId) {
+      resolution = { outcome: { outcome: 'selected', optionId: explicitOptionId } };
+    } else if (typeof requested === 'string' && requested.trim().length > 0) {
+      const mapped = mapPermissionResponse(requested, pending.request);
+      if (!mapped) {
+        this.log(`[bridge] unrecognized permission reply "${requested}" for ${requestId} — cancelling`);
+      }
+      resolution = mapped ?? { outcome: { outcome: 'cancelled' } };
+    } else {
+      this.log(`[bridge] permission reply for ${requestId} missing optionId/decision — cancelling`);
+      resolution = { outcome: { outcome: 'cancelled' } };
+    }
+    pending.resolve(resolution);
     this.hub.emit({
       type: EVENT.permissionReplied,
       data: { sessionID: sessionId, requestID: requestId },
@@ -6844,20 +6857,32 @@ function currentBranch(directory: string): string {
   }
 }
 
-function mapPermissionResponse(response: string, request: RequestPermissionRequest): string | undefined {
-  const normalized = response.toLowerCase();
-  if (normalized === 'always' || normalized === 'allow_always') {
-    return (
-      request.options?.find((o) => o.kind === 'allow_always')?.optionId ??
-      request.options?.find((o) => o.kind === 'allow_once')?.optionId ??
-      request.options?.[0]?.optionId
-    );
+const PERMISSION_RESPONSE_KINDS: Record<string, { kinds: readonly string[]; fallbackFirst?: boolean }> = {
+  always: { kinds: ['allow_always', 'allow_once'], fallbackFirst: true },
+  allow_always: { kinds: ['allow_always', 'allow_once'], fallbackFirst: true },
+  once: { kinds: ['allow_once'], fallbackFirst: true },
+  allow: { kinds: ['allow_once'], fallbackFirst: true },
+  allow_once: { kinds: ['allow_once'], fallbackFirst: true },
+  confirm: { kinds: ['allow_once'], fallbackFirst: true },
+  reject: { kinds: ['reject_once', 'reject_always'] },
+  deny: { kinds: ['reject_once', 'reject_always'] },
+  reject_once: { kinds: ['reject_once', 'reject_always'] },
+  reject_always: { kinds: ['reject_always', 'reject_once'] },
+  cancel: { kinds: [] },
+  cancelled: { kinds: [] },
+};
+
+function mapPermissionResponse(
+  response: string,
+  request: RequestPermissionRequest,
+): RequestPermissionResponse | undefined {
+  const rule = PERMISSION_RESPONSE_KINDS[response.trim().toLowerCase()];
+  if (!rule) return undefined;
+  const options = request.options ?? [];
+  for (const kind of rule.kinds) {
+    const match = options.find((o) => o.kind === kind)?.optionId;
+    if (match) return { outcome: { outcome: 'selected', optionId: match } };
   }
-  if (normalized === 'once' || normalized === 'allow') {
-    return request.options?.find((o) => o.kind === 'allow_once')?.optionId ?? request.options?.[0]?.optionId;
-  }
-  if (normalized === 'reject' || normalized === 'deny') {
-    return request.options?.find((o) => o.kind === 'reject_once')?.optionId;
-  }
-  return undefined;
+  const fallback = rule.fallbackFirst ? options[0]?.optionId : undefined;
+  return fallback ? { outcome: { outcome: 'selected', optionId: fallback } } : { outcome: { outcome: 'cancelled' } };
 }

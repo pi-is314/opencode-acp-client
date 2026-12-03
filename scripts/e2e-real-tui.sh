@@ -945,6 +945,24 @@ fi
 if [ "$MODE" = "permission" ]; then
   tmux new-session -d -s "$CLIENT" -x 110 -y 34 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
+
+  # Wait for a log pattern count to exceed a baseline (used when the same route repeats across turns).
+  wait_for_log_after() {  # $1 = extended regex, $2 = count before action, $3 = label, $4 = seconds
+    local deadline=$(( $(date +%s) + ${4:-15} ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      local after
+      after="$(grep -cE "$1" "$LOG" 2>/dev/null)"; after="${after:-0}"
+      [ "$after" -gt "$2" ] && return 0
+      sleep 0.25
+    done
+    echo "  ! timed out waiting for $3" >&2
+    return 1
+  }
+
+  # Turn 1: Reject path (Right moves from Allow once to Reject, then Enter confirms).
+  # Previously replyPermission ignored `{ decision: "reject" }` and fell back to options[0]
+  # (allow_once), so Reject actually executed the tool; assert on the captured screen that
+  # the agent really received reject-once (never allow-once) and failed the tool call.
   send_prompt "do something risky"
 
   wait_for_pane 'Permission required' 'the permission dialog' 45 \
@@ -955,15 +973,44 @@ if [ "$MODE" = "permission" ]; then
   printf '%s' "$PANE_ASK" | grep -q 'Allow once' && ok "the options are on screen" \
     || fail "the dialog has no options"
 
-  # Answer it: right to move off the default, then enter.
+  REPLIES_BEFORE="$(grep -c 'permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; REPLIES_BEFORE="${REPLIES_BEFORE:-0}"
   tmux send-keys -t "$CLIENT" Right
   sleep 1.6
   tmux send-keys -t "$CLIENT" Enter
 
-  wait_for_log 'permission/[^ ]*/reply' 'the permission reply' 15     && ok "the TUI posted the reply" \
-    || fail "answering the dialog sent no reply to the bridge"
-  wait_for_pane_absent 'Permission required' 20 && ok "the dialog closed" \
-    || fail "the dialog stayed up after being answered"
+  wait_for_log_after 'permission/[^ ]*/reply' "$REPLIES_BEFORE" 'the permission reply (reject)' 15 \
+    && ok "the TUI posted the reject reply" \
+    || fail "rejecting the dialog sent no reply to the bridge"
+  wait_for_pane_absent 'Permission required' 20 && ok "the dialog closed after reject" \
+    || fail "the dialog stayed up after reject"
+  wait_for_pane 'reject-once' 'the rejected permission outcome on screen' 30 \
+    && ok "reject reached the agent (reject-once rendered)" \
+    || fail "reject did not reach the agent as reject-once"
+  PANE_REJECT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane permission-rejected "$PANE_REJECT"
+  if printf '%s' "$PANE_REJECT" | grep -q 'allow-once'; then
+    fail "rejecting the permission dialog still selected allow-once on screen"
+  fi
+  printf '%s' "$PANE_REJECT" | grep -qE '✗.*risky|risky.*failed' \
+    && ok "rejected tool call failed on screen" \
+    || fail "rejected tool call did not show failure on screen"
+  wait_for_pane_absent 'esc interrupt' 20 || true
+
+  # Turn 2: Allow path (Enter accepts the default Allow once option).
+  REPLIES_BEFORE="$(grep -c 'permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; REPLIES_BEFORE="${REPLIES_BEFORE:-0}"
+  send_prompt "do something safe"
+  wait_for_pane 'Permission required' 'the second permission dialog' 45 \
+    || fail "the agent asked for permission on the second turn and the TUI never showed it"
+  tmux send-keys -t "$CLIENT" Enter
+
+  wait_for_log_after 'permission/[^ ]*/reply' "$REPLIES_BEFORE" 'the permission reply (allow)' 15 \
+    && ok "the TUI posted the allow reply" \
+    || fail "approving the dialog sent no reply to the bridge"
+  wait_for_pane_absent 'Permission required' 20 && ok "the dialog closed after allow" \
+    || fail "the dialog stayed up after allow"
+  wait_for_pane 'allow-once' 'the allowed permission outcome on screen' 30 \
+    && ok "allow reached the agent (allow-once rendered)" \
+    || fail "allow did not reach the agent as allow-once"
   PENDING="$(curl -s -m 5 "$URL/api/permission/request" \
     | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("data") or []))' 2>/dev/null || echo '?')"
   [ "$PENDING" = "0" ] && ok "nothing is left pending" \

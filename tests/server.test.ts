@@ -685,3 +685,120 @@ describe('session.interrupt', () => {
     expect((await secondPrompt).status).toBe(200);
   });
 });
+
+describe('permission reply payloads', () => {
+  async function runPermissionReply(
+    env: Record<string, string>,
+    replyBody: unknown,
+  ): Promise<{ outcome: unknown; events: StreamEvent[] }> {
+    const { url } = await start({ FAKE_ACP_PERMISSION: 'allow', FAKE_ACP_REPLY: 'done', ...env });
+    const session = await createSession(url);
+    const reader = openStream(url);
+    try {
+      await reader.ready;
+      await prompt(url, session, 'risky op');
+      const asked = await reader.until((types) => types.includes('permission.asked'));
+      const requestId = (asked.find((e) => e.type === 'permission.asked')!.data as { id: string }).id;
+      const reply = await fetch(`${url}/api/session/${session}/permission/${requestId}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(replyBody),
+      });
+      expect(reply.status).toBe(204);
+      const events = await reader.until((types) => types.includes('turn.idle'));
+      const text = events
+        .filter((e) => e.type === 'session.text.delta')
+        .map((e) => String((e.data as { delta?: string }).delta ?? ''))
+        .join('');
+      const match = /PERM (\{.*?\})/.exec(text);
+      expect(match, `expected PERM outcome in text: ${text}`).toBeTruthy();
+      return { outcome: JSON.parse(match![1]!), events };
+    } finally {
+      reader.close();
+    }
+  }
+
+  it.each([
+    {
+      label: '{ decision: "once" } picks allow_once',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'always' },
+      body: { decision: 'once' },
+      expected: { outcome: 'selected', optionId: 'allow-once' },
+      toolEvent: 'session.tool.success',
+    },
+    {
+      label: '{ decision: "always" } picks allow_always when offered',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'always' },
+      body: { decision: 'always' },
+      expected: { outcome: 'selected', optionId: 'allow-always' },
+      toolEvent: 'session.tool.success',
+    },
+    {
+      label: '{ decision: "always" } falls back to allow_once when allow_always is absent',
+      env: {},
+      body: { decision: 'always' },
+      expected: { outcome: 'selected', optionId: 'allow-once' },
+      toolEvent: 'session.tool.success',
+    },
+    {
+      label: '{ decision: "reject" } picks reject_once instead of allow_once',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'always' },
+      body: { decision: 'reject', message: 'do not run' },
+      expected: { outcome: 'selected', optionId: 'reject-once' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: '{ decision: "reject" } falls back to reject_always when reject_once is absent',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'reject-always-only' },
+      body: { decision: 'reject' },
+      expected: { outcome: 'selected', optionId: 'reject-always' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: '{ decision: "reject" } resolves cancelled (never options[0]) when no reject option is offered',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'allow-only' },
+      body: { decision: 'reject' },
+      expected: { outcome: 'cancelled' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: 'legacy { reply: "always" } picks allow_always',
+      env: { FAKE_ACP_PERMISSION_OPTIONS: 'always' },
+      body: { reply: 'always' },
+      expected: { outcome: 'selected', optionId: 'allow-always' },
+      toolEvent: 'session.tool.success',
+    },
+    {
+      label: 'legacy { response: "reject" } picks reject_once',
+      env: {},
+      body: { response: 'reject' },
+      expected: { outcome: 'selected', optionId: 'reject-once' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: 'legacy { outcome: "cancelled" } resolves cancelled (never options[0])',
+      env: {},
+      body: { outcome: 'cancelled' },
+      expected: { outcome: 'cancelled' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: 'unknown decision fails closed with cancelled instead of options[0]',
+      env: {},
+      body: { decision: 'something-unexpected' },
+      expected: { outcome: 'cancelled' },
+      toolEvent: 'session.tool.failed',
+    },
+    {
+      label: 'empty body {} fails closed with cancelled instead of options[0]',
+      env: {},
+      body: {},
+      expected: { outcome: 'cancelled' },
+      toolEvent: 'session.tool.failed',
+    },
+  ])('$label', async ({ env, body, expected, toolEvent }) => {
+    const { outcome, events } = await runPermissionReply(env, body);
+    expect(outcome).toEqual(expected);
+    expect(events.some((e) => e.type === toolEvent)).toBe(true);
+  });
+});

@@ -991,7 +991,7 @@ permission_path() {  # $1 = reply, $2 = expected optionId, $3 = expected tool ev
   [ -n "$perm" ] || fail "no permission request became pending ($4)"
   curl -s -o /dev/null -X POST \
     "http://127.0.0.1:$PORT/api/session/$session/permission/$perm/reply" \
-    -H 'content-type: application/json' -d "{\"reply\":\"$1\"}"
+    -H 'content-type: application/json' -d "{\"decision\":\"$1\"}"
   wait_for_event turn.idle || fail "the permission turn never settled ($4)"
   sleep 1
   kill "$SSE_PID" 2>/dev/null || true
