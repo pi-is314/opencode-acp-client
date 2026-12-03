@@ -143,3 +143,5 @@ A new row needs three things, or it is not a decision:
 If the difference is not forced — if it is a preference — argue it in
 [COMMAND-DESIGN.md](../COMMAND-DESIGN.md) instead. This page is the record of what *cannot* match,
 not of what we chose not to.
+
+| Tabs are grouped by `cwd` (`tui.json` → `tabs.scope`, default `"cwd"`) | ✅ | aligned | `-s <id>` resolves the session GLOBALLY (as `findSession` does upstream) and the API `location` becomes the session's own directory, while the tab is filed under the directory the command was typed in (`paths.cwd`). Measured upstream: `app.tsx` sets `cwd: process.cwd()`, `session-tabs.tsx` keys `store.cwd[paths.cwd]`. **Not a defect — the launcher prints a note naming both directories**, because the behaviour is right and reads as a bug the first time. |

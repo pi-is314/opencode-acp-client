@@ -243,6 +243,30 @@ export function agentsToRestore(
   return out;
 }
 
+/**
+ * The note a cross-directory `-s` prints.
+ *
+ * ★ Native opencode allows it and does NOT switch the tab group: `findSession` looks the id up
+ * globally, the API `location` becomes the session's own directory, but the TUI's tabs are grouped by
+ * `paths.cwd` (`packages/tui/src/app.tsx` sets it from `process.cwd()`; `session-tabs.tsx` keys
+ * `store.cwd[paths.cwd]`). So a session from another project is filed as a tab of the directory you
+ * typed the command in — correct, and confusing the first time. Saying it at launch costs one line
+ * and answers "why is there a tab from another project".
+ */
+export function crossDirectoryNote(input: {
+  sessionDirectory?: string;
+  cwd: string;
+  agent?: string;
+}): string | undefined {
+  if (!input.sessionDirectory) return undefined;
+  if (sameDirectory(input.sessionDirectory, input.cwd)) return undefined;
+  const who = input.agent ? ` (agent: ${input.agent})` : '';
+  return (
+    `note: this session belongs to ${input.sessionDirectory}${who}; you are in ${input.cwd}.\n` +
+    `      Its tab will be filed under the CURRENT directory, as native opencode does.`
+  );
+}
+
 function sameDirectory(a: string, b: string): boolean {
   const normalise = (path: string): string => {
     try {
@@ -2938,6 +2962,12 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       }
       args.agentCommand = owner.command;
       args.agentArgs = [...owner.args];
+      const note = crossDirectoryNote({
+        sessionDirectory: map.directoryFor(args.session),
+        cwd: args.directory,
+        agent: [owner.command, ...owner.args].join(' '),
+      });
+      if (note) process.stderr.write(`  ${note}\n`);
     } else {
       const entry = newestContinueEntry(map.entries(), args.directory);
       if (!entry) {
