@@ -35,7 +35,7 @@ describe('the service configuration', () => {
     setServiceConfig('cors', 'https://a.test,https://b.test', { env: e });
     setServiceConfig('env', 'FOO', { envValue: 'bar', env: e });
     // Every key opencode knows is accepted; nothing else is.
-    expect(SERVICE_CONFIG_KEYS).toEqual(['disabled', 'hostname', 'port', 'password', 'cors', 'env', 'remote']);
+    expect(SERVICE_CONFIG_KEYS).toEqual(['disabled', 'hostname', 'port', 'ports', 'password', 'cors', 'env', 'remote']);
     expect(readServiceConfig(e)).toEqual({
       hostname: '0.0.0.0',
       port: 4123,
