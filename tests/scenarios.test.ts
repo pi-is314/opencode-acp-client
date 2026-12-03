@@ -2802,22 +2802,26 @@ describe('the standard ACP model list', () => {
     expect(catalog).toContain('qwen-like-1');
     expect(catalog).toContain('qwen-like-2');
     expect(catalog).not.toContain('acp/default');
+
+    // Agents with models.availableModels only (no configOptions[model]) switch via session/set_model.
+    const switched = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'qwen-like-2', id: 'qwen-like-2' } }),
+    });
+    expect(switched.status).toBe(204);
+    expect(logs.some((line) => line.includes('[fake] set_model=qwen-like-2'))).toBe(true);
   });
 });
 
 describe('an agent whose two model surfaces disagree on spelling', () => {
   // ★ Measured with codex-acp 2.8.0: `configOptions` names `deepseek-flash` while
   // `models.availableModels` names `deepseek-flash[high]`, and `session/set_model`
-  // accepts ONLY the suffixed one. Sending the bare id answered
-  //   Internal error: Unsupported format of modelId: deepseek-flash.
-  //   Expected: modelId[effort]
-  // which the TUI showed as "Failed to switch model", so no session ever set up.
-  it('switches by the spelling set_model expects, not the one the picker shows', async () => {
-    // `rich-turn` presets FAKE_ACP_MODELS (an opencode-shaped option naming `fake/model-1`);
-    // the suffixed shape is a different agent, so the fixture has to answer like that
-    // one — otherwise the picker shows the preset models and this proves nothing.
-    // `start()` defaults `FAKE_ACP_MODELS` to `'1'`; the fixture tests its variables with
-    // `=== '1'`, so `'0'` would still count as on. Empty it instead.
+  // rejects the bare spelling while `session/set_config_option` accepts it. When
+  // `configOptions[model]` is present, we keep it authoritative: re-posting `suffixed-1`
+  // short-circuits, and switching to `suffixed-2` uses stable `session/set_config_option`
+  // rather than `session/set_model`.
+  it('short-circuits current bare model and switches via session/set_config_option instead of set_model', async () => {
     const url = await start('rich-turn', {
       FAKE_ACP_MODELS_SUFFIXED: '1',
       FAKE_ACP_MODELS: '',
@@ -2827,29 +2831,40 @@ describe('an agent whose two model surfaces disagree on spelling', () => {
     await runTurn(url, session);
     const catalog = await (await fetch(`${url}/api/model`)).json();
     const models = (catalog.data ?? []) as Array<{ id?: string; providerID?: string }>;
-    // The picker is offered the bare id: that is what a person clicks.
     const bare = models.find((model) => model.id === 'suffixed-1');
     expect(models.map((m) => m.id), 'the bare id must reach the picker').toContain('suffixed-1');
-    const reply = await fetch(`${url}/api/session/${session}/model`, {
+    const noop = await fetch(`${url}/api/session/${session}/model`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: { providerID: bare?.providerID ?? 'acp', id: 'suffixed-1' } }),
     });
-    // The fixture refuses the bare spelling the way codex does; the bridge has to
-    // translate it to `suffixed-1[high]` before sending, so this must succeed.
-    expect(reply.status).toBeLessThan(400);
+    expect(noop.status).toBe(204);
+    expect(logs.join('\n')).toMatch(/already selected; not calling the agent/);
+
+    const switched = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: bare?.providerID ?? 'acp', id: 'suffixed-2' } }),
+    });
+    expect(switched.status).toBe(204);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model=suffixed-2'))).toBe(true);
+    expect(logs.some((line) => line.includes('[fake] set_model='))).toBe(false);
   });
 });
 
 describe('both model sources at once', () => {
-  it('prefers neither: an agent may send config options and the standard list', async () => {
+  it('lets configOptions[model] own the catalog when both surfaces are present', async () => {
     const url = await start('rich-turn', { FAKE_ACP_MODELS: '1', FAKE_ACP_MODELS_FIELD: '1' });
     const session = await createSession(url);
     await runTurn(url, session);
-    const catalog = JSON.stringify(await (await fetch(`${url}/api/model`)).json());
-    // The opencode-shaped option and the standard list both land; either alone is enough
-    // for a usable picker, which is the point (qwen sends both and only one decodes).
-    expect(catalog).toContain('qwen-like-1');
+    const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ providerID?: string; id?: string }>;
+    };
+    // Trade-off: when `configOptions` already defines a `model` option, we keep it
+    // authoritative and ignore `models.availableModels` instead of merging disjoint entries,
+    // preventing dual-surface agents (codex-acp, agy acp) from injecting fake `[id, id]`
+    // providers for flattened `model-effort` combinations.
+    expect(catalog.data.map((m) => `${m.providerID}/${m.id}`)).toEqual(['fake/model-1', 'fake/model-2']);
   });
 });
 
@@ -5454,5 +5469,137 @@ describe('session model variant durability across create, switch, and restart', 
       data: { model?: { id?: string; providerID?: string; variant?: string } };
     };
     expect(got.data.model).toEqual({ id: 'model-1', providerID: 'fake', variant: 'high' });
+  });
+});
+
+describe('bare-ID model resolution and dual-catalog deduplication', () => {
+  it('short-circuits bare-ID re-posts, keeps single-provider catalog clean, and switches via session/set_config_option', async () => {
+    const url = await start('rich-turn', {
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODELS_HYPHEN: '1',
+    });
+    const session = await createSession(url);
+    await runTurn(url, session);
+
+    const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; providerID?: string }>;
+    };
+    expect(catalog.data.map((m) => `${m.providerID}/${m.id}`)).toEqual(['acp/bare-1', 'acp/bare-2']);
+    expect(logs.some((line) => line.includes('[bridge] /api/model:') && line.includes('models=2 providers=0 (single provider)'))).toBe(true);
+
+    const noop = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'acp', id: 'bare-1', variant: 'high' } }),
+    });
+    expect(noop.status).toBe(204);
+    expect(logs.join('\n')).toMatch(/already selected; not calling the agent/);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model='))).toBe(false);
+    expect(logs.some((line) => line.includes('[fake] set_model='))).toBe(false);
+
+    const switched = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'acp', id: 'bare-2', variant: 'high' } }),
+    });
+    expect(switched.status).toBe(204);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model=bare-2'))).toBe(true);
+    expect(logs.some((line) => line.includes('[fake] set_model='))).toBe(false);
+  });
+
+  it('resolves grouped bare-ID models via groupId/group and short-circuits re-posts', async () => {
+    const url = await start('rich-turn', { FAKE_ACP_MODELS: 'grouped' });
+    const session = await createSession(url);
+    await runTurn(url, session);
+
+    const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; providerID?: string }>;
+    };
+    expect(catalog.data.map((m) => `${m.providerID}/${m.id}`)).toEqual(['grp-a/bare-1', 'grp-b/bare-2']);
+
+    const noopFirst = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'grp-a', id: 'bare-1' } }),
+    });
+    expect(noopFirst.status).toBe(204);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model='))).toBe(false);
+
+    const switched = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'grp-b', id: 'bare-2' } }),
+    });
+    expect(switched.status).toBe(204);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model=bare-2'))).toBe(true);
+
+    logs.length = 0;
+    const noopSecond = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'grp-b', id: 'bare-2' } }),
+    });
+    expect(noopSecond.status).toBe(204);
+    expect(logs.join('\n')).toMatch(/already selected; not calling the agent/);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model='))).toBe(false);
+  });
+
+  it('detects agent-initiated bare-ID model switches and keeps catalog counts stable across config_option_update', async () => {
+    const url = await start('rich-turn', {
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODELS_HYPHEN: '1',
+      FAKE_ACP_MODEL_UPDATE: 'bare-2',
+    });
+    const session = await createSession(url);
+    const sse = collectSse(`${url}/api/event`, 6000);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await runTurn(url, session);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    sse.stop();
+
+    const selected = sse.frames
+      .map((frame) => JSON.parse(frame) as { type: string; data?: { model?: { providerID?: string; modelID?: string; id?: string } } })
+      .find((event) => event.type === 'session.model.selected' && (event.data?.model?.modelID ?? event.data?.model?.id) === 'bare-2');
+    expect(selected?.data?.model?.providerID).toBe('acp');
+
+    const after = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; providerID?: string }>;
+    };
+    expect(after.data.map((m) => `${m.providerID}/${m.id}`)).toEqual(['acp/bare-2', 'acp/bare-1']);
+  });
+
+  it('retains bare-ID model reported during session/load', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-bare-load-'));
+    const mapPath = join(dir, 'sessions.json');
+    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    try {
+      const baseEnv = {
+        OPENCODE_ACP_CLIENT_SESSION_MAP: mapPath,
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODELS_HYPHEN: '1',
+        FAKE_ACP_CAPS_LOAD_SESSION: '1',
+        FAKE_ACP_REPLAY_ON_LOAD: '1',
+      };
+      const first = await start('rich-turn', baseEnv);
+      const session = await createSession(first);
+      await runTurn(first, session);
+
+      const second = await startLaunched('rich-turn', {
+        ...baseEnv,
+        FAKE_ACP_LOAD_MODELS_IN_RESPONSE: '1',
+        FAKE_ACP_LOAD_MODEL: 'bare-2',
+      });
+      await fetch(`${second}/api/session/${session}`);
+      await fetch(`${second}/api/session/${session}/message`);
+      const loaded = (await (await fetch(`${second}/api/session/${session}`)).json()) as {
+        data: { model?: { id?: string; providerID?: string } };
+      };
+      expect(loaded.data.model).toEqual({ providerID: 'acp', id: 'bare-2' });
+    } finally {
+      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
+      deferredRemovals.push(dir);
+    }
   });
 });

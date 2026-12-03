@@ -81,7 +81,7 @@ import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
-import { AcpClient, AcpError } from './acp/client.js';
+import { AcpClient, AcpError, isModelOption, modelChoicesOf } from './acp/client.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
 import type {
@@ -2583,25 +2583,20 @@ export class BridgeServer {
         // agent — "Invalid params: model value must be a \"provider/model\" string" —
         // which the desktop shows as "request failed / unknown error" and leaves the
         // session on the old model (with the picker claiming the new one).
-        const advertised: string[] = [];
+        const advertised: Array<{ value: string; groupId?: string }> = [];
         const sessionOptions = agent.configOptionsFor(record.acpSessionId);
         const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
         for (const option of switchOptions) {
-          const optionId = option.id ?? option.configId;
-          if (option.category !== 'model' && optionId !== 'model') continue;
-          for (const entry of option.options ?? []) {
-            const group = entry as { options?: Array<{ value?: string }> };
-            if (Array.isArray(group.options)) {
-              for (const choice of group.options) if (choice.value) advertised.push(choice.value);
-            } else if ((entry as { value?: string }).value) {
-              advertised.push((entry as { value: string }).value);
-            }
+          if (!isModelOption(option)) continue;
+          for (const choice of modelChoicesOf(option)) {
+            advertised.push({ value: choice.value, groupId: choice.groupId });
           }
         }
-        const wanted = advertised.find((value) => {
-          const parsed = parseModelValue(value);
-          return parsed.modelID === modelID && (!parsed.providerID || parsed.providerID === providerID);
-        });
+        const wanted = advertised.find((choice) => {
+          const parsed = parseModelValue(choice.value);
+          const choiceProvider = choice.groupId ?? parsed.providerID;
+          return parsed.modelID === modelID && (!choiceProvider || choiceProvider === providerID);
+        })?.value;
         await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
         await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
         const afterSwitch = record.session.model;
@@ -5033,25 +5028,12 @@ export class BridgeServer {
 
     for (const { record, agent } of live) {
       for (const option of agent.configOptionsFor(record.acpSessionId)) {
-        const optionId = option.id ?? option.configId;
-        if (option.category !== 'model' && optionId !== 'model') continue;
-        for (const entry of option.options ?? []) {
-          const isGroup = Array.isArray((entry as SessionConfigSelectGroup).options);
-          const groupId = isGroup
-            ? ((entry as SessionConfigSelectGroup).group ?? (entry as SessionConfigSelectGroup).groupId)
-            : undefined;
-          const choices = isGroup
-            ? ((entry as SessionConfigSelectGroup).options ?? []).map((o) => ({
-                value: o.value,
-                name: o.name,
-                groupId,
-              }))
-            : [{ value: (entry as SessionConfigSelectOption).value, name: entry.name, groupId }];
-          for (const choice of choices) {
-            const parsed = parseModelValue(choice.value);
-            const contextWindow = this.translators.get(record.session.id)?.contextWindowFor(record.session.id);
-            add(choice.groupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND, parsed.modelID, choice.name, contextWindow);
-          }
+        if (!isModelOption(option)) continue;
+        for (const choice of modelChoicesOf(option)) {
+          const parsed = parseModelValue(choice.value);
+          if (!parsed.modelID) continue;
+          const contextWindow = this.translators.get(record.session.id)?.contextWindowFor(record.session.id);
+          add(choice.groupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND, parsed.modelID, choice.name, contextWindow);
         }
       }
       if (models.length > 0) break;
@@ -5069,12 +5051,21 @@ export class BridgeServer {
     // deepseek-flash. Same shape as the agent-mode list: order the list by the agent's own
     // statement rather than by its menu.
     const current = live
-      .map(({ record, agent }) =>
-        record.acpSessionId ? agent.standardModelsFor(record.acpSessionId)?.currentModelId : undefined,
-      )
-      .find((id) => typeof id === 'string' && id.length > 0);
-    if (typeof current === 'string') {
-      const first = models.findIndex((model) => String(model['modelID'] ?? model['id']) === current);
+      .map(({ record, agent }) => {
+        const fromOptions = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
+        if (fromOptions) return fromOptions;
+        const standardId = record.acpSessionId
+          ? agent.standardModelsFor(record.acpSessionId)?.currentModelId
+          : undefined;
+        return typeof standardId === 'string' && standardId.length > 0 ? { modelID: standardId } : undefined;
+      })
+      .find((entry): entry is { providerID?: string; modelID: string } => entry !== undefined);
+    if (current) {
+      const first = models.findIndex(
+        (model) =>
+          String(model['modelID'] ?? model['id']) === current.modelID &&
+          (!current.providerID || String(model['providerID']) === current.providerID),
+      );
       if (first > 0) models.unshift(...models.splice(first, 1));
     }
     return { models, providers: [...providers.values()] };
@@ -6468,13 +6459,16 @@ function modelFromConfigOptions(
   options: readonly SessionConfigOption[],
 ): { providerID: string; modelID: string } | undefined {
   for (const option of options) {
-    const optionId = option.id ?? option.configId;
-    if (option.category !== 'model' && optionId !== 'model') continue;
+    if (!isModelOption(option)) continue;
     const value = option.currentValue;
     if (typeof value !== 'string' || !value) continue;
     const parsed = parseModelValue(value);
-    if (!parsed.providerID || !parsed.modelID) continue;
-    return { providerID: parsed.providerID, modelID: parsed.modelID };
+    if (!parsed.modelID) continue;
+    const matchedGroupId = modelChoicesOf(option).find((choice) => choice.value === value)?.groupId;
+    return {
+      providerID: matchedGroupId ?? parsed.providerID ?? PLACEHOLDER_BACKEND,
+      modelID: parsed.modelID,
+    };
   }
   return undefined;
 }
