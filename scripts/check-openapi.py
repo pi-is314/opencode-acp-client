@@ -277,7 +277,7 @@ def main() -> int:
                 probe("DELETE", f"/api/session/{session_id}/form/{form_id2}", status_expect=(204,))
         if perm_id:
             probe("POST", f"/api/session/{session_id}/permission/{perm_id}/reply",
-                  payload={"reply": "once"}, status_expect=(204,))
+                  payload={"decision": "once"}, status_expect=(204,))
         if shell_id:
             probe("GET", f"/api/shell/{shell_id}")
             probe("GET", f"/api/shell/{shell_id}/output?cursor=0")
