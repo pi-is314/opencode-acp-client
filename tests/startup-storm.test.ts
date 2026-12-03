@@ -14,11 +14,11 @@ const servers: BridgeServer[] = [];
 const tempDirs: string[] = [];
 
 function subscribe(url: string): {
-  events: Array<{ type: string; data: unknown }>;
+  events: Array<{ id?: string; type: string; data: unknown; location?: unknown }>;
   ready: Promise<void>;
   close: () => void;
 } {
-  const events: Array<{ type: string; data: unknown }> = [];
+  const events: Array<{ id?: string; type: string; data: unknown; location?: unknown }> = [];
   let buffer = '';
   let response: IncomingMessage | undefined;
   let markReady: () => void = () => {};
@@ -98,6 +98,17 @@ async function waitForLog(logs: readonly string[], needle: string, timeoutMs = 5
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   throw new Error(`Timed out waiting for log containing: ${needle}`);
+}
+
+function syntheticEventsFor(
+  events: ReadonlyArray<{ id?: string; type: string; data: unknown; location?: unknown }>,
+  sessionId: string,
+): Array<{ id?: string; type: string; data: unknown; location?: unknown }> {
+  return events.filter(
+    (e) =>
+      e.type === 'session.synthetic' &&
+      (e.data as { sessionID?: string } | undefined)?.sessionID === sessionId,
+  );
 }
 
 afterEach(async () => {
@@ -446,6 +457,219 @@ describe('startup multi-tab load storm hygiene', () => {
       });
       expect(rpcRes.status).toBe(200);
       expect(server.viewedSessionId()).toBe('ses_storm_2');
+    });
+  });
+
+  it('emits session.synthetic once for foreground unloaded tab switches and never for background prefetches or message JSON', async () => {
+    await withTempSessionMap('oac-storm-synthetic-', 3, {}, async (dir) => {
+      const logs: string[] = [];
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: dir,
+        port: 0,
+        env: {
+          FAKE_ACP_MODELS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_REPLAY_ON_LOAD: '1',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '350',
+        },
+        onLog: (line) => logs.push(line),
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const base = `http://${host}:${port}`;
+
+      const stream = subscribe(base);
+      await stream.ready;
+      try {
+        // Startup burst adopts [1, 0, 2] within FOCUS_GAP_MS, leaving `lastViewedSessionId` on
+        // background tab 2 and `focus` on tab 1 while active tab 0 loads via ?limit=200.
+        for (const i of [1, 0, 2]) {
+          expect((await fetch(`${base}/api/session/ses_storm_${i}`)).status).toBe(200);
+        }
+
+        // Active tab 0 opens via ?limit=200 (>150ms grace delay) so it emits 1 loading notice.
+        const r0 = await fetch(`${base}/api/session/ses_storm_0/message?limit=200&order=desc`);
+        expect(r0.status).toBe(200);
+
+        // Background prefetch for tab 1 starts holding readLoad; even though startup pinned `focus`
+        // on ses_storm_1, a ?limit=20 prefetch must emit zero session.synthetic notices.
+        const p1 = fetch(`${base}/api/session/ses_storm_1/message?limit=20&order=desc`);
+        await waitForLog(logs, "asking the agent to load 'agent-storm-1'");
+
+        // User switches to cached tab 2 while tab 1 is loading -> /terminal + both ?limit=20 and ?limit=200.
+        expect((await fetch(`${base}/api/experimental/session/ses_storm_2/terminal`)).status).toBe(200);
+        const p2a = fetch(`${base}/api/session/ses_storm_2/message?limit=20&order=desc`);
+        const p2b = fetch(`${base}/api/session/ses_storm_2/message?limit=200&order=desc`);
+
+        // Queued foreground load must emit session.synthetic immediately (before tab 1 finishes).
+        const deadline = Date.now() + 250;
+        while (Date.now() < deadline && syntheticEventsFor(stream.events, 'ses_storm_2').length === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        const responses = await Promise.all([p1, p2a, p2b]);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+
+        expect(syntheticEventsFor(stream.events, 'ses_storm_0')).toHaveLength(1);
+        expect(syntheticEventsFor(stream.events, 'ses_storm_1')).toHaveLength(0);
+        expect(syntheticEventsFor(stream.events, 'ses_storm_2')).toHaveLength(1);
+
+        const notice = syntheticEventsFor(stream.events, 'ses_storm_2')[0]!;
+        expect(notice.id).toMatch(/^evt_/);
+        expect((notice.location as { directory?: string } | undefined)?.directory).toBe(dir);
+        const payload = notice.data as { sessionID: string; text?: string; description?: string };
+        expect(payload.sessionID).toBe('ses_storm_2');
+        expect(payload.description?.trim().length).toBeGreaterThan(0);
+        expect(payload.text).toBe(payload.description);
+
+        for (const res of [r0, ...responses]) {
+          expect(res.status).toBe(200);
+          const body = (await res.json()) as { data: Array<{ type?: string; text?: string; description?: string }> };
+          expect(body.data.length).toBeGreaterThan(0);
+          expect(JSON.stringify(body.data)).not.toContain('Loading session history');
+          expect(body.data.some((m) => m.type === 'synthetic')).toBe(false);
+        }
+      } finally {
+        stream.close();
+      }
+    });
+  });
+
+  it('skips session.synthetic on fast unqueued loads and emits on late foreground promotion while already loading', async () => {
+    // 1) Fast pooled load (<150ms grace window): zero flash even when ?limit=20 and ?limit=200 arrive together.
+    await withTempSessionMap('oac-storm-fast-load-', 2, {}, async (dir) => {
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: dir,
+        port: 0,
+        env: {
+          FAKE_ACP_MODELS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_REPLAY_ON_LOAD: '1',
+        },
+        onLog: () => {},
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const base = `http://${host}:${port}`;
+
+      // Warm pool with session 0 before subscribing so session 1 exercises a fast pooled session/load.
+      expect((await fetch(`${base}/api/session/ses_storm_0`)).status).toBe(200);
+      expect((await fetch(`${base}/api/session/ses_storm_0/message?limit=200&order=desc`)).status).toBe(200);
+
+      const stream = subscribe(base);
+      await stream.ready;
+      try {
+        expect((await fetch(`${base}/api/session/ses_storm_1`)).status).toBe(200);
+        const [r20, r200] = await Promise.all([
+          fetch(`${base}/api/session/ses_storm_1/message?limit=20&order=desc`),
+          fetch(`${base}/api/session/ses_storm_1/message?limit=200&order=desc`),
+        ]);
+        expect(r20.status).toBe(200);
+        expect(r200.status).toBe(200);
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        expect(stream.events.filter((e) => e.type === 'session.synthetic')).toHaveLength(0);
+      } finally {
+        stream.close();
+      }
+    });
+
+    // 2) Late foreground promotion: background prefetch already holds readLoad when user switches to that tab.
+    await withTempSessionMap('oac-storm-late-fg-', 2, {}, async (dir) => {
+      const logs: string[] = [];
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: dir,
+        port: 0,
+        env: {
+          FAKE_ACP_MODELS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_REPLAY_ON_LOAD: '1',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '500',
+        },
+        onLog: (line) => logs.push(line),
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const base = `http://${host}:${port}`;
+
+      for (const i of [1, 0]) {
+        expect((await fetch(`${base}/api/session/ses_storm_${i}`)).status).toBe(200);
+      }
+
+      const stream = subscribe(base);
+      await stream.ready;
+      try {
+        const bgPrefetch = fetch(`${base}/api/session/ses_storm_1/message?limit=20&order=desc`);
+        await waitForLog(logs, "asking the agent to load 'agent-storm-1'");
+        expect(stream.events.filter((e) => e.type === 'session.synthetic')).toHaveLength(0);
+
+        // User switches to tab 1 while its background prefetch is still running session/load.
+        expect((await fetch(`${base}/api/experimental/session/ses_storm_1/terminal`)).status).toBe(200);
+        const fgMount = fetch(`${base}/api/session/ses_storm_1/message?limit=200&order=desc`);
+
+        await Promise.all([bgPrefetch, fgMount]);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+
+        expect(syntheticEventsFor(stream.events, 'ses_storm_1')).toHaveLength(1);
+      } finally {
+        stream.close();
+      }
+    });
+  });
+
+  it('emits session.synthetic when /terminal promotes an in-flight background prefetch without a second /message request', async () => {
+    await withTempSessionMap('oac-storm-terminal-only-', 2, {}, async (dir) => {
+      const logs: string[] = [];
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: dir,
+        port: 0,
+        env: {
+          FAKE_ACP_MODELS: '1',
+          FAKE_ACP_CAPS_LOAD_SESSION: '1',
+          FAKE_ACP_REPLAY_ON_LOAD: '1',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '500',
+        },
+        onLog: (line) => logs.push(line),
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const base = `http://${host}:${port}`;
+
+      for (const i of [0, 1]) {
+        expect((await fetch(`${base}/api/session/ses_storm_${i}`)).status).toBe(200);
+      }
+
+      const stream = subscribe(base);
+      await stream.ready;
+      try {
+        // Even though ses_storm_1 was last in the GET /api/session/:id startup burst,
+        // its ?limit=20 background prefetch must emit zero notices before foreground promotion.
+        const bgPrefetch = fetch(`${base}/api/session/ses_storm_1/message?limit=20&order=desc`);
+        await waitForLog(logs, "asking the agent to load 'agent-storm-1'");
+        expect(stream.events.filter((e) => e.type === 'session.synthetic')).toHaveLength(0);
+
+        // Real opencode TUI switches to tab 1 via /terminal + /job without re-requesting /message.
+        expect((await fetch(`${base}/api/experimental/session/ses_storm_1/terminal`)).status).toBe(200);
+        expect(
+          (
+            await fetch(`${base}/api/experimental/job?sessionID=ses_storm_1&status=running&descendants=true`)
+          ).status,
+        ).toBe(200);
+
+        await bgPrefetch;
+        await new Promise((resolve) => setTimeout(resolve, 30));
+
+        expect(syntheticEventsFor(stream.events, 'ses_storm_1')).toHaveLength(1);
+      } finally {
+        stream.close();
+      }
     });
   });
 });
