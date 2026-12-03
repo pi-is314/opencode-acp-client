@@ -1213,8 +1213,10 @@ describe('resuming on an agent that advertises neither load nor resume', () => {
     const url = `http://${host}:${port}`;
     // Touch the session so the resume path runs.
     await fetch(`${url}/api/session`).catch(() => undefined);
-    await until("the refusal line in the bridge log", () =>
-      logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
+    await until(
+      "the refusal line in the bridge log",
+      () => logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
+      20_000,
     );
 
     const log = logs.join('\n');

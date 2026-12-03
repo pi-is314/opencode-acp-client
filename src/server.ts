@@ -82,7 +82,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 import { AcpClient, AcpError } from './acp/client.js';
-import { forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
+import { authCookieHeader, forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
 import type {
@@ -490,6 +490,16 @@ export class BridgeServer {
       const qs = url.search && url.search !== '?' ? ` ${url.search}` : '';
       const summary = body === undefined ? '' : ` body=${JSON.stringify(body).slice(0, 120)}`;
       this.log(`[http] ${method} ${path}${qs}${summary}`);
+    }
+
+    // ★ A pairing link signs the browser in for one request; this hands it a cookie so the page's
+    // own `/api/*` fetches (and anything it opens next) do not re-prompt. Set before routing, so the
+    // page and the API both benefit.
+    if (this.options.webPassword && url.searchParams.has('auth_token') && passwordAccepted(req, this.options.webPassword)) {
+      res.setHeader(
+        'set-cookie',
+        authCookieHeader(req, url.searchParams.get('auth_token') ?? ''),
+      );
     }
 
     // ★★ The password guards `/api/*`, not just the page.

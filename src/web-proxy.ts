@@ -135,6 +135,13 @@ export function passwordAccepted(request: http.IncomingMessage, password: string
   if (token) {
     const decoded = decodeBase64(token);
     if (decoded !== undefined) presented = decoded.slice(decoded.indexOf(':') + 1);
+  } else if (cookieToken(request) !== undefined) {
+    // ★ The `?auth_token=` link signs a browser in, but only for the ONE request that carries it:
+    // the page then fetches `/api/*` without the query, and the browser answered a `401` +
+    // `WWW-Authenticate` with a native account/password dialog — reported as "the token link still
+    // asks me to log in". The page sets this cookie on the first accepted request, so every later
+    // request carries the same credential without any prompt.
+    presented = cookieToken(request);
   } else {
     const header = request.headers.authorization ?? '';
     const match = /^Basic\s+(.+)$/i.exec(header);
@@ -150,6 +157,36 @@ export function passwordAccepted(request: http.IncomingMessage, password: string
     difference |= presented.charCodeAt(index) ^ password.charCodeAt(index);
   }
   return difference === 0;
+}
+
+/**
+ * The token carried by the session cookie this bridge sets after a `?auth_token=` link is accepted.
+ *
+ * HttpOnly + SameSite=Strict + Secure when the request arrived over TLS: the value is the same
+ * `base64("opencode:<password>")` the pairing link carries, so nothing new is trusted — it just
+ * survives past the first navigation.
+ */
+export const AUTH_COOKIE = 'oc_acp_auth';
+
+export function cookieToken(request: http.IncomingMessage): string | undefined {
+  const header = request.headers.cookie ?? '';
+  for (const part of header.split(';')) {
+    const at = part.indexOf('=');
+    if (at < 0) continue;
+    if (part.slice(0, at).trim() !== AUTH_COOKIE) continue;
+    const value = part.slice(at + 1).trim();
+    if (value.length === 0) return undefined;
+    const decoded = decodeBase64(value);
+    if (decoded === undefined) return undefined;
+    return decoded.slice(decoded.indexOf(':') + 1);
+  }
+  return undefined;
+}
+
+/** `Set-Cookie` for a request that just proved it holds the token. */
+export function authCookieHeader(request: http.IncomingMessage, token: string): string {
+  const secure = request.headers['x-forwarded-proto'] === 'https' || Boolean((request.socket as { encrypted?: boolean }).encrypted);
+  return `${AUTH_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400${secure ? '; Secure' : ''}`;
 }
 
 function decodeBase64(input: string): string | undefined {

@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest';
+import { AUTH_COOKIE, authCookieHeader, cookieToken, passwordAccepted, passwordRequiredFor } from '../src/web-proxy.js';
+
+const request = (headers: Record<string, string> = {}, url = '/api/info') =>
+  ({ url, headers, socket: { remoteAddress: '10.1.2.3' } }) as never;
+
+const token = (password: string): string => Buffer.from(`opencode:${password}`).toString('base64');
+
+describe('a pairing link signs a browser in past the first request', () => {
+  // ★ Reported: opening `https://…/?auth_token=…` worked, then the page's own `/api/*` calls came
+  // back 401 + WWW-Authenticate and the browser asked for an account and password — the token link
+  // "still prompts". The accepted token is now handed back as a cookie, so later requests carry it.
+  it('accepts the token as a query parameter, a Basic header, or the cookie', () => {
+    expect(passwordAccepted(request({}, `/?auth_token=${token('s3cret')}`), 's3cret')).toBe(true);
+    expect(passwordAccepted(request({ authorization: `Basic ${token('s3cret')}` }), 's3cret')).toBe(true);
+    expect(passwordAccepted(request({ cookie: `${AUTH_COOKIE}=${token('s3cret')}` }), 's3cret')).toBe(true);
+  });
+
+  it('refuses a cookie carrying another password, and a missing one', () => {
+    expect(passwordAccepted(request({ cookie: `${AUTH_COOKIE}=${token('nope')}` }), 's3cret')).toBe(false);
+    expect(passwordAccepted(request({ cookie: `${AUTH_COOKIE}=not-base64!!` }), 's3cret')).toBe(false);
+    expect(passwordAccepted(request(), 's3cret')).toBe(false);
+  });
+
+  it('reads the token out of a cookie header with several entries', () => {
+    expect(cookieToken(request({ cookie: `a=1; ${AUTH_COOKIE}=${token('s3cret')}; b=2` }))).toBe('s3cret');
+  });
+
+  it('marks the cookie Secure behind TLS and leaves it off over plain HTTP', () => {
+    const https = authCookieHeader(request({ 'x-forwarded-proto': 'https' }), 'abc');
+    expect(https).toContain('; Secure');
+    expect(https).toContain('HttpOnly');
+    expect(https).toContain('SameSite=Strict');
+    expect(authCookieHeader(request(), 'abc')).not.toContain('; Secure');
+  });
+
+  it('still demands a credential from a non-loopback caller without any of the three', () => {
+    expect(passwordRequiredFor({ path: '/api/info', password: 's3cret', remoteAddress: '10.1.2.3' })).toBe(true);
+  });
+});

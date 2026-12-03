@@ -2040,7 +2040,10 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`${running.record.url}\n`);
   for (const endpoint of readSupervisedEndpoints()) {
     process.stdout.write(
-      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  ${endpoint.directory}\n`,
+      // ★ The directory is the bridge's DEFAULT location (the first requester's), not a property of
+      // the agent: one bridge serves sessions from many directories, and those carry their own.
+      // Labelling it keeps `status` from reading as "this agent belongs to that directory".
+      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  default dir:${endpoint.directory}\n`,
     );
     // ★ The public address goes BELOW the local one: `service status | head -1` keeps behaving
     // exactly like opencode's, and the remote line only appears when remote access is on.
