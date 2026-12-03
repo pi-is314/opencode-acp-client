@@ -76,6 +76,25 @@ describe('the session list says what the bridge REMEMBERS', () => {
     ]);
   });
 
+  it('lets a history read adopt a remembered session (the web UI asks /message first)', async () => {
+    // Measured in the browser: `GET …/message` answered 404 because the session had not been loaded
+    // yet; the page then fetched the body (which adopted it) and never re-asked for the history, so
+    // the conversation rendered empty. The TUI asks in the other order, which is why it never showed.
+    const url = await startWithMap({
+      ses_hist: entry('hist', { command: process.execPath, args: [FAKE_AGENT] }, 1_700_000_000_000),
+    });
+    const response = await fetch(`${url}/api/session/ses_hist/message?limit=40&order=desc`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data?: unknown[] };
+    expect(Array.isArray(body.data)).toBe(true);
+  });
+
+  it('still answers 404 for an id nobody can vouch for', async () => {
+    const url = await startWithMap({});
+    const response = await fetch(`${url}/api/session/totally-made-up/message?limit=40`);
+    expect(response.status).toBe(404);
+  });
+
   it('leaves out sessions that belong to another agent', async () => {
     const url = await startWithMap({
       ses_mine: entry('mine', { command: process.execPath, args: [FAKE_AGENT] }, 2),

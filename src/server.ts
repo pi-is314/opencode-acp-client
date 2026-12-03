@@ -1772,7 +1772,13 @@ export class BridgeServer {
     // behaviour of this surface and what AGENTS.md rule 3 asks for. The client's own
     // sequence works out — it asks for the session first, which adopts it, and by the time
     // it asks for the transcript the session exists.
-    if (!record && rest === '') {
+    // ★ `/message` is allowed to adopt as well, and ONLY for an id we can trust (a map entry, or an
+    // agent-native UUID). The web UI asks for a session's history BEFORE its body — measured:
+    // `GET …/message → 404`, then `GET …/:id → 200` (which adopted), and the page never re-asked, so
+    // the conversation rendered empty. The TUI asks in the other order, which is why this never
+    // showed there. Anything untrustworthy still answers 404 for a subroute, as before.
+    const subrouteMayAdopt = rest === '/message';
+    if (!record && (rest === '' || subrouteMayAdopt)) {
       // The client remembers sessions across runs — that is where a tab for a session from
       // a previous bridge comes from — and asks for it by the id it saw. A fresh bridge
       // holds no such record, and answering 404 makes the client show "Error" and drop the
