@@ -1618,7 +1618,11 @@ export function isolatedTuiRoots(binding?: {
   // restore an opencode tab, and the model picker then answered with the wrong
   // agent's catalog (reported 2026-10-19). Separate roots make that impossible:
   // each agent's TUI only ever sees the tabs it created.
-  const base = join(homedir(), '.opencode-acp-client', 'opencode');
+  // ★ The state DIRECTORY can be relocated (`OPENCODE_ACP_CLIENT_STATE`, which every test and gate
+  // uses), so the per-agent roots must follow it: they were hardcoded to `~`, so a gate that
+  // redirected the state dir still wrote each TUI's tabs into the owner's home (measured: the
+  // v2.4.4 gate wrote a tab for its fake agent into `~/.opencode-acp-client/opencode/`).
+  const base = join(serviceDir(), 'opencode');
   const root = binding ? join(base, agentStateSlug(binding.command, binding.args)) : base;
   const env: Record<string, string> = {
     XDG_STATE_HOME: join(root, 'state'),

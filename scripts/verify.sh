@@ -40,6 +40,12 @@ cd "$REPO"
 if [ -z "${OPENCODE_ACP_CLIENT_STATE:-}" ]; then
   VERIFY_OWN_STATE="$(mktemp -d)"
   export OPENCODE_ACP_CLIENT_STATE="$VERIFY_OWN_STATE"
+  # ★ Three more state paths do not derive from `_STATE` and have their own switches, so without
+  # these the gate still wrote the owner's files: `sessions.json` (the TUI's remembered ids),
+  # `daemons/` (bridge records) and the per-agent XDG roots (tabs.json, db). Measured on
+  # `verify:version 2.4.4`: a session row and a tab were written into `~/.opencode-acp-client`.
+  export OPENCODE_ACP_CLIENT_SESSION_MAP="$VERIFY_OWN_STATE/sessions.json"
+  export OPENCODE_ACP_CLIENT_DAEMONS="$VERIFY_OWN_STATE/daemons"
 fi
 SPEC="${OPENCODE_SPEC:-$REPO/.cache/openapi.json}"
 PY="${PYTHON:-python3}"
