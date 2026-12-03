@@ -62,31 +62,39 @@ REFRESH=0
 # it in COMPAT-OPENCODE.md, then bump this line.
 OC_VERSION="${OAC_VERIFY_OPENCODE_VERSION:-2.4.1}"
 
-# ★ Which agents can be installed PRIVATELY, and which cannot.
+# ★ Which agents can be installed PRIVATELY, and how.
 #
-# Measured with `npm view <pkg> version` (2026-12-02): the eight below have a real public package.
-# `qoder`, `kimi` and `agy` do not — the only names on npm for them are 0.0.x placeholders from
-# other authors, and installing a squatted package to "prove" an agent works would be a lie. Those
-# three are therefore OFF by default and can be opted into with `OAC_VERIFY_ALLOW_GLOBAL=1`, which
-# uses the CLI you already have and says so in the report.
+# Eight have a real public npm package (measured with `npm view <pkg> version`, 2026-12-02):
+#     claude codex qwen dsh gemini copilot pi
+# Five do not — the only npm names for them are 0.0.x placeholders from other authors. They use
+# their own vendor installer (or, for Hermes, a pinned source checkout) and are private too; they
+# are opt-in because the first provision is large. If one is not installed, a run may explicitly
+# fall back to the machine's CLI with `OAC_VERIFY_ALLOW_GLOBAL=1`, and says so in the report.
 PRIVATE_AGENTS="claude codex qwen dsh gemini copilot pi"
-# ★ Three agents ship a self-updating installer instead of an npm package. Each one publishes a
-# relocation flag, so they are private too — measured from the installers' own `--help` (fetched
-# 2026-12-02) and from what is on this machine:
+# ★ Five agents ship a vendor installer (or, for Hermes, a source checkout) instead of an npm
+# package. They are private too:
 #
 #   kimi   https://code.kimi.com/kimi-code/install.sh   KIMI_INSTALL_DIR=<dir>
 #   agy    https://antigravity.google/cli/install.sh    --dir <dir>
 #   qoder  https://qoder.cn/install                     (forwards "$@" to its own `install`, and
 #                                                        writes under $HOME → both are redirected)
+#   kiro   https://cli.kiro.dev/install                 (no --dir; a fake HOME is the relocation,
+#                                                        plus --no-modify-path)
+#   hermes https://github.com/NousResearch/hermes-agent (source checkout + uv sync --extra acp;
+#                                                        no installer-owned global command)
 #
-# They are OFF by default (`OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder` turns them on) because the
-# first provision downloads another ~600 MB, and because an installer that decides to write outside
-# its flag would be the one thing this harness exists to prevent — the snapshot check catches it.
-INSTALLER_AGENTS="kimi agy qoder"
+# They are OFF by default (`OAC_VERIFY_INSTALLER_AGENTS=kimi,agy,qoder,kiro,hermes` turns them on)
+# because the first provision downloads another ~1.5 GB, and because an installer that decides to
+# write outside its flag would be the one thing this harness exists to prevent — the snapshot
+# check catches it.
+INSTALLER_AGENTS="kimi agy qoder kiro hermes"
 WANT_INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-}"
 # Same normalisation as `WANT`: a comma is what a script passes, a space is what a person types.
 WANT_INSTALLERS="${WANT_INSTALLERS//,/ }"
-GLOBAL_ONLY_AGENTS="qoder kimi agy"
+# Fallback list: these can be installed privately when opted in above, but a run may also use the
+# machine's own CLI with OAC_VERIFY_ALLOW_GLOBAL=1. The matrices skip them when neither is true, and
+# always isolate their runtime state (`HERMES_HOME` / `KIRO_HOME`).
+GLOBAL_ONLY_AGENTS="qoder kimi agy hermes kiro"
 
 WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
 # Both spellings are accepted (`claude,qwen` and `claude qwen`): the default above is a space list
@@ -163,6 +171,9 @@ else
   fi
   PKGS=("@opencode/cli@$OC_PIN")
   for id in $WANT; do
+    # Global-only agents have no private package; they are reported below and wrapped by
+    # verify-run.sh only when OAC_VERIFY_ALLOW_GLOBAL=1. Do not fail the provision on them.
+    case " $GLOBAL_ONLY_AGENTS " in *" $id "*) continue ;; esac
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
     PKGS+=("$pkg@$(resolve_version "$pkg")")
@@ -258,6 +269,91 @@ for id in $WANT_INSTALLERS; do
         say "qoder: installer failed — left OUT of the private toolchain (use OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
         continue
       fi ;;
+    kiro)
+      KIRO_SRC="$PREFIX/kiro/home/.local/bin/kiro-cli"
+      # A previous run may have installed the binary but not the stable wrapper (or the wrapper may
+      # have been removed during a cleanup); repair it instead of downloading 142 MB again.
+      if [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ -x "$KIRO_SRC" ]; then
+        if [ ! -x "$PREFIX/kiro/bin/kiro-cli" ]; then
+          mkdir -p "$PREFIX/kiro/bin"
+          { printf '#!/bin/sh\n'; printf 'exec "%s" "$@"\n' "$KIRO_SRC"; } >"$PREFIX/kiro/bin/kiro-cli"
+          chmod +x "$PREFIX/kiro/bin/kiro-cli"
+        fi
+        say "kiro already installed"; continue
+      fi
+      say "installing kiro (HOME=$PREFIX/kiro/home)"
+      curl -fsSL --max-time 60 https://cli.kiro.dev/install -o "$PREFIX/kiro-install.sh" ||
+        die "could not download the kiro installer"
+      # No --dir: the installer always writes `$HOME/.local/bin`. A fake HOME is the relocation (the
+      # same channel qoder uses), and --no-modify-path keeps it out of any shell rc.
+      mkdir -p "$PREFIX/kiro/home" "$PREFIX/kiro/bin"
+      # ★ The vendor CDN throttles/stalls a single long curl: measured twice at 32 MB and 88 MB of
+      # the 142 MB package, after which the installer waited forever. When python3 is available,
+      # put a tiny curl wrapper in front of the installer and fetch the zip in eight ranges. The
+      # installer still verifies the manifest's SHA-256 and does the actual install.
+      KIRO_INSTALL_PATH="$PATH"
+      if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        mkdir -p "$PREFIX/kiro/tools"
+        cp "$ROOT/scripts/kiro-fetch.py" "$PREFIX/kiro/tools/fetch.py"
+        REAL_CURL="$(command -v curl)"
+        cat >"$PREFIX/kiro/tools/curl" <<EOF
+#!/bin/sh
+REAL_CURL="$REAL_CURL"
+URL=""; OUT=""; prev=""
+for arg in "\$@"; do
+  [ "\$prev" = "-o" ] && OUT="\$arg"
+  case "\$arg" in -*) ;; *) URL="\$arg" ;; esac
+  prev="\$arg"
+done
+case "\$URL" in
+  *.zip) [ -n "\$OUT" ] && exec python3 "$PREFIX/kiro/tools/fetch.py" "\$URL" "\$OUT" ;;
+esac
+exec "\$REAL_CURL" "\$@"
+EOF
+        chmod +x "$PREFIX/kiro/tools/curl"
+        KIRO_INSTALL_PATH="$PREFIX/kiro/tools:$PATH"
+      fi
+      if ! HOME="$PREFIX/kiro/home" PATH="$KIRO_INSTALL_PATH" bash "$PREFIX/kiro-install.sh" \
+          --no-modify-path >"$PREFIX/kiro-install.log" 2>&1; then
+        tail -20 "$PREFIX/kiro-install.log" >&2
+        die "the kiro installer failed"
+      fi
+      if [ ! -x "$KIRO_SRC" ]; then
+        KIRO_SRC="$(find "$PREFIX/kiro/home" -type f -name kiro-cli -perm -u+x 2>/dev/null | head -1)"
+      fi
+      [ -n "$KIRO_SRC" ] && [ -x "$KIRO_SRC" ] || die "the kiro installer produced no kiro-cli"
+      { printf '#!/bin/sh\n'; printf 'exec "%s" "$@"\n' "$KIRO_SRC"; } >"$PREFIX/kiro/bin/kiro-cli"
+      chmod +x "$PREFIX/kiro/bin/kiro-cli" ;;
+    hermes)
+      [ -x "$PREFIX/hermes/bin/hermes" ] && { say "hermes already installed"; continue; }
+      command -v uv >/dev/null 2>&1 ||
+        die "uv is required to install hermes privately (https://docs.astral.sh/uv/)"
+      say "installing hermes (source checkout + ACP extra)"
+      rm -rf "$PREFIX/hermes"
+      mkdir -p "$PREFIX/hermes/home" "$PREFIX/hermes/bin"
+      if ! git clone --depth 1 --branch "${OAC_VERIFY_HERMES_VERSION:-v0.23.6}" \
+          https://github.com/NousResearch/hermes-agent.git "$PREFIX/hermes/agent" \
+          >"$PREFIX/hermes-clone.log" 2>&1; then
+        tail -20 "$PREFIX/hermes-clone.log" >&2
+        die "could not clone hermes-agent"
+      fi
+      if ! ( cd "$PREFIX/hermes/agent" && UV_NO_CONFIG=1 uv sync --python 3.14 --frozen --extra acp ) \
+          >"$PREFIX/hermes-sync.log" 2>&1; then
+        tail -20 "$PREFIX/hermes-sync.log" >&2
+        die "the hermes dependency sync failed"
+      fi
+      HERMES_SRC="$PREFIX/hermes/agent/.venv/bin/hermes"
+      [ -x "$HERMES_SRC" ] || die "hermes sync produced no hermes command"
+      { printf '#!/bin/sh\n'; printf 'exec "%s" "$@"\n' "$HERMES_SRC"; } >"$PREFIX/hermes/bin/hermes"
+      chmod +x "$PREFIX/hermes/bin/hermes"
+      # The gateway refuses to start until the dependency environment is stamped; this is the same
+      # repair a source install needs. It writes inside the private home, never the operator's.
+      if ! HERMES_HOME="$PREFIX/hermes/home" "$HERMES_SRC" pm repair \
+          >"$PREFIX/hermes-pm.log" 2>&1; then
+        tail -20 "$PREFIX/hermes-pm.log" >&2
+        die "hermes pm repair failed"
+      fi
+      say "hermes: $("$PREFIX/hermes/bin/hermes" acp --version 2>&1 | head -1)" ;;
     *) say "unknown installer agent '$id' — known: $INSTALLER_AGENTS" ;;
   esac
 done
@@ -288,10 +384,15 @@ say "opencode $OC_VERSION_OUT ($OC_MAJOR.x) at $OC_BIN"
 for id in $GLOBAL_ONLY_AGENTS; do
   case ",$WANT," in
     *",$id,"*)
-      if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$id" >/dev/null 2>&1; then
-        say "$id: using the GLOBAL CLI (no public package; OAC_VERIFY_ALLOW_GLOBAL=1)"
+      case "$id" in
+        kiro) gname="kiro-cli" ;;
+        qoder) gname="qoderclicn" ;;
+        *) gname="$id" ;;
+      esac
+      if [ "$ALLOW_GLOBAL" = 1 ] && command -v "$gname" >/dev/null 2>&1; then
+        say "$id: using the GLOBAL CLI ($gname; OAC_VERIFY_ALLOW_GLOBAL=1)"
       else
-        say "$id: skipped (no public package; set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global one)"
+        say "$id: skipped (not privately installed; set OAC_VERIFY_INSTALLER_AGENTS=$id for a private install, or OAC_VERIFY_ALLOW_GLOBAL=1 for the global one)"
       fi ;;
   esac
 done
@@ -301,6 +402,8 @@ for id in $WANT_INSTALLERS; do
     kimi) bin="$PREFIX/kimi/bin/kimi" ;;
     agy) bin="$PREFIX/antigravity/agy" ;;
     qoder) bin="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)" ;;
+    kiro) bin="$PREFIX/kiro/bin/kiro-cli" ;;
+    hermes) bin="$PREFIX/hermes/bin/hermes" ;;
   esac
   if [ -n "${bin:-}" ] && [ -x "$bin" ]; then
     say "$id: $bin ($("$bin" --version 2>/dev/null | head -1))"

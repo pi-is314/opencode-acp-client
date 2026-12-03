@@ -31,7 +31,7 @@ profile 名可以被改、被删、被指向别的实现。**判据是 `initiali
 
 ## 1. 总表（实测）
 
-### 1.0 覆盖到的 11 个 agent
+### 1.0 覆盖到的 13 个 agent
 
 | agent | 命令 | 谁跑过它 | 深度 |
 |---|---|---|---|
@@ -46,8 +46,10 @@ profile 名可以被改、被删、被指向别的实现。**判据是 `initiali
 | copilot | `copilot --acp` | `e2e:matrix` | ✅ 端到端 |
 | qoder（国内版）| `qoderclicn --acp` | `e2e:matrix` | ✅ 端到端 |
 | kimi | `kimi acp` | `e2e:matrix` | ✅ 端到端（有上游轮次 bug，见 2.11）|
+| Hermes Agent | `hermes acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 三轮对话（2026-12-02）|
+| Kiro CLI | `kiro-cli acp` | `e2e:matrix`、`e2e-agent-matrix` | ✅ 三轮对话（2026-12-02）|
 
-下面那张能力表只覆盖**逐个读过 `initialize` 回包**的前四个 —— 其余七个的原始回包没有逐字段记录，
+下面那张能力表只覆盖**逐个读过 `initialize` 回包**的前四个 —— 其余九个的原始回包没有逐字段记录，
 所以**不在这里填格子**，免得把"跑通了"写成"读过每一项能力"。
 
 ### 1.1 能力表
@@ -318,6 +320,55 @@ BYOK 走的是**旧的 `COPILOT_PROVIDER_*` 环境变量**（见 `copilot help p
 
 **实测**：`e2e:matrix` 覆盖，端到端 PASS。
 
+### 2.12 `hermes acp`（Hermes Agent，Nous Research）
+
+`hermes acp` 是官方 ACP stdio server（日志走 stderr，stdout 只走 JSON-RPC）。provider 与 model
+来自 agent 自己的 `~/.hermes/config.yaml`（`model.provider: custom`、`base_url`、`default`、
+`api_key`）或 `hermes model`，不是命令行参数，也不由本桥注入：`hermes acp` 只接受
+`--version` / `--check` / `--setup`。
+
+★ ACP 入口会**自动拉起 Hermes 的 gateway daemon**（同一个 `HERMES_HOME`，空闲自退），所以第一轮
+包含 daemon 启动时间；daemon 与 `hermes acp` 这个 viewer 是两个进程。若它活过了测试，
+用 `hermes gateway stop --all --yes`（限定该 home）停掉。
+
+★ 用 `uv sync --extra acp` 装的源码 checkout，需要先跑一次 **`hermes pm repair`**，否则 daemon
+起不来（报 "no dependency environment is committed for this install"）；官方安装脚本已经处理过。
+
+**实测（2026-12-02）**：通过桥跑通三轮（`e2e:real-conversation`），历史完整，每一行都记录真实模型
+`custom:deepseek-v4-pro`（由 `~/.hermes/config.yaml` 里配置的 OpenAI 兼容端点提供）。
+
+★ **可私有安装**：`OAC_VERIFY_INSTALLER_AGENTS=hermes bash scripts/verify-provision.sh`
+会把固定版本的 Hermes 源码克隆到缓存并同步 ACP extra（需要 `uv`）；`verify-run.sh` 用同一个环境变量
+运行它。若没有私有安装，除非显式 `OAC_VERIFY_ALLOW_GLOBAL=1`，否则该 cell 跳过；无论哪种方式，矩阵
+都给它一个一次性的 `HERMES_HOME`，只把操作者的 config 链接进去，所以测试不会写真实的 `~/.hermes` 状态。
+
+### 2.13 `kiro-cli acp`（Kiro CLI，AWS）
+
+`kiro-cli acp` 是文档里的 ACP 入口（stdout 走 JSON-RPC）。它复用 CLI 自己的登录态：
+`kiro-cli login`（浏览器；本次用 GitHub device flow）或 headless Pro 订阅的 `KIRO_API_KEY`。
+`kiro-cli whoami --format json` 是鉴权检查——`{"account":null}` 就是没登录。
+
+★ 未登录的 `kiro-cli acp` 可能**卡在 `initialize`** 而不是返回鉴权错误，所以"超时"不能证明是桥的
+bug；先看 `whoami`。
+
+★ 它接受 `--agent` / `--model` / `--agent-engine`；本桥不发 `session/set_model`
+（AGENTS.md 规则 6），所以细胞拿到的是 CLI 默认模型（Auto）。免费 license 的模型选择有限；
+验收标准是一轮真实对话，不是模型目录大小。
+
+★ `KIRO_HOME` 会搬走 settings/agents/sessions，但**不动凭证库**（仍在
+`~/.local/share/kiro-cli`），所以矩阵把它指到一次性工作目录，既复用操作者的登录，又不会把测试
+session 写进他的存储。
+
+**实测（2026-12-02）**：通过桥跑通三轮，历史完整，模型记录为 `deepseek-3.2`。
+
+★ **可私有安装**：`OAC_VERIFY_INSTALLER_AGENTS=kiro bash scripts/verify-provision.sh`
+用假的 `HOME` 跑官方安装器（它唯一支持的 relocation 方式；有 `python3` 时 provisioner 会用并行
+分段下载那个 142 MB 的 zip，因为 CDN 会卡住单连接；安装器仍会校验 manifest 的 SHA-256），
+`verify-run.sh` 用同一个环境变量运行。
+若没有私有安装，除非显式 `OAC_VERIFY_ALLOW_GLOBAL=1`，否则该 cell 跳过。无论哪种方式，runner 都把
+登录存储链接到 `<XDG_DATA_HOME>/kiro-cli`（引用，不是拷贝），矩阵再把 `KIRO_HOME` 指向一次性工作区，
+所以不碰操作者的 session。
+
 ## 3. 通用映射：缺一个能力，用户看到什么
 
 | agent 缺 | 仍然可用 | 现成例子 |
@@ -355,7 +406,7 @@ PY
 端到端层面（真终端、真回合、按屏幕断言）用：
 
 ```bash
-bash scripts/e2e-agent-matrix.sh     # 六个 agent 的完整回合矩阵，agent 自己的凭证问题记为 BLOCKED
+bash scripts/e2e-agent-matrix.sh     # 八个 agent 的完整回合矩阵，agent 自己的凭证问题记为 BLOCKED
 ```
 
 ★ 本桥的日志里 `[acp] initialized: {…}` 那行是**能力矩阵的 ground truth**——排查"某个功能没反应"先看它，

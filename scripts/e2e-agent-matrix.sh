@@ -89,10 +89,22 @@ if [ "${USE_REAL_TUI_CONFIG:-0}" = "1" ]; then
 else
   export OPENCODE_CONFIG_DIR="$TUI_CONFIG_DIR"
 fi
-ONLY="${ONLY:-claude,codex,opencode,dsh-acp,qwen,gemini}"
+ONLY="${ONLY:-claude,codex,opencode,dsh-acp,qwen,gemini,hermes,kiro}"
 FAILED=0
 BLOCKED=0
 PASSED=0
+
+# A private run must not fall through to the machine's PATH for an agent it did not provision.
+# `OAC_VERIFY_BIN` is the runner's wrapper directory; a resolved command under it is private.
+private_agent_available() {
+  local bin
+  bin="$(command -v "$1" 2>/dev/null || true)"
+  [ -n "$bin" ] || return 1
+  case "$bin" in
+    "${OAC_VERIFY_BIN:-/nonexistent}/"*) return 0 ;;
+  esac
+  [ "${OAC_VERIFY_ALLOW_GLOBAL:-0}" = 1 ]
+}
 
 note() { echo "  · $1"; }
 ok() { echo "  ✓ $1"; PASSED=$((PASSED + 1)); }
@@ -112,7 +124,12 @@ cleanup() {
   if [ "${KEEP:-0}" = "1" ]; then
     echo "  (kept for post-mortem: $WORK)" >&2
   else
-    rm -rf "$WORK"
+    # A Hermes gateway daemon can still be writing into its throwaway home for a moment after the
+    # cell's `gateway stop`; a single rm can then fail with "directory not empty". Retry briefly.
+    for _attempt in 1 2 3 4 5; do
+      rm -rf "$WORK" 2>/dev/null && break
+      sleep 1
+    done
   fi
 }
 trap cleanup EXIT
@@ -543,6 +560,51 @@ fi
 
 if [[ ",$ONLY," == *",gemini,"* ]] && command -v gemini >/dev/null 2>&1; then
   cell gemini "gemini --acp" "Gemini" "" reply
+fi
+
+# Hermes Agent (Nous Research): `hermes acp` is its official ACP stdio server. The
+# provider/model live in the agent's own config (`~/.hermes`), never in this script, so a
+# machine without one reports the agent's own error (BLOCKED). Its installer puts a wrapper
+# in `~/.local/bin`, which the tmux login shell may not carry — resolve it here.
+#
+# ★ Global-only agent. The private harness (`verify-run.sh`) does not provision it; without an
+# explicit opt-in it must not fall through to the machine's global binary, so a private run skips
+# the cell. When it does run, `HERMES_HOME` points at a throwaway home with the operator's config
+# linked in, so sessions/state never land in their real `~/.hermes`.
+if [[ ",$ONLY," == *",hermes,"* ]] && command -v hermes >/dev/null 2>&1; then
+  if [ -n "${OAC_VERIFY_BIN:-}" ] && ! private_agent_available hermes; then
+    note "hermes: skipped (not privately installed; provision with OAC_VERIFY_INSTALLER_AGENTS=hermes, or set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  else
+    HERMES_TEST_HOME="$WORK/hermes-home"
+    mkdir -p "$HERMES_TEST_HOME"
+    for f in config.yaml .env; do
+      [ -e "$HOME/.hermes/$f" ] && ln -sfn "$HOME/.hermes/$f" "$HERMES_TEST_HOME/$f"
+    done
+    cell hermes "$(command -v hermes) acp" "${HERMES_MODEL_FRAGMENT:-deepseek}" "HERMES_HOME=$HERMES_TEST_HOME" reply
+    HERMES_HOME="$HERMES_TEST_HOME" "$(command -v hermes)" gateway stop --all --yes >/dev/null 2>&1 || true
+  fi
+fi
+
+# Kiro CLI (AWS): `kiro-cli acp` is its documented ACP entry point. It reuses the operator's
+# `kiro-cli login` state; a signed-out install can hang on `initialize` instead of answering an
+# auth error, so this cell needs a real login (or KIRO_API_KEY) and reports a timeout otherwise.
+# Global-only in the private harness for the same reason as Hermes: `KIRO_HOME` isolates
+# settings/agents/sessions, while the credential store is shared (`~/.local/share/kiro-cli`).
+if [[ ",$ONLY," == *",kiro,"* ]] && command -v kiro-cli >/dev/null 2>&1; then
+  if [ -n "${OAC_VERIFY_BIN:-}" ] && ! private_agent_available kiro-cli; then
+    note "kiro: skipped (not privately installed; provision with OAC_VERIFY_INSTALLER_AGENTS=kiro, or set OAC_VERIFY_ALLOW_GLOBAL=1 to use the global CLI)"
+  else
+    # ★ Pass the run's XDG roots explicitly. A tmux server that already exists does not inherit
+    # the exports of the shell that started THIS run, and Kiro's login store is anchored to
+    # XDG_DATA_HOME: a stale server env makes a logged-in CLI look signed out. The private runner
+    # links the operator's store into its own XDG data dir, so this is the path to preserve.
+    KIRO_EXTRA_ENV="KIRO_HOME=$WORK/kiro-home"
+    for _v in XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME; do
+      _val="${!_v:-}"
+      [ -n "$_val" ] && KIRO_EXTRA_ENV="$KIRO_EXTRA_ENV $_v=$_val"
+    done
+    cell kiro "$(command -v kiro-cli) acp" "${KIRO_MODEL_FRAGMENT:-deepseek}" "$KIRO_EXTRA_ENV" reply
+  fi
 fi
 
 # ---------------------------------------------------------------- verdict

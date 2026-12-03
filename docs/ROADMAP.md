@@ -203,7 +203,7 @@ cannot be driven.
 **Why not now:**
 
 1. **Nearly every ACP agent offers stdio.** ACP's reference client is Zed, which uses stdio, so stdio
-   support is the norm on the agent side; all eleven agents listed in
+   support is the norm on the agent side; all thirteen agents listed in
    [AGENT-CAPABILITIES.md](AGENT-CAPABILITIES.md) are stdio.
 2. **A session has ONE transport.** Adding HTTP is not "another pipe" — it is a different connection
    lifecycle (who listens, who reconnects, whether a disconnect ends the session). It does not fit the

@@ -33,7 +33,7 @@ returns**, not the profile name on the command line.
 
 ## 1. The capability table
 
-### 1.0 The eleven agents covered
+### 1.0 The thirteen agents covered
 
 | agent | command | who ran it | depth |
 |---|---|---|---|
@@ -48,9 +48,11 @@ returns**, not the profile name on the command line.
 | copilot | `copilot --acp` | `e2e:matrix` | ✅ end to end |
 | qoder (CN) | `qoderclicn --acp` | `e2e:matrix` | ✅ end to end |
 | kimi | `kimi acp` | `e2e:matrix` | ✅ end to end (upstream turn bug, see 2.11) |
+| Hermes Agent | `hermes acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ 3-turn conversation (2026-12-02) |
+| Kiro CLI | `kiro-cli acp` | `e2e:matrix`, `e2e-agent-matrix` | ✅ 3-turn conversation (2026-12-02) |
 
 The table below covers only the **four whose `initialize` reply was read field by field**. For the
-other seven the raw reply was never recorded that way, so **their cells are left empty** rather than
+other nine the raw reply was never recorded that way, so **their cells are left empty** rather than
 turning "it ran" into "every capability was checked".
 
 ### 1.1 Capabilities
@@ -343,6 +345,61 @@ which forwards what it receives over ACP unchanged.
 
 **Measured**: covered by `e2e:matrix`, end-to-end PASS.
 
+### 2.12 `hermes acp` (Hermes Agent, Nous Research)
+
+`hermes acp` is the official ACP stdio server (logs go to stderr; stdout is JSON-RPC). Provider and
+model come from the agent's own `~/.hermes/config.yaml` (`model.provider: custom`, `base_url`,
+`default`, `api_key`) or `hermes model`, not from a flag or from this bridge: `hermes acp` accepts
+only `--version` / `--check` / `--setup`.
+
+★ The ACP entry point **auto-starts Hermes' gateway daemon** (same `HERMES_HOME`, idle-exit), so the
+first turn includes a daemon start; the daemon is a separate process from the `hermes acp` viewer.
+If it outlives the run, `hermes gateway stop --all --yes` (scoped to that home) stops it.
+
+★ A source checkout synced with `uv sync --extra acp` needs **`hermes pm repair` once** before the
+daemon can start ("no dependency environment is committed for this install"); the official install
+script already does this.
+
+**Measured (2026-12-02)**: three turns through the bridge (`e2e:real-conversation`), history intact,
+and every row records the real model — `custom:deepseek-v4-pro` served by an OpenAI-compatible
+endpoint configured in `~/.hermes/config.yaml`.
+
+★ **Privately installable**: `OAC_VERIFY_INSTALLER_AGENTS=hermes bash scripts/verify-provision.sh`
+clones the pinned Hermes source and syncs the ACP extra into the cache (it needs `uv`); the same env
+on `verify-run.sh` runs it. If it was not provisioned, the cell is skipped unless
+`OAC_VERIFY_ALLOW_GLOBAL=1`; either way the matrix gives it a throwaway `HERMES_HOME` with the
+operator's config linked in, so a test never writes the real `~/.hermes` state.
+
+### 2.13 `kiro-cli acp` (Kiro CLI, AWS)
+
+`kiro-cli acp` is the documented ACP entry point (JSON-RPC on stdout). It reuses the CLI's own login:
+`kiro-cli login` (browser; the GitHub device-flow path was used here) or `KIRO_API_KEY` for a
+headless Pro subscription. `kiro-cli whoami --format json` is the auth check — `{"account":null}`
+means signed out.
+
+★ A signed-out `kiro-cli acp` may **hang on `initialize`** instead of answering an auth error, so a
+timeout is not proof of a bridge bug; `whoami` decides.
+
+★ It accepts `--agent` / `--model` / `--agent-engine`; the bridge does not send `session/set_model`
+(AGENTS.md rule 6), so a cell gets the CLI's default model (Auto). Model choice is limited on a free
+license; one real turn is the acceptance, not the catalog size.
+
+★ `KIRO_HOME` moves settings/agents/sessions but **not** the credential store (that stays in
+`~/.local/share/kiro-cli`), so the matrix points it at its throwaway workspace and still reuses the
+operator's login — no test session lands in their store.
+
+**Measured (2026-12-02)**: three turns through the bridge, history intact, model recorded as
+`deepseek-3.2`.
+
+★ **Privately installable**: `OAC_VERIFY_INSTALLER_AGENTS=kiro bash scripts/verify-provision.sh`
+runs the vendor installer with a fake `HOME` (the only relocation it supports; when `python3` is
+present the provisioner fetches the 142 MB zip in parallel because the CDN stalls a single
+connection, and the installer still verifies the manifest's SHA-256) and the same env on
+`verify-run.sh` runs it. If it was not provisioned, the cell is skipped unless
+`OAC_VERIFY_ALLOW_GLOBAL=1`. Either way the runner links the login store at
+`<XDG_DATA_HOME>/kiro-cli` (a reference, not a copy) and the matrix points `KIRO_HOME` at a
+throwaway workspace, so the operator's sessions are not touched.
+
 ## 3. The general mapping: lose a capability, see what
 
 | agent lacks | still works | example |
@@ -381,7 +438,7 @@ the profile name is not reliable.
 For the end-to-end layer (real terminal, real turn, assertions on screen):
 
 ```bash
-bash scripts/e2e-agent-matrix.sh     # six agents, one full turn each; an agent's own credentials are BLOCKED, not failed
+bash scripts/e2e-agent-matrix.sh     # eight agents, one full turn each; an agent's own credentials are BLOCKED, not failed
 ```
 
 ★ The `[acp] initialized: {…}` line in the bridge log is **the ground truth for the capability

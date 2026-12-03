@@ -235,7 +235,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   and `dist/` may still hold stale artefacts from source files that have since been deleted → **run `pnpm build` before the e2e**
   (`pnpm e2e` does not do this).
 - ★ **`scripts/e2e-agent-matrix.sh`: real agents end to end** ([claude-acp](https://github.com/agentclientprotocol/claude-agent-acp), [codex-acp](https://github.com/agentclientprotocol/codex-acp), `opencode acp`,
-  `dsh --profile acp`, `qwen --acp`, and gemini's `--acp`). Each runs one full turn on a REAL terminal,
+  `dsh --profile acp`, `qwen --acp`, gemini's `--acp`, `hermes acp`, and `kiro-cli acp`). Each runs one full turn on a REAL terminal,
   asserted on the SCREEN: boots, footer shows a real model, the turn completes, the
   reply — or the agent's own error — renders, and the exit line is ours. An agent's
   own credentials/config produce **BLOCKED** (not our failure): carrying the error
