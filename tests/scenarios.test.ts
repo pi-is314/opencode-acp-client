@@ -1523,6 +1523,67 @@ describe('a follow-up sent while a turn runs (the TUI sends delivery: steer)', (
       deferredRemovals.push(dir);
     }
   });
+
+  it('keeps a queued prompt when the TUI asks to steer it mid-turn (ACP cannot steer)', async () => {
+    // Measured on the owner's machine: a queued message + `PATCH /inbox/:id {delivery:"steer"}`
+    // while a turn was running removed it from the queue, `deliverPending` was a no-op because the
+    // turn was in flight, and the message was never sent — the card stayed in the transcript with no
+    // reply, forever. "Steer" can only mean "send now" (idle) or "stay queued" (busy); never "drop".
+    const dir = mkdtempSync(join(tmpdir(), 'oac-steer-'));
+    const release = join(dir, 'release');
+    try {
+      const url = await start('rich-turn', {
+        FAKE_ACP_REPLY: 'steered-reply',
+        FAKE_ACP_HOLD_ON: 'HOLD_ME',
+        FAKE_ACP_HOLD_RELEASE: release,
+      });
+      const session = await createSession(url);
+      const active = async (): Promise<Record<string, unknown>> =>
+        ((await (await fetch(`${url}/api/session/active`)).json()) as {
+          data: Record<string, unknown>;
+        }).data;
+      const waitFor = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          if (await predicate()) return true;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        return false;
+      };
+
+      const held = fetch(`${url}/api/session/${session}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'HOLD_ME' }),
+      });
+      expect(await waitFor(async () => (await active())[session] !== undefined)).toBe(true);
+
+      const queued = await fetch(`${url}/api/session/${session}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'msg_steer_me', text: 'steered follow up', delivery: 'queue' }),
+      });
+      expect(queued.status).toBe(200);
+
+      // The gesture under test: ask for it now, while the turn is still running.
+      const steer = await fetch(`${url}/api/session/${session}/inbox/msg_steer_me`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ delivery: 'steer' }),
+      });
+      expect(steer.status).toBe(204);
+
+      writeFileSync(release, 'go');
+      await held;
+      expect(await waitFor(async () => (await active())[session] === undefined)).toBe(true);
+
+      // The message must arrive once the turn ends — the whole point of the fix.
+      expect(await waitFor(async () => JSON.stringify(await messages(url, session)).includes('steered follow up'))).toBe(true);
+      expect(JSON.stringify(await messages(url, session))).toContain('steered-reply');
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
 });
 
 describe('an agent that still reports an active prompt', () => {
