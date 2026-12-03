@@ -227,6 +227,22 @@ const toolsOf = (items: Awaited<ReturnType<typeof messages>>) =>
     state: { status: string };
   }>;
 
+/**
+ * Poll until a condition holds.
+ *
+ * ★ These tests used fixed sleeps (600/800 ms) to wait for an async resume, which made them fail
+ * under a loaded gate and pass in isolation — a false red that cost a full gate run. Waiting for the
+ * CONDITION is the same assertion without the guess: if it never holds, the message names what was
+ * missing instead of showing a log that merely had not arrived yet.
+ */
+async function until(what: string, check: () => boolean, ms = 8000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out after ${ms} ms waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 describe('a tool call whose ACP id looks like a content part', () => {
   it('gets the bridge\'s own row id, so classification never depends on id shape', async () => {
     // The official suite proves the client classifies a live tool row from the *event* and not
@@ -1197,7 +1213,9 @@ describe('resuming on an agent that advertises neither load nor resume', () => {
     const url = `http://${host}:${port}`;
     // Touch the session so the resume path runs.
     await fetch(`${url}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await until("the refusal line in the bridge log", () =>
+      logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
+    );
 
     const log = logs.join('\n');
     expect(log).toMatch(/cannot resume 'a-session-this-agent-never-had'/);
@@ -1245,7 +1263,9 @@ describe('resuming on an agent that advertises session/resume', () => {
     const { host, port } = await server.listen();
     const url = `http://${host}:${port}`;
     await fetch(`${url}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await until("the resume line in the bridge log", () =>
+      logs.some((line) => /resumed 'resume-me' without replay/.test(line)),
+    );
 
     const log = logs.join('\n');
     expect(log).toMatch(/resumed 'resume-me' without replay/);
@@ -1910,7 +1930,15 @@ describe('a restore that succeeds teaches the session map', () => {
       // what runs the pre-created resume path (the singular GET would 404: the id
       // is not in the map yet, which is the point of this test).
       await fetch(`${url}/api/session`).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      const pairingSaved = (): boolean => {
+        try {
+          const rows = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { acpSessionId?: string }>;
+          return rows['ses_acp_theagentsession']?.acpSessionId === 'the-agent-session';
+        } catch {
+          return false;
+        }
+      };
+      await until('the pairing to reach the session map', pairingSaved);
 
       const saved = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<
         string,
