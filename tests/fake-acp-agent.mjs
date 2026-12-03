@@ -360,11 +360,19 @@ function configOptionsFor(sessionId, overrides = {}) {
       ],
     })
   } else if (process.env.FAKE_ACP_MODELS === '1') {
-    list.push(modelOption(model))
+    const mOpt = modelOption(model)
+    if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+      mOpt.options.push({ value: '["fake","model-extra"]', name: 'Fake Extra' })
+    }
+    list.push(mOpt)
     if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption())
   }
   if (process.env.FAKE_ACP_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both') {
-    list.push(modeOption(mode))
+    const modeOpt = modeOption(mode)
+    if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+      modeOpt.options.push({ value: 'extra-mode', name: 'Extra Mode', description: 'Extra mode' })
+    }
+    list.push(modeOpt)
   }
   return list
 }
@@ -1464,6 +1472,22 @@ async function onMessage(msg) {
           update: {
             sessionUpdate: 'config_option_update',
             configOptions: loadOptions,
+          },
+        })
+      }
+      if (process.env.FAKE_ACP_COMMANDS === '1') {
+        const commands = [
+          { name: 'greet', description: 'Run the greet skill', input: { hint: 'who to greet' } },
+          { name: 'status', description: 'Show session status' },
+        ]
+        if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+          commands.push({ name: 'extra', description: 'Run the extra skill' })
+        }
+        notify('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: commands,
           },
         })
       }

@@ -243,6 +243,11 @@ interface PendingForm {
   resolve: (answer: ElicitationResponse) => void;
 }
 
+interface ReadLoadWaiter {
+  sessionId: string;
+  wake: () => void;
+}
+
 export class BridgeServer {
   private readonly state = new BridgeState();
   /**
@@ -290,6 +295,9 @@ export class BridgeServer {
    * 200 response and will not re-read on tab switch.
    */
   private readLoad: { sessionId: string; done: Promise<void> } | null = null;
+  private readLoadGrant: ReadLoadWaiter | null = null;
+  private readonly readLoadWaiters: ReadLoadWaiter[] = [];
+  private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
    *
@@ -309,6 +317,12 @@ export class BridgeServer {
    * agent — not once per translator.
    */
   private readonly wiredTranslators = new Map<string, AcpClient>();
+  /** Connection-level log/exit listeners wired once per AcpClient instance (pooled or unpooled). */
+  private readonly loggedAgents = new WeakSet<AcpClient>();
+  /** Per-directory SSE catalog/command fingerprints to suppress redundant invalidations. */
+  private readonly lastModelFingerprints = new Map<string, string>();
+  private readonly lastAgentFingerprints = new Map<string, string>();
+  private readonly lastCommandFingerprints = new Map<string, string>();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** Forms the TUI is showing and the agent is still waiting on, by form id. */
   private readonly pendingForms = new Map<string, PendingForm>();
@@ -404,7 +418,11 @@ export class BridgeServer {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
     this.hub.closeAll();
+    while (this.readLoadWaiters.length > 0) {
+      this.readLoadWaiters.shift()?.wake();
+    }
     for (const shell of [...this.shells.values()]) this.killShell(shell);
     // One connection may back several sessions: dispose each pool once.
     for (const agent of [...this.pools.values()]) await agent.dispose();
@@ -591,7 +609,7 @@ export class BridgeServer {
           // make it the focus, so the model catalog the client asks for next is THIS
           // session's agent (the one the user launched), not whichever restored tab the
           // client happened to read first.
-          this.focus = { id: adopted.session.id, at: Date.now() };
+          this.promoteForeground(adopted.session.id);
           json({ location: this.location, data: adopted.session });
           return;
         }
@@ -646,7 +664,7 @@ export class BridgeServer {
         data: { sessionID: record.session.id, session: record.session },
         location: this.location,
       });
-      this.focus = { id: record.session.id, at: Date.now() };
+      this.promoteForeground(record.session.id);
       // The envelope carries the session's own directory, not the query's: a desktop
       // client filters payloads by the directory they carry, and the session we just
       // built belongs to `directory`, which the body may have named differently.
@@ -682,8 +700,9 @@ export class BridgeServer {
     // dialog then hangs forever.
     const permissionMatch = /^\/api\/session\/([^/]+)\/permission\/([^/]+)\/reply$/.exec(path);
     if (permissionMatch && method === 'POST') {
+      const permSessionId = decodeURIComponent(permissionMatch[1]!);
       const answered = this.replyPermission(
-        decodeURIComponent(permissionMatch[1]!),
+        permSessionId,
         decodeURIComponent(permissionMatch[2]!),
         body,
       );
@@ -693,6 +712,7 @@ export class BridgeServer {
         json({ error: 'permission request not found' }, 404);
         return;
       }
+      if (this.state.get(permSessionId)) this.promoteForeground(permSessionId);
       noContent();
       return;
     }
@@ -1216,19 +1236,7 @@ export class BridgeServer {
           await delay(100);
         }
       }
-      const seen = new Set<string>();
-      const commands: Array<{ name: string; description?: string }> = [];
-      for (const candidate of records) {
-        for (const command of candidate.commands ?? []) {
-          if (seen.has(command.name)) continue;
-          seen.add(command.name);
-          commands.push({
-            name: command.name,
-            ...(command.description !== undefined ? { description: command.description } : {}),
-          });
-        }
-      }
-      json({ location: { directory }, data: commands });
+      json({ location: { directory }, data: this.commandListForDirectory(directory) });
       return;
     }
     if (path === '/api/skill') {
@@ -1298,7 +1306,10 @@ export class BridgeServer {
     }
     // Persistent PTY list. The bridge runs no PTY, so the honest answer is an
     // empty list — the TUI then clears any stale terminal selection.
-    if (/^\/api\/experimental\/session\/[^/]+\/terminal$/.test(path) && method === 'GET') {
+    const terminalMatch = /^\/api\/experimental\/session\/([^/]+)\/terminal$/.exec(path);
+    if (terminalMatch && method === 'GET') {
+      const terminalSessionId = decodeURIComponent(terminalMatch[1]!);
+      if (this.state.get(terminalSessionId)) this.promoteForeground(terminalSessionId);
       located([]);
       return;
     }
@@ -1445,8 +1456,21 @@ export class BridgeServer {
     // The bridge runs no plugins, so the honest answer is "this RPC has no output" — the same
     // truth as the empty lists above, in the shape the schema declares.
     if (/^\/api\/rpc\/[^/]+\/[^/]+$/.test(path)) {
+      const rpcSessionId =
+        method === 'POST' && body && typeof body === 'object'
+          ? (body as { input?: { sessionID?: unknown } }).input?.sessionID
+          : undefined;
+      if (typeof rpcSessionId === 'string' && this.state.get(rpcSessionId)) {
+        this.promoteForeground(rpcSessionId);
+      }
       this.log(`[bridge] ${method} ${path}: no plugin RPC is registered here (answering {output: null})`);
       json({ output: null });
+      return;
+    }
+    if (path === '/api/experimental/job' && method === 'GET') {
+      const jobSessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionID');
+      if (jobSessionId && this.state.get(jobSessionId)) this.promoteForeground(jobSessionId);
+      located([]);
       return;
     }
     this.log(`[bridge] unhandled route: ${method} ${path}`);
@@ -1598,9 +1622,9 @@ export class BridgeServer {
       json({ error: 'session not found', sessionID: sessionId }, 404);
       return;
     }
-    // The client is looking at this session (a read, a prompt, a model pick, a rename): that
-    // is the tab whose agent owns the model catalog. See `noteFocus` for the burst rule.
-    this.noteFocus(record.session.id);
+    // Track foreground vs background-prefetch reads so sequential background tab
+    // prefetches cannot steal focus or block a real tab switch inside FOCUS_GAP_MS.
+    this.recordSessionFocus(req.url, method, rest, record.session.id);
 
     // `POST /api/experimental/session/:id/wait` — the TUI calls this after an interrupt and
     // before staging an undo. The declaration is `successStatus: 204, empty: true`, and the
@@ -2055,23 +2079,9 @@ export class BridgeServer {
         // of the TUI whenever the visible tab's `session/load` took >300ms.
         // Serializing behind `this.readLoad` preserves strict single-flight
         // `session/load` (protecting workspace-locking backends like dsh) while
-        // ensuring every `/message` read returns its real transcript.
-        let joinedSameSession = false;
-        while (this.readLoad) {
-          const inFlight = this.readLoad;
-          if (inFlight.sessionId === record.session.id) {
-            joinedSameSession = true;
-            await inFlight.done;
-            if (req.destroyed || res.destroyed || res.writableEnded) return;
-            break;
-          }
-          await inFlight.done;
-          if (req.destroyed || res.destroyed || res.writableEnded) return;
-        }
-        if (!joinedSameSession && !isSessionReady()) {
-          await this.loadTranscript(record);
-          if (req.destroyed || res.destroyed || res.writableEnded) return;
-        }
+        // prioritizing the focused/viewed tab ahead of background prefetches.
+        await this.loadTranscriptWithPriority(record, req, res, isSessionReady);
+        if (req.destroyed || res.destroyed || res.writableEnded) return;
       }
       // History is whatever the backend replayed on `session/load` - and nothing
       // else. A backend that does not replay simply has none here, which is the
@@ -4434,42 +4444,104 @@ export class BridgeServer {
    * actually reads for this — `session.model.selected`, which writes
    * `session.info[id].model` (the composer and the context meter read that).
    */
+  private commandListForDirectory(directory: string): Array<{ name: string; description?: string }> {
+    const records = this.state
+      .all()
+      .filter((candidate) => (candidate.directory ?? this.options.directory) === directory);
+    const seen = new Set<string>();
+    const commands: Array<{ name: string; description?: string }> = [];
+    for (const candidate of records) {
+      for (const command of candidate.commands ?? []) {
+        if (seen.has(command.name)) continue;
+        seen.add(command.name);
+        commands.push({
+          name: command.name,
+          ...(command.description !== undefined ? { description: command.description } : {}),
+        });
+      }
+    }
+    return commands;
+  }
+
+  private modelCatalogFingerprint(record: SessionRecord): string {
+    const { models } = this.modelCatalog(record);
+    // Sort stably so per-session currentModelId move-to-front doesn't trigger catalog refetches.
+    const normalized = models
+      .map((model) => ({
+        providerID: String(model['providerID'] ?? ''),
+        modelID: String(model['modelID'] ?? model['id'] ?? ''),
+        name: String(model['name'] ?? ''),
+        variants: model['variants'] ?? [],
+        limit: model['limit'] ?? {},
+      }))
+      .sort((a, b) =>
+        `${a.providerID}\0${a.modelID}\0${a.name}`.localeCompare(
+          `${b.providerID}\0${b.modelID}\0${b.name}`,
+        ),
+      );
+    return JSON.stringify(normalized);
+  }
+
+  private agentCatalogFingerprint(record: SessionRecord): string {
+    const entries = this.agentCatalog(record).map((entry) => ({
+      id: entry['id'],
+      ...(entry['value'] !== undefined ? { value: entry['value'] } : {}),
+      name: entry['name'],
+      ...(entry['description'] !== undefined ? { description: entry['description'] } : {}),
+    }));
+    return JSON.stringify(entries);
+  }
+
+  private locationForDirectory(directory: string): Location {
+    return {
+      directory,
+      project: {
+        id: projectIdFor(directory),
+        directory,
+        canonical: directory,
+      },
+    };
+  }
+
+  private emitIfFingerprintChanged(
+    cache: Map<string, string>,
+    directory: string,
+    fingerprint: string,
+    type: string,
+    location: Location,
+  ): boolean {
+    if (cache.get(directory) === fingerprint) return false;
+    cache.set(directory, fingerprint);
+    this.hub.emit({ type, data: {}, location });
+    return true;
+  }
+
   private emitModelUpdated(record: SessionRecord): void {
     const directory = record.directory ?? this.location.directory;
-    this.hub.emit({
-      type: EVENT.modelUpdated,
-      data: {},
-      // The session's own directory, not the bridge's launch one: the client
-      // keys the catalog by this event's location, and `local.model.available()`
-      // looks the selection up under the SESSION's directory. The two differ
-      // after a /cd or when the map stores the physical path (on macOS
-      // /private/var vs /var) — with the launch location here, the refreshed
-      // catalog landed under a key nothing reads and the composer stayed locked.
-      location: {
-        directory,
-        project: {
-          id: projectIdFor(directory),
-          directory,
-          canonical: directory,
-        },
-      },
-    });
+    // The session's own directory, not the bridge's launch one: the client
+    // keys the catalog by this event's location, and `local.model.available()`
+    // looks the selection up under the SESSION's directory. The two differ
+    // after a /cd or when the map stores the physical path (on macOS
+    // /private/var vs /var) — with the launch location here, the refreshed
+    // catalog landed under a key nothing reads and the composer stayed locked.
+    this.emitIfFingerprintChanged(
+      this.lastModelFingerprints,
+      directory,
+      this.modelCatalogFingerprint(record),
+      EVENT.modelUpdated,
+      this.locationForDirectory(directory),
+    );
   }
 
   private emitAgentUpdated(record: SessionRecord): void {
     const directory = record.directory ?? this.location.directory;
-    this.hub.emit({
-      type: EVENT.agentUpdated,
-      data: {},
-      location: {
-        directory,
-        project: {
-          id: projectIdFor(directory),
-          directory,
-          canonical: directory,
-        },
-      },
-    });
+    this.emitIfFingerprintChanged(
+      this.lastAgentFingerprints,
+      directory,
+      this.agentCatalogFingerprint(record),
+      EVENT.agentUpdated,
+      this.locationForDirectory(directory),
+    );
   }
 
   private applyAgentModeUpdate(record: SessionRecord, nextMode: string | undefined): void {
@@ -4610,6 +4682,19 @@ export class BridgeServer {
     return translator;
   }
 
+  private formatAcpLog(line: string): string {
+    return line.startsWith('[acp] ') ? line : `[acp] ${line}`;
+  }
+
+  private wireAgentLogging(agent: AcpClient): void {
+    if (this.loggedAgents.has(agent)) return;
+    this.loggedAgents.add(agent);
+    if (agent.listenerCount('log') === 0) {
+      agent.on('log', (line) => this.log(this.formatAcpLog(line)));
+    }
+    agent.on('exit', ({ code }) => this.log(`[acp] agent exited code=${code}`));
+  }
+
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
     const translator = this.translatorFor(
       record,
@@ -4674,18 +4759,24 @@ export class BridgeServer {
             ...(typeof cmd.input?.hint === 'string' ? { input: { hint: cmd.input.hint } } : {}),
           }));
         record.commands = commands;
-        this.log(`[bridge] agent offers ${commands.length} slash command(s)`);
-        this.hub.emit({
-          type: EVENT.commandUpdated,
-          data: {},
-          location: this.location,
-        });
+        const directory = record.directory ?? this.options.directory;
+        const fingerprint = JSON.stringify(this.commandListForDirectory(directory));
+        if (
+          this.emitIfFingerprintChanged(
+            this.lastCommandFingerprints,
+            directory,
+            fingerprint,
+            EVENT.commandUpdated,
+            this.location,
+          )
+        ) {
+          this.log(`[bridge] agent offers ${commands.length} slash command(s)`);
+        }
         return;
       }
       translator.apply(record, update);
     });
-    agent.on('log', (line) => this.log(`[acp] ${line}`));
-    agent.on('exit', ({ code }) => this.log(`[acp] agent exited code=${code}`));
+    this.wireAgentLogging(agent);
     return translator;
   }
 
@@ -5147,6 +5238,12 @@ export class BridgeServer {
     move(this.agents);
     move(this.pendingAgents);
     move(this.translators);
+    move(this.wiredTranslators);
+    const childTranslator = this.wiredTranslators.get(`${oldId}:child`);
+    if (childTranslator !== undefined) {
+      this.wiredTranslators.delete(`${oldId}:child`);
+      this.wiredTranslators.set(`${newId}:child`, childTranslator);
+    }
     move(this.pendingPermissions);
     move(this.pendingForms);
     // `pendingInbox` is keyed by inbox id (not session); the shell never has one.
@@ -5172,12 +5269,86 @@ export class BridgeServer {
 
   /** Must match the client's mount sync: a tab switch is a mount, a prefetch is a burst. */
   private static readonly FOCUS_GAP_MS = 1000;
+  /** SessionTabsProvider background prefetches request ?limit=20; active tab mounts request ?limit=200. */
+  private static readonly PREFETCH_MESSAGE_LIMIT = 20;
+
+  private readLoadPriority(sessionId: string): number {
+    if (sessionId === this.lastViewedSessionId) return 0;
+    if (sessionId === this.focusRecord()?.session.id) return 1;
+    return 2;
+  }
+
+  private dispatchNextReadLoad(): void {
+    if (this.readLoad || this.readLoadGrant || this.readLoadWaiters.length === 0) return;
+    let bestIndex = 0;
+    let bestPriority = this.readLoadPriority(this.readLoadWaiters[0]!.sessionId);
+    for (let i = 1; i < this.readLoadWaiters.length; i++) {
+      const priority = this.readLoadPriority(this.readLoadWaiters[i]!.sessionId);
+      if (priority < bestPriority) {
+        bestPriority = priority;
+        bestIndex = i;
+        if (priority === 0) break;
+      }
+    }
+    const [next] = this.readLoadWaiters.splice(bestIndex, 1);
+    if (!next) return;
+    this.readLoadGrant = next;
+    next.wake();
+  }
+
+  private async loadTranscriptWithPriority(
+    record: SessionRecord,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    isSessionReady: () => boolean,
+  ): Promise<void> {
+    const isAborted = () => this.closing || req.destroyed || res.destroyed || res.writableEnded;
+    while (this.readLoad || this.readLoadGrant) {
+      if (isAborted()) return;
+      const inFlight = this.readLoad;
+      if (inFlight && inFlight.sessionId === record.session.id) {
+        await inFlight.done;
+        return;
+      }
+      let waiter!: ReadLoadWaiter;
+      const turn = new Promise<void>((resolve) => {
+        waiter = { sessionId: record.session.id, wake: resolve };
+        this.readLoadWaiters.push(waiter);
+      });
+      const onClose = () => {
+        const idx = this.readLoadWaiters.indexOf(waiter);
+        if (idx >= 0) this.readLoadWaiters.splice(idx, 1);
+        waiter.wake();
+      };
+      res.once('close', onClose);
+      try {
+        await turn;
+      } finally {
+        res.off('close', onClose);
+      }
+      if (isAborted() || isSessionReady()) {
+        if (this.readLoadGrant === waiter) {
+          this.readLoadGrant = null;
+          this.dispatchNextReadLoad();
+        }
+        return;
+      }
+      if (this.readLoadGrant === waiter) {
+        this.readLoadGrant = null;
+        break;
+      }
+    }
+    if (!isAborted() && !isSessionReady()) {
+      await this.loadTranscript(record);
+    }
+  }
 
   /**
    * Load one transcript while holding the single-flight `readLoad` slot.
    *
-   * Concurrent `/message` reads for other unloaded sessions await `this.readLoad.done`
-   * before acquiring the slot, keeping `session/load` strictly serialized.
+   * Concurrent `/message` reads for other unloaded sessions wait in `readLoadWaiters`
+   * (waking focused/viewed sessions ahead of background prefetches), keeping
+   * `session/load` strictly serialized.
    */
   private async loadTranscript(record: SessionRecord): Promise<void> {
     const load = (async () => {
@@ -5192,6 +5363,51 @@ export class BridgeServer {
       await load;
     } finally {
       if (this.readLoad?.sessionId === record.session.id) this.readLoad = null;
+      this.dispatchNextReadLoad();
+    }
+  }
+
+  private seedFocusIfUnset(sessionId: string): void {
+    if (!this.focus) this.focus = { id: sessionId, at: Date.now() };
+  }
+
+  private promoteForeground(sessionId: string): void {
+    this.lastViewedSessionId = sessionId;
+    this.focus = { id: sessionId, at: Date.now() };
+  }
+
+  private recordSessionFocus(
+    rawUrl: string | undefined,
+    method: string,
+    rest: string,
+    sessionId: string,
+  ): void {
+    if (rest === '' && method === 'DELETE') return;
+    if (rest === '' && method === 'GET') {
+      this.noteFocus(sessionId);
+      return;
+    }
+    if (rest === '/message' && method === 'GET') {
+      const limit = Number.parseInt(
+        new URL(rawUrl ?? '/', 'http://localhost').searchParams.get('limit') ?? '',
+        10,
+      );
+      if (Number.isFinite(limit) && limit > BridgeServer.PREFETCH_MESSAGE_LIMIT) {
+        this.promoteForeground(sessionId);
+        return;
+      }
+      this.seedFocusIfUnset(sessionId);
+      return;
+    }
+    if (
+      method === 'GET' &&
+      ['/inbox', '/permission', '/form', '/diff', '/terminal', '/todo'].includes(rest)
+    ) {
+      this.seedFocusIfUnset(sessionId);
+      return;
+    }
+    if (method === 'POST' || method === 'PATCH' || method === 'PUT' || (rest === '/export' && method === 'GET')) {
+      this.promoteForeground(sessionId);
     }
   }
 
@@ -5261,8 +5477,9 @@ export class BridgeServer {
             args: binding.args,
             cwd: (record.directory ?? this.options.directory),
             env: this.options.env,
-            onLog: (line) => this.log(`[acp] ${line}`),
+            onLog: (line) => this.log(this.formatAcpLog(line)),
           });
+          this.wireAgentLogging(created);
           this.pools.set(key, created);
           // One handler for the whole connection: route by the ACP session the request
           // names, because the handler is installed once and serves every session.
@@ -5355,7 +5572,7 @@ export class BridgeServer {
             loadTranslator?.mute();
             let collecting = true;
             let emittedModelUpdate = false;
-            agent.on('update', (sessionId, update) => {
+            const onReplayUpdate = (sessionId: string, update: SessionUpdate): void => {
               if (!collecting || sessionId !== record.acpSessionId) return;
               // A replay carries configuration too, and that is not transcript content. Capturing
               // it into `replay` alone meant the catalog stayed on `acp/default` for a whole
@@ -5371,9 +5588,8 @@ export class BridgeServer {
                 // `(unavailable)` and the composer stays locked on the restored session.
                 this.emitModelUpdated(record);
                 emittedModelUpdate = true;
-                if (options?.some(isModeOption)) {
-                  this.emitAgentUpdated(record);
-                }
+                // Wait for reconcileSessionMode() after loadSession finishes before emitting
+                // agent.updated, so transient default mode values during replay don't flip-flop.
                 // The session's own model has to move with it. `session.step.started` carries
                 // `model: record.model ? {...} : undefined`, and the client inserts the assistant
                 // row from that event before dereferencing `message.model.providerID` in its
@@ -5387,7 +5603,8 @@ export class BridgeServer {
                 return;
               }
               replay.push(update);
-            });
+            };
+            agent.on('update', onReplayUpdate);
             this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
             this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
             try {
@@ -5468,6 +5685,7 @@ export class BridgeServer {
               }
             } finally {
               collecting = false;
+              agent.off('update', onReplayUpdate);
               loadTranslator?.unmute();
             }
             const entries = historyFromReplay(replay, { directory });
