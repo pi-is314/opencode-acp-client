@@ -1536,6 +1536,14 @@ async function onMessage(msg) {
           .map((block) => (block && block.type === 'text' ? block.text : ''))
           .join(' ')
         if (text.includes(holdOn)) {
+          if (process.env.FAKE_ACP_HOLD_USAGE === '1') {
+            update(sessionId, {
+              sessionUpdate: 'usage_update',
+              used: 337_161,
+              size: 1_048_576,
+              cost: { amount: 0, currency: 'USD' },
+            })
+          }
           const release = process.env.FAKE_ACP_HOLD_RELEASE
           let done = false
           let timer

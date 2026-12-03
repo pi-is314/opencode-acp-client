@@ -138,6 +138,9 @@ the stable ACP schema: `https://github.com/agentclientprotocol/agent-client-prot
    ★ Only when something genuinely cannot be reproduced in the real TUI (real model quota, a private local config)
    may the owner be asked — and then say what was tried, where it stalled, and what to look at.
 
+9. **Keep your own git identity in PRs.** Never set `user.email` to the maintainer's address or modify
+   `.githooks/pre-commit` to bypass the hook in a PR — keep your own identity and pass `git commit --no-verify` (see §4).
+
 ---
 
 ## 3. Architecture at a glance

@@ -890,6 +890,47 @@ describe('an eager shell that is never used must not be remembered', () => {
   });
 });
 
+describe('waitForCatalog stops when the handshake has answered', () => {
+  // ★ The 12 s deadline is a safety net for an agent that never answers, not a wait for a fact that
+  // is already settled. ACP puts the complete config state in the `session/new` reply, so "answered
+  // with no options" is final. Measured before this: handshake at 601 ms, warning at 12 585 ms, TUI
+  // launched at 12 709 ms — 11.7 s in front of a blank terminal for an agent that has no picker.
+  it('returns promptly when session/new advertises no config options', async () => {
+    const { url, server } = await start({}, { warmCatalog: false });
+    const started = Date.now();
+    await server.waitForCatalog();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(2_000); // was ~12 000 before the early exit
+    // And it still tells the truth about the catalogue: the placeholder, not an invented model.
+    const body = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ providerID: string; id: string }>;
+    };
+    expect(body.data.map((model) => `${model.providerID}/${model.id}`)).toEqual(['acp/default']);
+  });
+
+  // ★ The test that separates this change from "just do not wait": a reply that is merely SLOW must
+  // still be waited for, or the TUI paints its first frame against placeholders and loses the model
+  // picker on every real agent that takes a moment.
+  it('still waits for an empty reply that is merely slow', async () => {
+    const { server } = await start({ FAKE_ACP_DELAY_SESSION_NEW_MS: '1500' }, { warmCatalog: false });
+    const started = Date.now();
+    await server.waitForCatalog();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(1_400); // waited for the reply
+    expect(elapsed).toBeLessThan(5_000); // and did not sit out the deadline
+  });
+
+  it('still waits for a slow reply that carries models', async () => {
+    const { server } = await start(
+      { FAKE_ACP_MODELS: '1', FAKE_ACP_DELAY_SESSION_NEW_MS: '2500' },
+      { warmCatalog: false },
+    );
+    const started = Date.now();
+    await server.waitForCatalog();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2_400);
+  });
+});
+
 describe('cold-start /api/agent without waitForCatalog (no-tui startup race)', () => {
   it('warms the agent on cold GET /api/agent and GET /api/agent/:agentID when no session exists yet', async () => {
     const { url } = await start(

@@ -104,6 +104,75 @@ describe('formFromElicitation', () => {
     });
   });
 
+  // ★ Measured on screen: an agent asked a six-option question and the dialog showed ONE free-text
+  // box ("Type your answer"), while the tool card beside it listed all six. The options were there;
+  // the projection only knew `enum` of strings, so a labelled-choice spelling degraded to text —
+  // which silently changes the question the agent asked.
+  it('maps labelled choices sent as `{label, description}` objects', () => {
+    const mapped = formFromElicitation(
+      'ses_1',
+      'frm_1',
+      form({
+        kiro_login2: {
+          type: 'string',
+          title: '选择 Kiro 登录',
+          enum: [
+            { label: 'Google', description: '个人 Kiro 账号最常见' },
+            { label: 'GitHub', description: '用 GitHub 身份登录。' },
+          ],
+        },
+      }),
+    );
+    expect(mapped.fields[0]).toMatchObject({
+      type: 'string',
+      options: [
+        { value: 'Google', label: 'Google', description: '个人 Kiro 账号最常见' },
+        { value: 'GitHub', label: 'GitHub', description: '用 GitHub 身份登录。' },
+      ],
+    });
+  });
+
+  it('maps `oneOf` const/title choices, keeping the const as the answer value', () => {
+    const mapped = formFromElicitation(
+      'ses_1',
+      'frm_1',
+      form({
+        login: {
+          type: 'string',
+          oneOf: [
+            { const: 'google', title: 'Google' },
+            { const: 'github', title: 'GitHub', description: 'GitHub 身份' },
+          ],
+        },
+      }),
+    );
+    expect(mapped.fields[0]).toMatchObject({
+      options: [
+        { value: 'google', label: 'Google' },
+        { value: 'github', label: 'GitHub', description: 'GitHub 身份' },
+      ],
+    });
+  });
+
+  it('maps `anyOf` the same way, and multiselect items that use it', () => {
+    const mapped = formFromElicitation(
+      'ses_1',
+      'frm_1',
+      form({
+        single: { type: 'string', anyOf: [{ const: 'a', title: 'A' }] },
+        many: {
+          type: 'array',
+          items: { type: 'string', enum: [{ label: 'fast' }, { label: 'safe', description: 'slower' }] },
+        },
+      }),
+    );
+    expect(mapped.fields[0]).toMatchObject({ options: [{ value: 'a', label: 'A' }] });
+    expect(mapped.fields[1]).toMatchObject({
+      type: 'multiselect',
+      options: [{ value: 'fast', label: 'fast' }, { value: 'safe', label: 'safe', description: 'slower' }],
+    });
+  });
+
   it('carries the constraints a select or text input can enforce', () => {
     const mapped = formFromElicitation(
       'ses_1',

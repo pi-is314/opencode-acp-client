@@ -111,7 +111,6 @@ const OPENCODE_OWNED_WORDS = new Set([
  * else (auth, mcp, plugin, upgrade, …) is the user's local opencode business
  * and stays a raw passthrough.
  */
-const WRAPPED_SUBCOMMANDS = new Set(['models', 'api', 'session']);
 
 interface ParsedArgs {
   port: number;
@@ -203,164 +202,6 @@ interface ParsedArgs {
   sessionsWidth?: number;
 }
 
-/**
- * Run a WRAPPED opencode subcommand against a throwaway bridge.
- *
- * `models`/`api`/`session` answer from the server they are pointed at, so the
- * native daemon's answers would be a different world than the TUI the user
- * runs. The bridge starts server-only (no TUI), the opencode binary runs with
- * `--server <bridge>` — its own handler renders, byte-identical formatting —
- * and the exit code is mirrored. The agent must be ready first (`models` reads
- * the catalog the agent's initialize advertises), hence the catalog wait; a
- * user-visible delay is inherent to spawning the agent and is the same delay
- * the TUI pays at startup.
- */
-/**
- * Run a WRAPPED opencode subcommand against a throwaway bridge.
- *
- * `models`/`api`/`session` answer from the server they are pointed at, so the
- * native daemon's answers would be a different world than the TUI the user
- * runs. The bridge starts SERVER-ONLY IN A CHILD PROCESS — ★ not in this
- * process: spawning the opencode binary synchronously (`execFileSync`, so the
- * exit code is ours) blocks this process's event loop, and an in-process HTTP
- * server cannot answer while blocked. Measured: opencode's 5s health probe
- * timed out against a perfectly healthy bridge — the exact bug this child
- * split fixes. The child bridge waits for the agent's catalog (models reads it),
- * then this process runs the opencode binary with `--server <child bridge>`,
- * its own official handler rendering the output, and mirrors the exit code.
- */
-async function runWrappedSubcommand(
-  args: ParsedArgs,
-  binary: { path: string },
-  argv: string[],
-): Promise<void> {
-  const bridgePort = await freePort();
-  const entry = fileURLToPath(import.meta.url);
-  const bridgeEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    OPENCODE_ACP_CLIENT_SESSION_MAP: sessionMapPath(),
-    OPENCODE_ACP_CLIENT_EAGER_CATALOG: '1',
-  };
-  // The child bridge runs this same entry with our server-only plumbing.
-  //
-  // ★ `serve` is the spelling now. This spawn still used `--no-tui --bridge-port --bridge-host`,
-  // which the CLI change removed and now REFUSES by name — so `--standalone` handed the TUI a URL
-  // whose bridge had already exited, and every caller that reads the bridge's own log (all of
-  // `scripts/e2e-real-tui.sh`) waited for lines that could never be written.
-  const bridge = spawn(
-    process.execPath,
-    [
-      entry,
-      'serve',
-      '--port',
-      String(bridgePort),
-      '--hostname',
-      '127.0.0.1',
-      args.directory,
-      '--',
-      args.agentCommand!,
-      ...args.agentArgs,
-    ],
-    { stdio: ['ignore', 'inherit', 'inherit'], env: bridgeEnv },
-  );
-  const url = `http://127.0.0.1:${bridgePort}`;
-  process.stderr.write(`[bridge] answering 'opencode ${args.nativeSubcommand}' from ${url}\n`);
-  try {
-    await waitHealthy(url, 30_000, 500);
-    // Only `models` reads the catalog: its answer IS the agent's model
-    // advertisement, which arrives with the agent's own startup (dsh ~8s).
-    // `api` and `session` answer whatever is there the moment they ask —
-    // waiting for a catalog they do not read once made `api GET /api/info`
-    // sit through a 60s deadline for an agent that never advertises models
-    // (measured: the probe timed out before opencode ever ran).
-    if (args.nativeSubcommand === 'models') {
-      await waitCatalogReady(url, 60_000, 1_000);
-    }
-    // The opencode argv, minus the `-- <agent>` tail, plus --server pointing
-    // here. A user-typed --server must not survive: exactly one server answers.
-    const dash = argv.indexOf('--');
-    const userArgs = (dash === -1 ? argv : argv.slice(0, dash)).filter(
-      (word, i, all) =>
-        !(word === '--server' || all[i - 1] === '--server') && !/^--server=/.test(word),
-    );
-    execFileSync(binary.path, [...userArgs, '--server', url], {
-      stdio: 'inherit',
-      killSignal: 'SIGINT',
-    });
-    process.exitCode = 0;
-  } catch (err) {
-    const status = (err as { status?: number }).status;
-    process.exitCode = status === undefined ? 1 : status;
-  } finally {
-    bridge.kill('SIGTERM');
-    await new Promise<void>((resolve) => {
-      const gone = setTimeout(() => {
-        bridge.kill('SIGKILL');
-        resolve();
-      }, 3_000);
-      bridge.once('exit', () => {
-        clearTimeout(gone);
-        resolve();
-      });
-    });
-  }
-  process.exit(process.exitCode ?? 0);
-}
-
-/** An OS-assigned free TCP port, reserved so the child can race no one. */
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.listen(0, '127.0.0.1', () => {
-      const address = probe.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      probe.close(() => resolve(port));
-    });
-    probe.on('error', reject);
-  });
-}
-
-/** Poll until the child's model catalog is real (not the placeholder). */
-async function waitCatalogReady(url: string, timeoutMs: number, stepMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const response = await fetch(`${url}/api/model`);
-      if (response.ok) {
-        const body = (await response.json()) as {
-          data?: Array<{ providerID?: string; id?: string; modelID?: string }>;
-        };
-        // ★ A real row, by id — not by provider. An agent that groups nothing
-        // (codex-acp) publishes all of its models under the `acp` provider too, so
-        // "some provider is not acp" never became true and this poll ran to its
-        // deadline against an agent that had answered at once.
-        const rows = body.data ?? [];
-        if (rows.some((m) => (m.id ?? m.modelID) !== undefined && (m.id ?? m.modelID) !== 'default')) return;
-      }
-    } catch {
-      // transient — the poll loop is the point
-    }
-    if (Date.now() >= deadline) return;
-    await new Promise((resolve) => setTimeout(resolve, stepMs));
-  }
-}
-
-/** Poll the child bridge's health until it answers or the deadline passes. */
-function waitHealthy(url: string, timeoutMs: number, stepMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  const attempt = async (): Promise<void> => {
-    try {
-      const response = await fetch(`${url}/api/info`);
-      if (response.ok) return;
-    } catch {
-      // not up yet
-    }
-    if (Date.now() >= deadline) throw new Error(`the wrapped-bridge never came up at ${url}`);
-    await new Promise((resolve) => setTimeout(resolve, stepMs));
-    return attempt();
-  };
-  return attempt();
-}
 
 function sameDirectory(a: string, b: string): boolean {
   const normalise = (path: string): string => {
@@ -2934,16 +2775,12 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     const binary = resolveOpenCodeBinary();
     const dashIndex = process.argv.indexOf('--');
     const argv = process.argv.slice(2, dashIndex === -1 ? undefined : dashIndex);
-    if (args.nativeSubcommand && WRAPPED_SUBCOMMANDS.has(args.nativeSubcommand) && args.agentCommand) {
-      // A WRAPPED subcommand: the answer must come from THIS product's server —
-      // the agent's models, the agent's sessions — not opencode's own daemon.
-      // Start the bridge server-only, run the opencode binary with --server
-      // pointing at it (its own official handler renders the output), mirror
-      // the exit code, shut the bridge down. No TUI: the subcommand is not
-      // the TUI. An agent is REQUIRED here — without `-- <agent>` there is
-      // nothing to answer about, and the raw passthrough below handles that.
-      await runWrappedSubcommand(args, binary, argv);
-    }
+    // ★ No wrapped-subcommand branch. `models` / `api` / `session` are opencode's own words and are
+    // REFUSED during parsing (`OPENCODE_OWNED_WORDS`), so this code path could never be reached: a
+    // whole `runWrappedSubcommand` + `waitCatalogReady` pair (with a 60 s deadline and comments
+    // claiming `models` reads our catalogue) existed only to serve it, and one of those comments is
+    // what misled a later investigation. Removed rather than kept "in case" — it answers for a
+    // command this product deliberately does not own.
     try {
       execFileSync(binary.path, argv, { stdio: 'inherit', killSignal: 'SIGINT' });
       process.exit(0);

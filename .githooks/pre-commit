@@ -11,6 +11,7 @@ EXPECTED="359395502+pi-is314@users.noreply.github.com"
 ACTUAL="$(git config user.email)"
 if [ "$ACTUAL" != "$EXPECTED" ]; then
   echo "✗ commit email is '$ACTUAL', expected '$EXPECTED'" >&2
-  echo "  fix: git config user.email $EXPECTED" >&2
+  echo "  maintainer:   git config user.email $EXPECTED" >&2
+  echo "  contributors: keep your own git identity and pass --no-verify" >&2
   exit 1
 fi
