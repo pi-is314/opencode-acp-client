@@ -3105,6 +3105,31 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     return;
   }
 
+  // ★★ One bridge per agent, machine-wide.
+  //
+  // ACP's agent programs are one-writer: two processes serving the same agent (the service's
+  // bridge, plus a `serve` or a launcher that started its own) take turns failing `session/load`
+  // with a bare "Internal error" while each log looks healthy. Measured on the owner's machine: one
+  // `-s` produced two `dsh` processes, the second load was refused, and the TUI showed "could not
+  // load this session" for a conversation that had loaded perfectly in the other process.
+  //
+  // `--standalone` is exempt on purpose: it is the documented "run a private bridge in this
+  // process" escape, and refusing it would remove the only way out of exactly this situation.
+  if (!attachedUrl && !args.standalone && args.agentCommand) {
+    const { readAgentEndpoint } = await import('./service.js');
+    const { agentIdentity } = await import('./agent-identity.js');
+    const identity = agentIdentity(args.agentCommand, args.agentArgs ?? []);
+    const running = readAgentEndpoint(identity);
+    if (running && running.pid !== process.pid) {
+      throw new Error(
+        `the agent '${identity.name}' is already served by pid ${running.pid} at ` +
+          `http://${running.host}:${running.port}\n` +
+          `  attach to it with that URL (\`--server\`), stop it (\`oc-acp-client service stop\`),\n` +
+          `  or run a private bridge for this process with \`--standalone\`.`,
+      );
+    }
+  }
+
   const server = new BridgeServer({
     command: args.agentCommand!,
     // The user's own spelling, kept beside the resolved path so the map and the "is this your
@@ -3160,6 +3185,51 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     ? { host: new URL(attachedUrl).hostname, port: Number(new URL(attachedUrl).port) }
     : await server.listen();
   const url = attachedUrl ?? `http://${host}:${port}`;
+  // ★ A private bridge registers itself too, and removes the record when it goes.
+  //
+  // The registry is how anyone asks "who serves this agent" without parsing `ps` (see
+  // `src/service.ts`), and it was only written by the SERVICE. So a `serve` was invisible: a second
+  // one for the same agent started happily, and both took turns failing `session/load` with a bare
+  // "Internal error". Measured: two `dsh` processes, one conversation loaded in each, neither able
+  // to work. Writing the record here is what makes the guard in `main` able to see it.
+  let registeredEndpointFile: string | undefined;
+  if (!attachedUrl && args.agentCommand) {
+    try {
+      const { agentEndpointFile } = await import('./service.js');
+      const { agentIdentity } = await import('./agent-identity.js');
+      const { writeFileSync, mkdirSync } = await import('node:fs');
+      const { dirname } = await import('node:path');
+      const identity = agentIdentity(args.agentCommand, args.agentArgs ?? []);
+      const file = agentEndpointFile(identity);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(
+        file,
+        `${JSON.stringify(
+          {
+            agent: identity.name,
+            command: identity.command,
+            args: identity.args,
+            host,
+            port,
+            directory: args.directory,
+            pid: process.pid,
+            version: PACKAGE_VERSION,
+            startedAt: Date.now(),
+          },
+          undefined,
+          2,
+        )}\n`,
+      );
+      registeredEndpointFile = file;
+      const cleanup = (): void => {
+        try { rmSync(file, { force: true }); } catch { /* already gone */ }
+      };
+      process.once('exit', cleanup);
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, cleanup);
+    } catch (error) {
+      log(`[bridge] could not register this bridge: ${String(error)} (local serving is unaffected)`);
+    }
+  }
   // Same rule as the log line: the ready line is for scripts that need the port.
   // On a terminal the user never reads it, and it was part of the exit noise.
   if (!args.launch || !process.stdout.isTTY) {
