@@ -281,6 +281,24 @@ and its Timeline logs). The explicit tradeoff is that the TUI's built-in sidebar
 meter (which reads `session.step.ended.tokens`) may temporarily show `>100%` after a heavy
 multi-step turn until the next smaller turn settles.
 
+**Context occupancy vs. per-turn billing:** Mid-turn `usage_update` snapshots
+(`lastContextTokens`) and per-turn `PromptResponse.usage` (`turnPromptTokens`, cleared at
+each turn boundary) are tracked separately alongside an in-memory per-session `usageDialect`
+(`'prompt' | 'context' | undefined`, scoped to the bridge/translator lifetime):
+- `recordPromptUsage` marks the session `'prompt'` whenever numeric `PromptResponse.usage`
+  fields arrive (even all zeros); any later turn settling without `PromptResponse.usage`
+  (cancelled or omitted) emits zeroed tokens on `session.step.ended`.
+- A non-error, non-interrupted turn that receives a valid `usage_update` in that turn
+  without `PromptResponse.usage` marks the session `'context'`, so subsequent turns —
+  including interrupted turns — keep falling back to `lastContextTokens` to preserve the
+  TUI sidebar/footer context meter.
+- While `usageDialect` is still unknown (the first turn per bridge lifetime — including
+  after a restart or resume — before any usage-bearing turn settles cleanly), an interrupted
+  turn suppresses fallback and emits zeroed tokens to prevent a cancelled first turn on
+  dual-reporting agents from leaking context occupancy as uncached billing input (explicit
+  tradeoff: on a pure `usage_update` agent, cancelling the first turn after start/resume
+  before any turn completes emits zeroed tokens for that aborted turn).
+
 ## 5. What you lose when an agent lacks something
 
 | Agent lacks | What still works | What does not |

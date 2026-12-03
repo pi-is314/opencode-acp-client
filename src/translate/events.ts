@@ -26,7 +26,7 @@
  * feature shows up as a log line instead of silence.
  */
 
-import type { BridgeEvent, Location, Part, Message } from '../contract.js';
+import type { BridgeEvent, Location, Part, Message, TokenUsageInfo } from '../contract.js';
 import { EVENT } from '../contract.js';
 import type { BridgeState, SessionRecord } from '../state.js';
 import { UPDATE, type SessionUpdate } from '../acp/types.js';
@@ -92,17 +92,32 @@ function toolInputSummary(input: unknown): string {
   return JSON.stringify(short);
 }
 
+type UsageDialect = 'context' | 'prompt';
+
+function zeroTokens(): TokenUsageInfo {
+  return { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+}
+
 export class AcpTranslator {
   /** Per session+message+kind cursor for the currently open streaming part. */
   private readonly openParts = new Map<string, StreamPartState>();
-  /** Latest ACP usage per session, replayed on `session.step.ended`. */
-  private readonly lastTokens = new Map<string, { input: number; output: number; reasoning: number; cache: { read: number; write: number } }>();
+  /** Latest ACP `usage_update` context occupancy per session, used only as fallback for non-`PromptResponse.usage` agents. */
+  private readonly lastContextTokens = new Map<string, TokenUsageInfo>();
+  /** Per-turn billing tokens from `PromptResponse.usage`, cleared on `beginTurn`/`endTurn`. */
+  private readonly turnPromptTokens = new Map<string, TokenUsageInfo>();
+  /** Sessions that received a valid `usage_update` during the current turn, cleared on `beginTurn`/`endTurn`. */
+  private readonly turnSawUsageUpdate = new Set<string>();
   /** Context window the agent reported (`usage_update.size`), per session. */
   private readonly lastContextSize = new Map<string, number>();
   /** Cumulative session cost, USD only (see applyUsage). */
   private readonly lastCost = new Map<string, number>();
-  /** Sessions that have reported per-turn `PromptResponse.usage` (cumulative in `record.session.tokens`). */
-  private readonly hasPromptUsage = new Set<string>();
+  /**
+   * Usage dialect learned per session (in memory for this translator/bridge lifetime):
+   * - `'prompt'`: bills per turn via `PromptResponse.usage` (cumulative in `record.session.tokens`).
+   * - `'context'`: pure `usage_update` agent (a clean turn saw `usage_update` without `PromptResponse.usage`).
+   * - `undefined`: not yet known (before any usage-bearing turn settles cleanly).
+   */
+  private readonly usageDialect = new Map<string, UsageDialect>();
   /** toolCallId → part id, so updates target the same card. */
   private toolNames = new Map<string, string>();
   private toolInputs = new Map<string, unknown>();
@@ -310,6 +325,8 @@ export class AcpTranslator {
     record.busy = true;
     this.openParts.clear();
     this.toolParts.clear();
+    this.turnPromptTokens.delete(record.session.id);
+    this.turnSawUsageUpdate.delete(record.session.id);
 
     this.sink.emit({
       type: EVENT.turnWait,
@@ -399,31 +416,47 @@ export class AcpTranslator {
     // sidebar's context meter reads them from there and shows nothing without
     // them. `finish` mirrors the ACP stop reason.
     if (messageId) {
-      const tokens = this.lastTokens.get(record.session.id) ?? {
-        input: 0,
-        output: 0,
-        reasoning: 0,
-        cache: { read: 0, write: 0 },
-      };
-      const step = opts.error ? EVENT.stepFailed : EVENT.stepEnded;
-      this.sink.emit({
-        type: step,
-        data: opts.error
-          ? {
-              sessionID: record.session.id,
-              assistantMessageID: messageId,
-              error: { name: 'AcpError', message: opts.error },
-              finish: 'error',
-            }
-          : {
-              sessionID: record.session.id,
-              assistantMessageID: messageId,
-              finish: 'stop',
-              cost: this.lastCost.get(record.session.id) ?? 0,
-              tokens,
-            },
-        location: this.location,
-      });
+      const promptTokens = this.turnPromptTokens.get(record.session.id);
+      const sawUsageUpdate = this.turnSawUsageUpdate.has(record.session.id);
+      this.turnPromptTokens.delete(record.session.id);
+      this.turnSawUsageUpdate.delete(record.session.id);
+      if (opts.error) {
+        this.sink.emit({
+          type: EVENT.stepFailed,
+          data: {
+            sessionID: record.session.id,
+            assistantMessageID: messageId,
+            error: { name: 'AcpError', message: opts.error },
+            finish: 'error',
+          },
+          location: this.location,
+        });
+      } else {
+        // Learn `'context'` only when this clean turn actually received a `usage_update`
+        // and no `PromptResponse.usage`, so a stale snapshot from an earlier aborted
+        // turn cannot mark an empty turn `'context'`.
+        if (
+          !promptTokens &&
+          !opts.interrupted &&
+          sawUsageUpdate &&
+          !this.usageDialect.has(record.session.id) &&
+          this.lastContextTokens.has(record.session.id)
+        ) {
+          this.usageDialect.set(record.session.id, 'context');
+        }
+        const tokens = this.resolveStepTokens(record.session.id, promptTokens);
+        this.sink.emit({
+          type: EVENT.stepEnded,
+          data: {
+            sessionID: record.session.id,
+            assistantMessageID: messageId,
+            finish: 'stop',
+            cost: this.lastCost.get(record.session.id) ?? 0,
+            tokens,
+          },
+          location: this.location,
+        });
+      }
     }
     if (finishing) {
       // Three outcomes, because the client's store switches on all three: it
@@ -651,14 +684,15 @@ export class AcpTranslator {
     }
     this.lastCost.set(record.session.id, cost);
     record.session.cost = cost;
-    // Remembered so `session.step.ended` can carry the same numbers when the agent
-    // does not report `PromptResponse.usage`: the sidebar's context meter reads them
-    // off the assistant row, not off `session.usage.updated`.
-    this.lastTokens.set(record.session.id, tokens);
+    // Remembered so `session.step.ended` can carry context occupancy when a
+    // pure `usage_update` session does not report `PromptResponse.usage`.
+    this.lastContextTokens.set(record.session.id, tokens);
+    this.turnSawUsageUpdate.add(record.session.id);
     // Once a session has accumulated real per-turn `PromptResponse.usage`, keep those
     // cumulative totals on `session.usage.updated` instead of letting a mid-turn
     // context snapshot (`used`, with `output`/`cache` zeroed) wipe `session.tokens`.
-    const sessionTokens = this.hasPromptUsage.has(record.session.id)
+    const isPromptDialect = this.usageDialect.get(record.session.id) === 'prompt';
+    const sessionTokens = isPromptDialect
       ? {
           input: record.session.tokens.input,
           output: record.session.tokens.output,
@@ -666,7 +700,7 @@ export class AcpTranslator {
           cache: { read: record.session.tokens.cache.read, write: record.session.tokens.cache.write },
         }
       : tokens;
-    if (!this.hasPromptUsage.has(record.session.id)) {
+    if (!isPromptDialect) {
       record.session.tokens = {
         input: tokens.input,
         output: tokens.output,
@@ -679,6 +713,22 @@ export class AcpTranslator {
       data: { sessionID: record.session.id, cost, tokens: sessionTokens },
       location: this.location,
     });
+  }
+
+  /**
+   * Resolve `session.step.ended.tokens` purely from this turn's prompt usage and
+   * the session's learned dialect:
+   * - `prompt` sessions never fall back to mid-turn `usage_update` context counts;
+   * - `context` sessions keep `lastContextTokens` (including on interrupts) so the
+   *   sidebar meter stays intact;
+   * - unknown-dialect turns (first turn per bridge/translator lifetime before any
+   *   usage-bearing turn settles cleanly) emit zeroed tokens.
+   */
+  private resolveStepTokens(sessionId: string, promptTokens: TokenUsageInfo | undefined): TokenUsageInfo {
+    if (promptTokens) return promptTokens;
+    const dialect = this.usageDialect.get(sessionId);
+    if (dialect === 'context') return this.lastContextTokens.get(sessionId) ?? zeroTokens();
+    return zeroTokens();
   }
 
   /** The context window the agent reported for this session, if it sent one. */
@@ -702,14 +752,27 @@ export class AcpTranslator {
       thoughtTokens?: unknown;
       cachedReadTokens?: unknown;
       cachedWriteTokens?: unknown;
+      totalTokens?: unknown;
     };
-    const number = (value: unknown): number =>
-      typeof value === 'number' && Number.isFinite(value) ? value : 0;
+    const isFiniteNumber = (value: unknown): value is number =>
+      typeof value === 'number' && Number.isFinite(value);
+    const hasUsageField =
+      isFiniteNumber(raw.inputTokens) ||
+      isFiniteNumber(raw.outputTokens) ||
+      isFiniteNumber(raw.thoughtTokens) ||
+      isFiniteNumber(raw.cachedReadTokens) ||
+      isFiniteNumber(raw.cachedWriteTokens) ||
+      isFiniteNumber(raw.totalTokens);
+    if (!hasUsageField) return;
+    // Receiving numeric `PromptResponse.usage` fields (even all zeros) proves this
+    // session speaks the `PromptResponse.usage` dialect.
+    this.usageDialect.set(record.session.id, 'prompt');
+    const number = (value: unknown): number => (isFiniteNumber(value) ? value : 0);
     const tokens = {
       input: number(raw.inputTokens),
       output: number(raw.outputTokens),
       reasoning: number(raw.thoughtTokens),
-      cache: { read: number(raw.cachedReadTokens), write: number((raw as { cachedWriteTokens?: unknown }).cachedWriteTokens) },
+      cache: { read: number(raw.cachedReadTokens), write: number(raw.cachedWriteTokens) },
     };
     if (
       tokens.input === 0 &&
@@ -726,8 +789,7 @@ export class AcpTranslator {
     // silently lost the heaviest turns from TUI usage plugins (e.g. CacheHit / Timeline);
     // the explicit tradeoff is that the built-in sidebar context meter may temporarily
     // show >100% until the next smaller turn settles.
-    this.lastTokens.set(record.session.id, tokens);
-    this.hasPromptUsage.add(record.session.id);
+    this.turnPromptTokens.set(record.session.id, tokens);
     // `session.usage.updated` carries the cumulative session aggregate (which TUI plugins
     // like CacheHit read via `session.get()`), while `session.step.ended` carries this turn.
     const nextSessionTokens = {
