@@ -170,6 +170,8 @@ export class AcpClient extends EventEmitter<AcpEvents> {
 
   constructor(private readonly options: AcpClientOptions) {
     super();
+    // One pooled AcpClient multiplexes many open tabs (each with an 'update' and 'child' translator).
+    this.setMaxListeners(0);
     this.timeoutMs = options.requestTimeoutMs ?? 120_000;
     // ★ No prompt clock by default (2026-10-20). A real long task was killed
     // twice at 30 minutes while the agent was still working; the TUI showed "timed
