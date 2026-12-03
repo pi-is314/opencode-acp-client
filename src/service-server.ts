@@ -434,6 +434,10 @@ export class Service {
       const args = Array.isArray(input['args']) ? (input['args'] as string[]) : [];
       const directory = typeof input['directory'] === 'string' ? input['directory'] : process.cwd();
       const name = typeof input['name'] === 'string' ? input['name'] : undefined;
+      const requestedPort =
+        typeof input['port'] === 'number' && Number.isInteger(input['port']) && input['port'] > 0
+          ? (input['port'] as number)
+          : undefined;
       const resume =
         typeof input['resume'] === 'object' && input['resume'] !== null
           ? (input['resume'] as { agentSessionId?: string; visibleSessionId?: string })
@@ -445,6 +449,7 @@ export class Service {
             args,
             directory,
             ...(name ? { name } : {}),
+            ...(requestedPort !== undefined ? { port: requestedPort } : {}),
             ...(resume ? { resume } : {}),
           }),
         );
@@ -476,6 +481,8 @@ export class Service {
     args: string[];
     directory: string;
     name?: string;
+    /** A port the caller insists on (a restart restoring a bridge its clients still retry). */
+    port?: number;
     resume?: { agentSessionId?: string; visibleSessionId?: string };
   }): Promise<AgentEndpoint> {
     const identity = agentIdentity(request.command, request.args, {
@@ -507,7 +514,7 @@ export class Service {
         );
       }
     }
-    const port = pinned ?? (await reusablePort(endpointFile)) ?? (await freePort());
+    const port = request.port ?? pinned ?? (await reusablePort(endpointFile)) ?? (await freePort());
     mkdirSync(dirname(endpointFile), { recursive: true });
     const endpoint: AgentEndpoint = {
       agent: identity.name,

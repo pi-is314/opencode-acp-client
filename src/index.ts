@@ -29,10 +29,10 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -202,6 +202,46 @@ interface ParsedArgs {
   sessionsWidth?: number;
 }
 
+
+/**
+ * Which agents a `service restart` should bring back.
+ *
+ * ★ Pure on purpose: the interesting decision is "what is worth restoring", and it is testable
+ * without a service. Only agents whose bridge is actually alive are restored (a record with a dead
+ * pid is debris), de-duplicated by agent name, and ordered so the output is stable.
+ */
+export function agentsToRestore(
+  endpoints: ReadonlyArray<{
+    agent: string;
+    command?: string;
+    args?: readonly string[];
+    directory: string;
+    port?: number;
+    pid?: number;
+    alive?: boolean;
+  }>,
+  isAliveFn: (pid: number) => boolean = isAlive,
+): Array<{ agent: string; command: string; args: string[]; directory: string; port?: number }> {
+  const seen = new Set<string>();
+  const out: Array<{ agent: string; command: string; args: string[]; directory: string; port?: number }> = [];
+  for (const endpoint of endpoints) {
+    if (seen.has(endpoint.agent)) continue;
+    if (!endpoint.command) continue;
+    if (typeof endpoint.pid === 'number' && !isAliveFn(endpoint.pid)) continue;
+    if (endpoint.alive === false) continue;
+    seen.add(endpoint.agent);
+    out.push({
+      agent: endpoint.agent,
+      command: endpoint.command,
+      args: [...(endpoint.args ?? [])],
+      directory: endpoint.directory,
+      ...(typeof (endpoint as { port?: number }).port === 'number'
+        ? { port: (endpoint as { port?: number }).port! }
+        : {}),
+    });
+  }
+  return out;
+}
 
 function sameDirectory(a: string, b: string): boolean {
   const normalise = (path: string): string => {
@@ -1895,6 +1935,21 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   if (action === 'restart') {
     // opencode has `service restart`; stop-then-start is exactly what it does, and doing it here
     // rather than as two commands keeps the window where neither is running as short as the stop.
+    //
+    // ★ But the new service starts with NO agents, and nothing asks it for them: a TUI already on
+    // screen keeps retrying its old bridge URL (`reconnectDelay = 1 s`, and it cannot be told a new
+    // address — the TUI is another process, so the `reconnect` callback opencode injects into its own
+    // in-process client is not available to us). Without this, every open TUI stayed in
+    // "reconnecting" forever. So the agents that were running are re-requested here, and
+    // `#ensureAgent`'s `reusablePort()` binds them back to the SAME ports — the waiting TUIs then
+    // reconnect on their own, about a second later. An in-flight turn is still lost (the agent
+    // process is disposed); no restart can avoid that.
+    const restore = agentsToRestore(readSupervisedEndpoints());
+    // ★ The shutdown deletes each agent's record, and that file is where `reusablePort()` reads the
+    // port to bind again. Save the raw records BEFORE the stop and write them back after it, or the
+    // bridge comes up on a fresh port and the waiting TUIs (which only know the old one) never
+    // reconnect — measured: restored on 52867 while the clients retried 52791.
+    const savedRecords = snapshotAgentRecords();
     const running = findService();
     if (running) await stopService(running.record, 'service restart');
     const record = await ensureService({
@@ -1903,6 +1958,28 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
       ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     });
     process.stdout.write(`${record.url}\n`);
+    restoreAgentRecords(savedRecords);
+    if (restore.length > 0) {
+      const { requestAgent } = await import('./service.js');
+      for (const agent of restore) {
+        try {
+          const endpoint = await requestAgent(record, {
+            command: agent.command,
+            args: agent.args,
+            directory: agent.directory,
+            // The exact port the clients are still retrying — not "whatever the record says".
+            ...(agent.port !== undefined ? { port: agent.port } : {}),
+          });
+          process.stderr.write(
+            `  restored ${agent.agent} on http://${endpoint.host}:${endpoint.port}/ — clients already on screen reconnect by themselves\n`,
+          );
+        } catch (error) {
+          process.stderr.write(
+            `  could not restore ${agent.agent}: ${String(error)} (start it again with \`oc-acp-client -- <agent>\`)\n`,
+          );
+        }
+      }
+    }
     return;
   }
   if (action === 'start') {
@@ -1995,12 +2072,50 @@ function readHelperEndpoint(): { host: string; port: number; binary?: string } |
  * the next start reuses), and a `status` that lists a process nobody can talk to is worse than one
  * that lists nothing.
  */
+/**
+ * The raw `agents/*.json` records, as text.
+ *
+ * Read before a restart and written back after it, so `reusablePort()` can bind each bridge to the
+ * port it had. The shutdown removes these files on purpose (they are its own trace), which is right
+ * for a stop and wrong for a restart whose whole point is that open clients keep working.
+ */
+function snapshotAgentRecords(): Array<{ file: string; body: string }> {
+  const directory = join(serviceDir(), 'agents');
+  if (!existsSync(directory)) return [];
+  const out: Array<{ file: string; body: string }> = [];
+  for (const name of readdirSync(directory)) {
+    if (!name.endsWith('.json')) continue;
+    const file = join(directory, name);
+    try {
+      out.push({ file, body: readFileSync(file, 'utf8') });
+    } catch {
+      /* a half-written record is not worth failing a restart for */
+    }
+  }
+  return out;
+}
+
+/** Put them back, but never overwrite a record the new service already wrote. */
+function restoreAgentRecords(saved: ReadonlyArray<{ file: string; body: string }>): void {
+  for (const { file, body } of saved) {
+    if (existsSync(file)) continue;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, body, { mode: 0o644 });
+    } catch {
+      /* the port is then simply chosen fresh; the client's own retry is the fallback */
+    }
+  }
+}
+
 function readSupervisedEndpoints(): Array<{
   agent: string;
   pid: number;
   host: string;
   port: number;
   directory: string;
+  command?: string;
+  args?: string[];
   remoteUrl?: string;
 }> {
   const directory = join(serviceDir(), 'agents');
@@ -2011,6 +2126,8 @@ function readSupervisedEndpoints(): Array<{
     host: string;
     port: number;
     directory: string;
+    command?: string;
+    args?: string[];
     remoteUrl?: string;
   }> = [];
   for (const name of readdirSync(directory)) {
@@ -2022,6 +2139,8 @@ function readSupervisedEndpoints(): Array<{
         host?: string;
         port?: number;
         directory?: string;
+        command?: string;
+        args?: string[];
         remoteUrl?: string;
       };
       if (!record.agent || typeof record.pid !== 'number' || !isAlive(record.pid)) continue;
@@ -2029,6 +2148,8 @@ function readSupervisedEndpoints(): Array<{
         agent: record.agent,
         pid: record.pid,
         host: record.host ?? '127.0.0.1',
+        ...(typeof record.command === 'string' ? { command: record.command } : {}),
+        ...(Array.isArray(record.args) ? { args: record.args as string[] } : {}),
         ...(record.remoteUrl ? { remoteUrl: record.remoteUrl } : {}),
         port: record.port ?? 0,
         directory: record.directory ?? '',

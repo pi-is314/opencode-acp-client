@@ -212,6 +212,8 @@ export async function requestAgent(
     args: string[];
     directory: string;
     name?: string;
+    /** An exact port to bind (a restart restoring a bridge its clients are still retrying). */
+    port?: number;
     /**
      * ★ The session to attach when this daemon starts.
      *
