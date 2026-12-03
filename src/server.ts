@@ -2347,6 +2347,26 @@ export class BridgeServer {
           return;
         }
         if ((method === 'PATCH' || method === 'POST') && requestedDelivery === 'steer') {
+          // ★ ACP cannot inject a message into a RUNNING turn, so "steer" has exactly two honest
+          // outcomes: deliver it now (nothing is running) or leave it QUEUED. It used to remove the
+          // entry unconditionally and then call `deliverPending`, which is a no-op while a turn is in
+          // flight — the message vanished from the queue and was never sent. Measured on the owner's
+          // machine: `queued prompt msg_…` → `steer msg_… (0 left)` → no `delivering queued prompt`
+          // for that id, and the card sat in the transcript with no reply forever.
+          if (record.busy || this.promptsInFlight.has(sessionId)) {
+            if (entry) entry.delivery = 'queue';
+            this.hub.emit({
+              type: EVENT.inboxDeliveryChanged,
+              data: { sessionID: sessionId, inboxID, delivery: 'queue' },
+              location: this.location,
+            });
+            this.log(
+              `[bridge] steer ${inboxID}: a turn is running and ACP has no mid-turn injection; ` +
+                `kept queued (${this.pendingInbox.size} pending) and it will be sent when the turn ends`,
+            );
+            noContent();
+            return;
+          }
           let remaining = this.pendingInbox.size;
           if (entry) {
             this.pendingInbox.delete(inboxID);
