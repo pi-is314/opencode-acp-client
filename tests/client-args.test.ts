@@ -323,7 +323,14 @@ describe('TUI state isolation from a native opencode install', () => {
   // contract, so it is asserted here as data.
   const saved = { ...process.env };
   const withEnv = <T>(overrides: Record<string, string | undefined>, run: () => T): T => {
-    for (const k of ['OPENCODE_ACP_CLIENT_SHARED_STATE', 'OPENCODE_ACP_CLIENT_ISOLATED_CONFIG']) {
+    // ★ `OPENCODE_ACP_CLIENT_STATE` too: the gate exports it (its own temp dir), and these tests
+    // assert the DEFAULT home layout. Inheriting it made them fail for a correct reason — the roots
+    // follow the relocated state, which is the behaviour pinned by the test right below.
+    for (const k of [
+      'OPENCODE_ACP_CLIENT_SHARED_STATE',
+      'OPENCODE_ACP_CLIENT_ISOLATED_CONFIG',
+      'OPENCODE_ACP_CLIENT_STATE',
+    ]) {
       delete process.env[k];
     }
     Object.assign(process.env, overrides);
@@ -404,6 +411,15 @@ describe('TUI state isolation from a native opencode install', () => {
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
       removeDirSync(dir);
     }
+  });
+
+  it('follows a relocated state directory instead of the home default', () => {
+    // A gate owns its state directory; the per-agent roots (tabs.json, the db) have to move with
+    // it, or a gate writes each TUI's tabs into the owner's home — measured on `verify:version`.
+    const relocated = withEnv({ OPENCODE_ACP_CLIENT_STATE: '/tmp/oac-relocated-state' }, () =>
+      isolatedTuiRoots({ command: 'fake', args: [] }),
+    );
+    expect(relocated!['XDG_STATE_HOME']).toMatch(/^\/tmp\/oac-relocated-state\/opencode\/fake-[0-9a-f]{8}\/state$/);
   });
 
   it('optional private config root, and an explicit opt-out for a shared world', () => {
