@@ -23,7 +23,16 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-export const SERVICE_CONFIG_KEYS = ['disabled', 'hostname', 'port', 'password', 'cors', 'env', 'remote'] as const;
+export const SERVICE_CONFIG_KEYS = [
+  'disabled',
+  'hostname',
+  'port',
+  'ports',
+  'password',
+  'cors',
+  'env',
+  'remote',
+] as const;
 export type ServiceConfigKey = (typeof SERVICE_CONFIG_KEYS)[number];
 
 export interface ServiceConfigInfo {
@@ -32,6 +41,8 @@ export interface ServiceConfigInfo {
   port?: number;
   password?: string;
   cors?: string[];
+  /** Pinned ports by agent identity: `service set ports "dsh fish=12305,dsh --profile acp=12306"`. */
+  ports?: Record<string, number>;
   env?: Record<string, string>;
   /**
    * Remote access through a tunnel provider. `true` means "the user asked for it"; the route the
@@ -89,6 +100,19 @@ function coerce(key: ServiceConfigKey, value: string): unknown {
       const port = Number(value);
       if (!Number.isInteger(port) || port < 1 || port > 65_535) fail(`\`port\` takes 1-65535, not "${value}"`);
       return port;
+    }
+    case 'ports': {
+      const ports: Record<string, number> = {};
+      for (const pair of value.split(',')) {
+        const at = pair.lastIndexOf('=');
+        if (at <= 0) fail(`\`ports\` takes "agent=port" pairs, not "${pair.trim()}"`);
+        const name = pair.slice(0, at).trim();
+        const port = Number(pair.slice(at + 1).trim());
+        if (!name) fail('`ports` needs an agent name before "="');
+        if (!Number.isInteger(port) || port < 1 || port > 65_535) fail(`port for "${name}" must be 1-65535`);
+        ports[name] = port;
+      }
+      return ports;
     }
     case 'cors':
       // opencode stores a list; a comma-separated word is the shell's way of writing one.
@@ -188,6 +212,11 @@ export function formatServiceConfig(config: ServiceConfigInfo, key?: string): st
     }
     const value = (config as Record<string, unknown>)[key];
     if (value === undefined) return '';
+    if (key === 'ports' && value && typeof value === 'object') {
+      return Object.entries(value as Record<string, number>)
+        .map(([name, port]) => `${name}=${port}`)
+        .join(',');
+    }
     if (key === 'env' && value && typeof value === 'object') {
       return Object.entries(value as Record<string, string>)
         .map(([name, v]) => `${name}=${v}`)

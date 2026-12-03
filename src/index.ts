@@ -215,6 +215,7 @@ export function agentsToRestore(
     agent: string;
     command?: string;
     args?: readonly string[];
+    typed?: string;
     directory: string;
     port?: number;
     pid?: number;
@@ -230,10 +231,14 @@ export function agentsToRestore(
     if (typeof endpoint.pid === 'number' && !isAliveFn(endpoint.pid)) continue;
     if (endpoint.alive === false) continue;
     seen.add(endpoint.agent);
+    // ★ Restore with the command the user typed: registering the resolved path invents a second
+    // identity for the same program (see the `typed` comment in `service-server.ts`).
+    const typed = endpoint.typed ?? endpoint.command;
+    const spoken = typed.split(' ');
     out.push({
       agent: endpoint.agent,
-      command: endpoint.command,
-      args: [...(endpoint.args ?? [])],
+      command: spoken[0] ?? endpoint.command,
+      args: spoken.length > 1 ? spoken.slice(1) : [...(endpoint.args ?? [])],
       directory: endpoint.directory,
       ...(typeof (endpoint as { port?: number }).port === 'number'
         ? { port: (endpoint as { port?: number }).port! }
@@ -2140,6 +2145,7 @@ function readSupervisedEndpoints(): Array<{
   directory: string;
   command?: string;
   args?: string[];
+  typed?: string;
   remoteUrl?: string;
 }> {
   const directory = join(serviceDir(), 'agents');
@@ -2165,6 +2171,7 @@ function readSupervisedEndpoints(): Array<{
         directory?: string;
         command?: string;
         args?: string[];
+        typed?: string;
         remoteUrl?: string;
       };
       if (!record.agent || typeof record.pid !== 'number' || !isAlive(record.pid)) continue;
@@ -2173,6 +2180,7 @@ function readSupervisedEndpoints(): Array<{
         pid: record.pid,
         host: record.host ?? '127.0.0.1',
         ...(typeof record.command === 'string' ? { command: record.command } : {}),
+        ...(typeof record.typed === 'string' ? { typed: record.typed } : {}),
         ...(Array.isArray(record.args) ? { args: record.args as string[] } : {}),
         ...(record.remoteUrl ? { remoteUrl: record.remoteUrl } : {}),
         port: record.port ?? 0,
@@ -2280,6 +2288,7 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     ...(serviceConfig.port !== undefined ? { agentPort: serviceConfig.port } : {}),
     ...(serviceConfig.env ? { agentEnv: serviceConfig.env } : {}),
     ...(serviceConfig.cors ? { cors: serviceConfig.cors } : {}),
+    ...(serviceConfig.ports ? { agentPorts: serviceConfig.ports } : {}),
     ...(typeof serviceConfig.remote === 'object' && serviceConfig.remote?.salt
       ? { remoteSalt: serviceConfig.remote.salt }
       : {}),

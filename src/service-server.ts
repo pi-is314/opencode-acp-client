@@ -53,6 +53,8 @@ export interface ServiceOptions {
   readonly agentEnv?: Record<string, string>;
   /** CORS origins for the agent bridges (`service set cors a,b`). */
   readonly cors?: string[];
+  /** Pinned ports by agent identity (`service set ports "dsh fish=12305,…"`). */
+  readonly agentPorts?: Record<string, number>;
   /**
    * The salt remote routes are derived from (`service set remote true`). Present = remote access is
    * on; the routes themselves are `routeFor(salt, agent)` so they survive a restart.
@@ -514,7 +516,15 @@ export class Service {
         );
       }
     }
-    const port = request.port ?? pinned ?? (await reusablePort(endpointFile)) ?? (await freePort());
+    // ★ A pinned port the caller/reverse proxy relies on: explicit request, then the config map by
+    // IDENTITY, then the single `service set port`, then the record's port, then anything free.
+    const configuredPort = this.options.agentPorts?.[identity.name];
+    const port =
+      request.port ??
+      configuredPort ??
+      pinned ??
+      (await reusablePort(endpointFile)) ??
+      (await freePort());
     mkdirSync(dirname(endpointFile), { recursive: true });
     const endpoint: AgentEndpoint = {
       agent: identity.name,
@@ -526,6 +536,11 @@ export class Service {
       pid: 0,
       version: this.options.version,
       startedAt: Date.now(),
+      // ★ The command as the user TYPED it. `command` is the resolved path, and restoring from that
+      // path re-registers the agent under a different identity (measured: a restart turned
+      // `dsh fish` into `…/@deepseek-ai/dsh/lib/bin.js fish`, which is a second agent for the same
+      // program — the two-writers failure this project keeps fixing).
+      typed: request.command,
     };
 
     // ★ In-process, not a child. The service IS the tree now (opencode's shape): one process

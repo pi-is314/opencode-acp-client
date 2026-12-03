@@ -51,6 +51,8 @@ export interface ServiceRecord {
    */
   url: string;
   pid: number;
+  /** The command as the user typed it, when the writer recorded it (restores must use this). */
+  typed?: string;
   /** `https://<route>.<provider>` when remote access is on for this agent. */
   remoteUrl?: string;
   /** The password the web UI and the credentialed clients use. Never logged. */
@@ -171,6 +173,8 @@ export function agentEndpointFile(
 
 export interface AgentEndpoint {
   agent: string;
+  /** The command as the user typed it; a restore must use THIS, not the resolved path. */
+  typed?: string;
   command: string;
   args: string[];
   host: string;
