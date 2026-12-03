@@ -19,6 +19,8 @@
  *   FAKE_ACP_TOOL=1                  emit a tool_call + tool_call_update
  *   FAKE_ACP_PLAN=1                  emit a plan update (todos)
  *   FAKE_ACP_PERMISSION=allow|reject ask for permission and require an answer
+ *   FAKE_ACP_PERMISSION_OPTIONS=default|always|allow-only|reject-always-only
+ *                                    choose which permission options askPermission offers
  *   FAKE_ACP_HANG=1                  never answer session/prompt (timeout test)
  *   FAKE_ACP_HANG_TOOL=1             with HANG: a shell tool in flight, failed only AFTER the cancel
  *   FAKE_ACP_CALLBACK=fs/read_text_file   call back into the client
@@ -444,6 +446,30 @@ async function gate(label) {
   }
 }
 
+function permissionOptionsForEnv() {
+  const mode = process.env.FAKE_ACP_PERMISSION_OPTIONS;
+  if (mode === 'always') {
+    return [
+      { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' },
+      { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+    ];
+  }
+  if (mode === 'allow-only') {
+    return [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }];
+  }
+  if (mode === 'reject-always-only') {
+    return [
+      { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject-always', name: 'Reject always', kind: 'reject_always' },
+    ];
+  }
+  return [
+    { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+  ];
+}
+
 async function askPermission(sessionId, toolCallId) {
   const id = `perm-${toolCallId}`
   const answer = await new Promise((resolve) => {
@@ -455,10 +481,7 @@ async function askPermission(sessionId, toolCallId) {
       params: {
         sessionId,
         toolCall: { toolCallId },
-        options: [
-          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
-        ],
+        options: permissionOptionsForEnv(),
       },
     })
   })
@@ -612,7 +635,10 @@ async function runPrompt(sessionId, prompt) {
       status: 'pending',
       rawInput: { danger: true },
     })
-    const rejected = outcome?.outcome === 'cancelled' || outcome?.optionId === 'reject-once'
+    const rejected =
+      outcome?.outcome === 'cancelled' ||
+      outcome?.optionId === 'reject-once' ||
+      outcome?.optionId === 'reject-always'
     // Report the outcome the client sent, so a test can prove the answer actually
     // reached the agent — not merely that the bridge emitted its own events.
     for (const chunk of chunksOf(`PERM ${JSON.stringify(answer?.outcome ?? null)}`)) {

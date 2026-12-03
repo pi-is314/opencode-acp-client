@@ -224,7 +224,7 @@ string `["provider","model"]`, reasoning effort as `thought_level`, and modes as
 |---|---|
 | `GET /api/permission/request` | `{location, data:[…]}` |
 | `GET /api/session/:id/permission` | same, for one session |
-| `POST /api/session/:id/permission/:rid/reply` | 204; accepts the TUI's `{reply:"once"\|"always"\|"reject"}`. **404** when the request is already answered, expired or cancelled by an interrupt — a terminal answer, so the dialog can recover instead of believing it replied |
+| `POST /api/session/:id/permission/:rid/reply` | 204; accepts the TUI's `{decision:"once"\|"always"\|"reject"}` (and legacy `{reply}`). **404** when the request is already answered, expired or cancelled by an interrupt — a terminal answer, so the dialog can recover instead of believing it replied |
 
 **Route order matters**: this reply route must be registered *before*
 `/api/session/:id(/.*)`, which would otherwise swallow it, answer 204, and leave
