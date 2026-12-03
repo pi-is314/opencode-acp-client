@@ -41,7 +41,19 @@ describe('the password guards /api/*, not just the page', () => {
   });
 
   it('never asks the machine itself, whichever loopback spelling arrives', () => {
-    for (const remoteAddress of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+    // ★ opencode's predicate, not a hand-written list: any 127.* IPv4 is local, plus the IPv6 and
+    // IPv4-mapped spellings and the `.localhost` names. A `127.0.0.2` connection is local to
+    // native opencode, so requiring a password for it here would be a divergence.
+    for (const remoteAddress of [
+      '127.0.0.1',
+      '127.0.0.2',
+      '::1',
+      '::ffff:127.0.0.1',
+      '::ffff:127.0.0.5',
+      'localhost',
+      'foo.localhost',
+      'localhost.',
+    ]) {
       expect(passwordRequiredFor({ path: '/api/info', password: 'secret', remoteAddress })).toBe(false);
     }
   });
@@ -49,6 +61,12 @@ describe('the password guards /api/*, not just the page', () => {
   it('leaves the page public, so it can paint its own sign-in screen', () => {
     expect(passwordRequiredFor({ path: '/', password: 'secret', remoteAddress: '10.1.2.3' })).toBe(false);
     expect(passwordRequiredFor({ path: '/assets/app.js', password: 'secret', remoteAddress: '10.1.2.3' })).toBe(false);
+  });
+
+  it('still treats a LAN address as foreign, including IPv4-mapped IPv6', () => {
+    for (const remoteAddress of ['10.1.2.3', '::ffff:10.1.2.3', '2001:db8::1', '192.168.1.9']) {
+      expect(passwordRequiredFor({ path: '/api/info', password: 'secret', remoteAddress })).toBe(true);
+    }
   });
 
   it('asks nothing of anyone when no password is configured (the TUI and desktop case)', () => {

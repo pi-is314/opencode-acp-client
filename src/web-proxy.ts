@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import * as http from 'node:http';
 import * as https from 'node:https';
 
@@ -185,15 +186,33 @@ export function passwordRequiredFor(input: {
 }): boolean {
   if (!input.password) return false;
   if (!input.path.startsWith('/api/')) return false;
-  const address = input.remoteAddress ?? '';
-  return address !== '127.0.0.1' && address !== '::1' && address !== '::ffff:127.0.0.1';
+  return !isLoopbackHost(input.remoteAddress ?? '');
+}
+
+/**
+ * Is this address the machine itself?
+ *
+ * ★ opencode's own predicate, mirrored deliberately: `packages/cli/src/services/service-urls.ts`
+ * after upstream `775010069b` ("fix(cli): correctly identify localhost loopback URLs"). Its rule —
+ * `localhost`, `*.localhost`, a trailing dot, `::1`, `[::1]`, and ANY `127.*` IPv4 (not just
+ * `.0.1`) — is the one the password boundary is drawn on, so it must not be re-invented here:
+ * a `127.0.0.2` connection is local to opencode and would need a password here, which is this
+ * project's definition of a defect (a behaviour that differs from native opencode).
+ *
+ * The `::ffff:` prefix is stripped first: a socket that reached us over IPv4-mapped IPv6 reports
+ * `::ffff:127.0.0.1`, which the string-compare version happened to cover and the general one
+ * would not.
+ */
+export function isLoopbackHost(address: string): boolean {
+  const normalized = address
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+    .replace(/^::ffff:/i, '');
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) return true;
+  if (normalized === '::1') return true;
+  return isIP(normalized) === 4 && normalized.startsWith('127.');
 }
 
 export function isLoopback(request: http.IncomingMessage): boolean {
-  const address = request.socket.remoteAddress ?? '';
-  return (
-    address === '127.0.0.1' ||
-    address === '::1' ||
-    address === '::ffff:127.0.0.1'
-  );
+  return isLoopbackHost(request.socket.remoteAddress ?? '');
 }
