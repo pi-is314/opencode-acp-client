@@ -27,6 +27,20 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
+
+# ★ This run owns its state directory.
+#
+# `verify-run.sh` (the private gate) already redirected it; this entry point did not, so
+# `pnpm verify` / `verify:version` used the OWNER'S `~/.opencode-acp-client` — and the service step
+# then attached the owner's leftover `service` instead of starting one (measured: `verify:version
+# 2.4.4` reused an orphan service from 01:35, that service took the fake agent's bridge, and the
+# real-TUI step's own `serve` was refused by the one-writer guard, so the gate failed at
+# "the adapter never came up" with an empty bridge log). A gate must never depend on what the owner
+# happens to have running, and must never leave its bridges in the owner's registry.
+if [ -z "${OPENCODE_ACP_CLIENT_STATE:-}" ]; then
+  VERIFY_OWN_STATE="$(mktemp -d)"
+  export OPENCODE_ACP_CLIENT_STATE="$VERIFY_OWN_STATE"
+fi
 SPEC="${OPENCODE_SPEC:-$REPO/.cache/openapi.json}"
 PY="${PYTHON:-python3}"
 SPEC_URL="https://opencode.ai/v2/openapi.json"
@@ -39,7 +53,7 @@ pnpm typecheck || fail "typecheck"
 
 step "unit tests (0 skipped)"
 TEST_OUT="$(mktemp)"
-trap 'rm -f "$TEST_OUT"' EXIT
+trap 'rm -f "$TEST_OUT"; [ -z "${VERIFY_OWN_STATE:-}" ] || rm -rf "$VERIFY_OWN_STATE"' EXIT
 pnpm test 2>&1 | tee "$TEST_OUT" || fail "unit tests"
 ESC=$'\033'
 TEST_CLEAN="$(sed -E "s/${ESC}\\[[0-9;]*m//g" "$TEST_OUT")"
