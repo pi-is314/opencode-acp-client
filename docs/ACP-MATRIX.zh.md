@@ -181,6 +181,20 @@ opencode v2 **只发**这个 unstable 的结果字段，从不发 `usage_update`
 静默丢失最重的回合；对应的取舍是：TUI 内置侧栏的上下文占比（读 `session.step.ended.tokens`）
 在重回合结束后可能短暂显示 `>100%`，直到下一轮较小的回合完成。
 
+**上下文占用与单回合账单分离：** 回合中 `usage_update` 快照（`lastContextTokens`）与单回合
+`PromptResponse.usage`（`turnPromptTokens`，在每个回合边界清空）分开维护，并在内存中按
+bridge/translator 生命周期记录会话的 `usageDialect`（`'prompt' | 'context' | undefined`）：
+- `recordPromptUsage` 只要收到带数值字段的 `PromptResponse.usage`（即便全零）即将会话标记
+  为 `'prompt'`；此后任何未收到 `PromptResponse.usage` 的结束回合（包括取消或省略 `usage`）
+  在 `session.step.ended` 上均输出全零 token。
+- 正常完成（非错误且未被取消）、本回合内确实收到过有效 `usage_update` 但未收到
+  `PromptResponse.usage` 的回合会将会话标记为 `'context'`；此后的回合（包括被取消的回合）
+  仍回退到 `lastContextTokens`，以保留 TUI 侧栏与页脚的上下文占用显示。
+- 当 `usageDialect` 仍未知（当前 bridge 生命周期内的首轮——含重启或恢复会话后尚无带用量
+  回合正常完成前的首轮）时，被取消的回合抑制回退并输出全零 token，避免同时上报两者的
+  agent 在首轮被取消时把上下文占用当作未缓存 input 上报（对应取舍：纯 `usage_update` agent
+  若在启动/恢复后的首轮尚未完成前就被取消，该被取消回合会输出全零 token）。
+
 ## 5. agent 缺某个能力时，你会失去什么
 
 | agent 缺少 | 仍然可用 | 不再可用 |
