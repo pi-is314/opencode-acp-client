@@ -612,6 +612,31 @@ export class BridgeServer {
       // conversations. Semantics follow the published store
       // (`packages/core/src/session/store.ts`, `SessionStore.list`).
       const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      // ★ The list is map ∪ state, not state alone.
+      //
+      // The bridge only materialises a session when something loads it (a TUI tab, a resume, a
+      // prompt), so a fresh bridge listed ONE session while `session list` showed three — measured
+      // on the owner's machine after a restart: `/api/session` answered the charon session only.
+      // Native opencode's server owns its database, so its list is complete; ours has to say what it
+      // REMEMBERS, and the agent-side load happens when a row is opened — an implementation detail
+      // the user should not have to perceive, so these rows carry no "unloaded" marker.
+      const known = new Set(this.state.all().map((r) => r.session.id));
+      const binding = this.agentBinding();
+      const remembered = this.sessionMap
+        .entries()
+        .filter(
+          ([id, entry]) =>
+            !known.has(id) &&
+            entry.agent !== undefined &&
+            agentBindingKey(entry.agent) === agentBindingKey(binding),
+        )
+        .map(([id, entry]) => ({
+          id,
+          title: entry.title ?? id,
+          location: { directory: entry.directory ?? this.options.directory },
+          model: { id: 'default', providerID: PLACEHOLDER_BACKEND },
+          time: { created: entry.createdAt ?? entry.updatedAt, updated: entry.updatedAt },
+        }));
       json({
         location: this.location,
         // ★ Every row carries a `model`, even before one is known.
@@ -624,11 +649,14 @@ export class BridgeServer {
         // as soon as the agent says what it is really using (the placeholder is not a "real model",
         // so adoption still happens).
         data: sessionListQuery(
-          this.state.all().map((r) =>
-            r.session.model
-              ? r.session
-              : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
-          ),
+          [
+            ...this.state.all().map((r) =>
+              r.session.model
+                ? r.session
+                : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
+            ),
+            ...remembered,
+          ],
           query,
         ),
         cursor: {},
