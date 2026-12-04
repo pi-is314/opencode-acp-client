@@ -107,6 +107,11 @@ describe('the session list says what the bridge REMEMBERS', () => {
       await fetch(`${url}/api/session?location%5Bdirectory%5D=${encodeURIComponent('/w/first')}`)
     ).json()) as { data: Array<{ id: string }> };
     expect(scoped.data.map((row) => row.id)).toEqual(['ses_one']);
+    // The web UI uses the plain spelling, the desktop the `location[...]` one.
+    const plain = (await (
+      await fetch(`${url}/api/session?directory=${encodeURIComponent('/w/first')}`)
+    ).json()) as { data: Array<{ id: string }> };
+    expect(plain.data.map((row) => row.id)).toEqual(['ses_one']);
     const both = (await (await fetch(`${url}/api/session`)).json()) as { data: Array<{ id: string }> };
     // The unscoped list may also carry a session the route materialised for the asked directory.
     expect(both.data.map((row) => row.id)).toEqual(expect.arrayContaining(['ses_one', 'ses_two']));

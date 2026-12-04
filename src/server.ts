@@ -683,7 +683,12 @@ export class BridgeServer {
             // and scopes the answer per location, so we filter the same way: canonical compare,
             // because the client and the map spell a path differently (a trailing slash, a
             // symlinked prefix). No parameter = the whole list, which is what the TUI asks for.
-            const asked = query.get('location[directory]');
+            // ★ The web UI asks a project with a PLAIN `directory` query
+            // (`?limit=114&order=desc&parentID=null&directory=%2Fhome%2F…`), measured on the
+            // owner's page — not the `location[directory]` the desktop uses. Both spellings
+            // mean the same thing here; missing the plain one is why the first fix changed
+            // nothing on screen.
+            const asked = query.get('location[directory]') ?? query.get('directory');
             if (!asked) return true;
             const directory = row.location?.directory;
             return typeof directory === 'string' && canonicalPath(directory) === canonicalPath(asked);
