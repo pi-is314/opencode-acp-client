@@ -1218,6 +1218,18 @@ describe('resuming on an agent that advertises neither load nor resume', () => {
       () => logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
       20_000,
     );
+    // ★ Wait for the line that is printed AFTER the rewrite, not the "cannot resume" one.
+    //
+    // Measured: the refusal line is logged BEFORE `await agent.newSession()` and before
+    // `record.acpSessionId` is rewritten to the rescued id, so a GET right after it races the
+    // rescue and can still see the dead id. Alone the race never lost (430 ms); under the full
+    // suite's parallelism it lost twice in a row (17-65 load avg). The "new agent session" line
+    // below is emitted only once the rewrite has happened, so waiting for it is deterministic.
+    await until(
+      "the rescued session id in the bridge log",
+      () => logs.some((line) => /\[bridge\] new agent session .* under 'a-session-this-agent-never-had'/.test(line)),
+      20_000,
+    );
 
     const log = logs.join('\n');
     expect(log).toMatch(/cannot resume 'a-session-this-agent-never-had'/);
