@@ -265,3 +265,23 @@ build before installing:
 allowBuilds:
   '@opencode/cli': true
 ```
+
+### Composer per-agent model slots (`Shift+Tab`) vs. `POST /api/session`
+
+opencode v2 tracks a separate model/variant selection per agent (`newSessionModelByLocationAgent` on
+Home, `selectionBySessionAgent` inside a session), so cycling ACP modes with `Shift+Tab` before
+`<ENTER>` can switch the model shown in the composer if a different model was previously used under
+that mode.
+
+- **Do not populate `Agent.Info.model` in `GET /api/agent` (`agentCatalog`):** opencode resolves
+  `newSessionModelByLocationAgent[location:agent]` before `agent.model`, so setting `model` on
+  `/api/agent` entries still loses whenever `/new` or the model picker has populated that slot,
+  while mutating `/api/agent` on every model pick would churn `agent.updated` across all tabs.
+- **Why `POST /api/session` must reconcile the full `(agent, model, variant)` combo:** After
+  `<ENTER>` on Home, `selectionBySessionAgent[id]` is empty, so the session footer reads
+  `store.session.info[id]` directly (overwritten by the `POST /api/session` response and any
+  `session.model.selected` / `session.agent.selected` SSE event). Moreover, Home `!shell`
+  (`<ENTER>` on a `!command`) sends only `POST /api/session` + `POST /api/session/:id/shell` —
+  it never follows up with `POST /agent` or `POST /model`. Both warm-shell adoption and cold
+  `session/new` must therefore push `model`, `mode`, and `variant` to the agent (under muted
+  config updates) before returning `POST /api/session`.

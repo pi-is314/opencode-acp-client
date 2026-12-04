@@ -32,6 +32,9 @@
  *                                    qwen 0.26.7 really sends. The two agree on the ids.
  *   FAKE_ACP_LEGACY_MODES=1          session/new/load/resume advertise ACP `modes` (`code|architect|ask`) + `session/set_mode`
  *   FAKE_ACP_MODE_IN_REPLY=1         include `[mode=<current>]` in prompt replies
+ *   FAKE_ACP_COMBO_IN_REPLY=1        include `[mode=<m> model=<id> effort=<e>]` in prompt replies
+ *   FAKE_ACP_ECHO_CONFIG_UPDATE=1    emit `config_option_update` on `set_config_option` / `set_mode`,
+ *                                    and reject mid-turn config switches while a prompt is active
  *   FAKE_ACP_MODE_UPDATE=<mode>      emit a `config_option_update` moving mode during a prompt
  *   FAKE_ACP_CURRENT_MODE_UPDATE=<m> emit a `current_mode_update` moving mode during a prompt
  *   FAKE_ACP_ADVERSARIAL_TOOL_ID=1   a tool call whose id looks like a content part (`reasoning:0`)
@@ -184,6 +187,9 @@ function applyScenario() {
 }
 
 const sessions = new Map()
+// Sessions currently executing `session/prompt`, used when `FAKE_ACP_ECHO_CONFIG_UPDATE=1`
+// simulates strict ACP agents that reject mid-turn config switches.
+const activePrompts = new Set()
 // A hanging prompt is deliberately unresolved until the client sends session/cancel. Keeping
 // the responder lets cancellation tests prove terminal cleanup without turning the fixture into
 // a permanently leaked request.
@@ -220,15 +226,13 @@ function childUpdate(fields) {
 // `FAKE_ACP_EFFORT=1`: an agent that calls the reasoning-effort option `effort` — dsh's name.
 // ★ NOT `thought_level`: dsh leaves the category off and names the option `effort`, so a
 // fixture that set the category would let a name-blind check pass.
-let effortValue = 'off'
-let thoughtLevelValue = 'high'
-function effortOption() {
+function effortOption(currentValue = 'off') {
   return {
     id: 'effort',
     name: 'Effort',
     category: 'other',
     type: 'select',
-    currentValue: effortValue,
+    currentValue,
     options: [
       { value: 'off', name: 'off' },
       { value: 'high', name: 'high' },
@@ -237,13 +241,13 @@ function effortOption() {
   }
 }
 
-function thoughtLevelOption() {
+function thoughtLevelOption(currentValue = 'high') {
   return {
     id: 'thought_level',
     name: 'Thought Level',
     category: 'thought_level',
     type: 'select',
-    currentValue: thoughtLevelValue,
+    currentValue,
     options: [
       { value: 'low', name: 'Low' },
       { value: 'medium', name: 'Medium' },
@@ -311,9 +315,16 @@ function defaultModelValue() {
 }
 
 function configOptionsFor(sessionId, overrides = {}) {
-  const session = sessions.get(sessionId) ?? { model: defaultModelValue(), mode: defaultModeValue() }
+  const session = sessions.get(sessionId) ?? {
+    model: defaultModelValue(),
+    mode: defaultModeValue(),
+    thoughtLevel: 'high',
+    effort: 'off',
+  }
   const model = overrides.model ?? session.model ?? defaultModelValue()
   const mode = overrides.mode ?? session.mode ?? defaultModeValue()
+  const thoughtLevel = overrides.thoughtLevel ?? session.thoughtLevel ?? 'high'
+  const effort = overrides.effort ?? session.effort ?? 'off'
   const list = []
   if (process.env.FAKE_ACP_MODELS_SUFFIXED === '1') {
     list.push({
@@ -339,7 +350,7 @@ function configOptionsFor(sessionId, overrides = {}) {
         { value: 'bare-2', name: 'Bare Two' },
       ],
     })
-    list.push(thoughtLevelOption())
+    list.push(thoughtLevelOption(thoughtLevel))
   } else if (process.env.FAKE_ACP_MODELS === 'grouped') {
     list.push({
       id: 'model',
@@ -366,7 +377,7 @@ function configOptionsFor(sessionId, overrides = {}) {
       mOpt.options.push({ value: '["fake","model-extra"]', name: 'Fake Extra' })
     }
     list.push(mOpt)
-    if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption())
+    if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption(effort))
   }
   if (process.env.FAKE_ACP_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both') {
     const modeOpt = modeOption(mode)
@@ -1058,18 +1069,34 @@ async function runPrompt(sessionId, prompt) {
   const images = (Array.isArray(prompt) ? prompt : []).filter(
     (b) => b && b.type === 'image' && typeof b.data === 'string',
   ).length
-  const reply =
+  const comboSession = sessions.get(sessionId)
+  const comboEffort =
+    process.env.FAKE_ACP_MODELS === 'bare'
+      ? (comboSession?.thoughtLevel ?? 'high')
+      : process.env.FAKE_ACP_EFFORT === '1'
+        ? (comboSession?.effort ?? 'off')
+        : 'none'
+  const comboSuffix =
+    process.env.FAKE_ACP_COMBO_IN_REPLY === '1'
+      ? ` [mode=${comboSession?.mode ?? defaultModeValue()} model=${comboSession?.model ?? defaultModelValue()} effort=${comboEffort}]`
+      : ''
+  const baseReply =
     process.env.FAKE_ACP_ECHO_PROMPT === '1'
       ? // The prompt blocks, verbatim: lets a test prove a block (a resource link, an
         // image) really crossed the ACP wire, by reading it back from the reply.
         `ECHO ${JSON.stringify(prompt)}`
-      : process.env.FAKE_ACP_REPLY ??
-        `you said: ${text}${images > 0 ? ` images:${images}` : ''}` +
-      // Where the agent believes the session runs. `session/new`/`session/load` both record
-      // it, so a `/cd` acceptance can assert on screen that the re-load actually moved the
-      // session — the bridge state alone would prove nothing about the agent.
-      (process.env.FAKE_ACP_CWD_IN_REPLY === '1' ? ` (cwd: ${sessions.get(sessionId)?.cwd ?? 'unknown'})` : '') +
-      (process.env.FAKE_ACP_MODE_IN_REPLY === '1' ? ` [mode=${sessions.get(sessionId)?.mode ?? defaultModeValue()}]` : '')
+      : (process.env.FAKE_ACP_REPLY ??
+          `you said: ${text}${images > 0 ? ` images:${images}` : ''}` +
+            // Where the agent believes the session runs. `session/new`/`session/load` both record
+            // it, so a `/cd` acceptance can assert on screen that the re-load actually moved the
+            // session — the bridge state alone would prove nothing about the agent.
+            (process.env.FAKE_ACP_CWD_IN_REPLY === '1'
+              ? ` (cwd: ${sessions.get(sessionId)?.cwd ?? 'unknown'})`
+              : '') +
+            (process.env.FAKE_ACP_MODE_IN_REPLY === '1'
+              ? ` [mode=${sessions.get(sessionId)?.mode ?? defaultModeValue()}]`
+              : '')) + comboSuffix
+  const reply = baseReply
   if (process.env.FAKE_ACP_RICH_TOOLS === '1') {
     emitRichToolSet(sessionId, {
       prefix: 'call-rich',
@@ -1237,6 +1264,8 @@ async function onMessage(msg) {
         cwd: msg.params?.cwd ?? process.cwd(),
         model: defaultModelValue(),
         mode: defaultModeValue(),
+        thoughtLevel: 'high',
+        effort: 'off',
       })
       // A load must report the configuration too, not just the replayed messages. A restore never
       // goes through `session/new`, so a fixture that only advertised its models there left the
@@ -1321,6 +1350,10 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, 'Invalid params: mode switch refused by the fixture')
         return
       }
+      if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && activePrompts.has(msg.params?.sessionId)) {
+        respondError(msg.id, -32602, 'Invalid params: cannot switch modes while a prompt is running')
+        return
+      }
       const value = msg.params?.modeId
       // `both` advertises the config option's ids through `modes` as well, so those are the ones a
       // client will send back (qwen does the same: one id space, two surfaces).
@@ -1330,8 +1363,22 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, `Invalid params: modeId must be one of ${accepted.join(', ')}`)
         return
       }
-      const session = sessions.get(msg.params?.sessionId)
+      const sessionId = msg.params?.sessionId
+      const session = sessions.get(sessionId)
       if (session) session.mode = value
+      if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && sessionId) {
+        if (process.env.FAKE_ACP_LEGACY_MODES === 'both') {
+          update(sessionId, {
+            sessionUpdate: 'config_option_update',
+            configOptions: configOptionsFor(sessionId, { mode: value }),
+          })
+        } else {
+          update(sessionId, {
+            sessionUpdate: 'current_mode_update',
+            currentModeId: value,
+          })
+        }
+      }
       process.stderr.write(`[fake] set legacy mode=${value}\n`)
       respond(msg.id, {})
       return
@@ -1373,6 +1420,10 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, 'Invalid params: model switch refused by the fixture')
         return
       }
+      if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && activePrompts.has(msg.params?.sessionId)) {
+        respondError(msg.id, -32602, 'Invalid params: cannot switch config while a prompt is running')
+        return
+      }
       if (process.env.FAKE_ACP_MODE_CONFIG_UNANSWERED === '1' && msg.params?.configId === 'mode') {
         // ★ qwen 0.26.7, measured: it advertises `{category: "mode", id: "mode"}` AND `modes`, but
         // NEVER answers `session/set_config_option` for that id — no result, no error. The request
@@ -1384,16 +1435,31 @@ async function onMessage(msg) {
       // ★ The effort option (`FAKE_ACP_EFFORT=1`) is a separate config id; accept only the
       // values it advertised, and answer with the full state carrying the new value — which
       // is what lets a test assert the agent really moved, not just that a request was sent.
+      const respondConfigOptions = (sessionId, overrides) => {
+        const updatedOptions = configOptionsFor(sessionId, overrides)
+        if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && sessionId) {
+          update(sessionId, { sessionUpdate: 'config_option_update', configOptions: updatedOptions })
+        }
+        respond(msg.id, { configOptions: updatedOptions })
+      }
       if (msg.params?.configId === 'effort' || msg.params?.configId === 'thought_level') {
         const levels = msg.params.configId === 'thought_level' ? ['low', 'medium', 'high', 'xhigh'] : ['off', 'high', 'max']
         if (!levels.includes(msg.params?.value)) {
           respondError(msg.id, -32602, `Invalid params: ${msg.params.configId} must be one of ${levels.join(', ')}`)
           return
         }
-        if (msg.params.configId === 'thought_level') thoughtLevelValue = msg.params.value
-        else effortValue = msg.params.value
+        const sessionId = msg.params?.sessionId
+        const session = sessions.get(sessionId)
+        const overrides =
+          msg.params.configId === 'thought_level'
+            ? { thoughtLevel: msg.params.value }
+            : { effort: msg.params.value }
+        if (session) {
+          if (msg.params.configId === 'thought_level') session.thoughtLevel = msg.params.value
+          else session.effort = msg.params.value
+        }
         process.stderr.write(`[fake] set ${msg.params.configId}=${msg.params.value}\n`)
-        respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId) })
+        respondConfigOptions(sessionId, overrides)
         return
       }
       if (msg.params?.configId === 'mode') {
@@ -1402,10 +1468,11 @@ async function onMessage(msg) {
           respondError(msg.id, -32602, `Invalid params: mode must be one of ${VALID_MODES.join(', ')}`)
           return
         }
-        const session = sessions.get(msg.params?.sessionId)
+        const sessionId = msg.params?.sessionId
+        const session = sessions.get(sessionId)
         if (session) session.mode = value
         process.stderr.write(`[fake] set mode=${value}\n`)
-        respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId, { mode: value }) })
+        respondConfigOptions(sessionId, { mode: value })
         return
       }
       const advertised = advertisedModelValues()
@@ -1414,10 +1481,11 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, `Invalid params: model value must be one of ${advertised.join(', ')}`)
         return
       }
-      const session = sessions.get(msg.params?.sessionId)
+      const sessionId = msg.params?.sessionId
+      const session = sessions.get(sessionId)
       if (session) session.model = value
       process.stderr.write(`[fake] set_config_option model=${value}\n`)
-      respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId, { model: value }) })
+      respondConfigOptions(sessionId, { model: value })
       return
     }
     case 'session/delete': {
@@ -1458,6 +1526,8 @@ async function onMessage(msg) {
         cwd: msg.params?.cwd ?? process.cwd(),
         model: process.env.FAKE_ACP_RESUME_MODEL ?? '["fake","model-1"]',
         mode: defaultModeValue(),
+        thoughtLevel: 'high',
+        effort: 'off',
       })
       const resumeOptions = configOptionsFor(sessionId, {
         model: process.env.FAKE_ACP_RESUME_MODEL ?? '["fake","model-1"]',
@@ -1497,6 +1567,8 @@ async function onMessage(msg) {
         cwd: msg.params?.cwd ?? process.cwd(),
         model: process.env.FAKE_ACP_LOAD_MODEL ?? defaultModelValue(),
         mode: defaultModeValue(),
+        thoughtLevel: 'high',
+        effort: 'off',
       })
       // A restored session never goes through `session/new`, so a load has to report the
       // configuration itself. Without this the bridge's `record.model` stays unset, the next
@@ -1756,7 +1828,13 @@ async function onMessage(msg) {
         respondError(msg.id, -32000, 'scenario: the agent refused this prompt')
         return
       }
-      const result = await runPrompt(sessionId, msg.params?.prompt ?? [])
+      activePrompts.add(sessionId)
+      let result
+      try {
+        result = await runPrompt(sessionId, msg.params?.prompt ?? [])
+      } finally {
+        activePrompts.delete(sessionId)
+      }
       // opencode reports usage in the prompt RESULT (`PromptResponse.usage`) and never
       // sends a `usage_update` frame; this switch reproduces that shape.
       respond(
@@ -1802,6 +1880,7 @@ async function onMessage(msg) {
     }
     case 'session/cancel': {
       const sessionId = msg.params?.sessionId
+      activePrompts.delete(sessionId)
       staleCleared.add(sessionId)
       const settle = hangingPrompts.get(sessionId)
       if (settle) {
