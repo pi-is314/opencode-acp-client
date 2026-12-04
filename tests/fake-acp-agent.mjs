@@ -21,6 +21,7 @@
  *   FAKE_ACP_PERMISSION=allow|reject ask for permission and require an answer
  *   FAKE_ACP_PERMISSION_OPTIONS=default|always|allow-only|reject-always-only
  *                                    choose which permission options askPermission offers
+ *   FAKE_ACP_PERMISSION_RICH=1       emit rich pre-tool_call + toolCall edit/shell payloads on prompt keywords
  *   FAKE_ACP_HANG=1                  never answer session/prompt (timeout test)
  *   FAKE_ACP_HANG_TOOL=1             with HANG: a shell tool in flight, failed only AFTER the cancel
  *   FAKE_ACP_CALLBACK=fs/read_text_file   call back into the client
@@ -540,8 +541,9 @@ function permissionOptionsForEnv() {
   ];
 }
 
-async function askPermission(sessionId, toolCallId) {
-  const id = `perm-${toolCallId}`
+let nextPermissionId = 0
+async function askPermission(sessionId, toolCallId, toolCallExtra = {}) {
+  const id = `perm-${toolCallId}-${++nextPermissionId}`
   const answer = await new Promise((resolve) => {
     pendingRequests.set(id, resolve)
     send({
@@ -550,7 +552,7 @@ async function askPermission(sessionId, toolCallId) {
       method: 'session/request_permission',
       params: {
         sessionId,
-        toolCall: { toolCallId },
+        toolCall: { toolCallId, ...toolCallExtra },
         options: permissionOptionsForEnv(),
       },
     })
@@ -695,16 +697,55 @@ async function runPrompt(sessionId, prompt) {
   }
 
   if (process.env.FAKE_ACP_PERMISSION) {
-    const answer = await askPermission(sessionId, 'call-1')
+    const rich = process.env.FAKE_ACP_PERMISSION_RICH === '1'
+    const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
+    let toolCallId = 'call-1'
+    let answer
+    if (rich && /\bedit\b/i.test(text)) {
+      toolCallId = 'call-edit-1'
+      const editPath = `${cwd}/demo.ts`
+      const toolCall = {
+        name: 'edit_file',
+        title: `Edit ${editPath}`,
+        kind: 'edit',
+        rawInput: { Path: editPath, Target: 'const x = 1;\n', Replacement: 'const x = 2;\n' },
+        content: [{ type: 'diff', path: editPath, oldText: 'const x = 1;\n', newText: 'const x = 2;\n' }],
+        locations: [{ path: editPath }],
+      }
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        status: 'pending',
+        ...toolCall,
+      })
+      answer = await askPermission(sessionId, toolCallId, toolCall)
+    } else if (rich && /\bshell\b/i.test(text)) {
+      toolCallId = 'call-shell-1'
+      const toolCall = {
+        name: 'run_command',
+        title: 'echo hello-perm',
+        kind: 'execute',
+        rawInput: { CommandLine: 'echo hello-perm' },
+      }
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        status: 'pending',
+        ...toolCall,
+      })
+      answer = await askPermission(sessionId, toolCallId, toolCall)
+    } else {
+      answer = await askPermission(sessionId, toolCallId)
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId,
+        title: 'risky',
+        kind: 'other',
+        status: 'pending',
+        rawInput: { danger: true },
+      })
+    }
     const outcome = answer?.outcome
-    update(sessionId, {
-      sessionUpdate: 'tool_call',
-      toolCallId: 'call-1',
-      title: 'risky',
-      kind: 'other',
-      status: 'pending',
-      rawInput: { danger: true },
-    })
     const rejected =
       outcome?.outcome === 'cancelled' ||
       outcome?.optionId === 'reject-once' ||
@@ -716,7 +757,7 @@ async function runPrompt(sessionId, prompt) {
     }
     update(sessionId, {
       sessionUpdate: 'tool_call_update',
-      toolCallId: 'call-1',
+      toolCallId,
       status: rejected ? 'failed' : 'completed',
       content: [{ type: 'content', content: { type: 'text', text: rejected ? 'rejected' : 'allowed' } }],
     })

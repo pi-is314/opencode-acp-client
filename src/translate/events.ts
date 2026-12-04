@@ -94,6 +94,17 @@ function toolInputSummary(input: unknown): string {
 
 type UsageDialect = 'context' | 'prompt';
 
+/** Snapshot of an in-flight tool call tracked by `AcpTranslator`, used to enrich permission prompts. */
+export interface ActiveToolContext {
+  partId?: string;
+  messageId?: string;
+  toolName?: string;
+  rawInput?: unknown;
+  input?: unknown;
+  metadata?: Record<string, unknown>;
+  fileSource?: MetadataFileSource;
+}
+
 function zeroTokens(): TokenUsageInfo {
   return { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
 }
@@ -734,6 +745,32 @@ export class AcpTranslator {
   /** The context window the agent reported for this session, if it sent one. */
   contextWindowFor(sessionId: string): number | undefined {
     return this.lastContextSize.get(sessionId);
+  }
+
+  /** Read-only snapshot of an active tool call for permission linkage (`source`, input, metadata). */
+  activeToolContext(record: SessionRecord, toolCallId: string | undefined): ActiveToolContext | undefined {
+    if (!toolCallId) return undefined;
+    const partId = this.toolParts.get(toolCallId);
+    const part = partId ? this.state.findPart(record, partId) : undefined;
+    const toolPart = part?.type === 'tool' ? part : undefined;
+    const messageId = toolPart?.messageID ?? this.activeMessage.get(record.session.id);
+    const toolName = this.toolNames.get(toolCallId) ?? toolPart?.tool;
+    const rawInput = this.toolInputs.get(toolCallId);
+    const input = toolPart?.state.input;
+    const metadata = toolPart?.state.metadata;
+    const fileSource = this.toolFileSources.get(toolCallId);
+    if (!partId && !toolName && rawInput === undefined && input === undefined && metadata === undefined) {
+      return undefined;
+    }
+    return {
+      ...(partId ? { partId } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(toolName ? { toolName } : {}),
+      ...(rawInput !== undefined ? { rawInput } : {}),
+      ...(input !== undefined ? { input } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
+      ...(fileSource !== undefined ? { fileSource } : {}),
+    };
   }
 
   /**
@@ -1445,15 +1482,15 @@ export function toolError(update: SessionUpdate): string | undefined {
 const CONTENT_KEYS = ['content', 'file_text', 'new_content', 'text', 'newtext', 'new_str'] as const;
 /** One half of an old/new edit pair: its presence means this is an EDIT, not a write. */
 const OLD_SIDE_KEYS = ['old_string', 'oldtext', 'old_str', 'target'] as const;
-const COMMAND_KEYS = ['command', 'commandline', 'cmd', 'script', 'shell'] as const;
+export const COMMAND_KEYS = ['command', 'commandline', 'cmd', 'script', 'shell'] as const;
 const START_LINE_KEYS = ['startline', 'start_line'] as const;
 const END_LINE_KEYS = ['endline', 'end_line'] as const;
 /** `<Glob>` / `<Grep>` read `input.pattern`; a code-search tool may name it anything. */
-const PATTERN_KEYS = ['pattern', 'regex', 'file_pattern', 'glob', 'query', 'search'] as const;
+export const PATTERN_KEYS = ['pattern', 'regex', 'file_pattern', 'glob', 'query', 'search'] as const;
 /** `<WebSearch>` reads `input.query`. */
-const QUERY_KEYS = ['query', 'search_query', 'q'] as const;
+export const QUERY_KEYS = ['query', 'search_query', 'q'] as const;
 /** `<WebFetch>` reads `input.url`. */
-const URL_KEYS = ['url', 'uri'] as const;
+export const URL_KEYS = ['url', 'uri'] as const;
 /** `<Shell>` renders `cd <workdir> && <command>` from `input.workdir`. */
 const WORKDIR_KEYS = ['workdir', 'working_directory', 'workingdirectory', 'cwd'] as const;
 const WORKDIR_KEY_SET = new Set<string>(WORKDIR_KEYS);

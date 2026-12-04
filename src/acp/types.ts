@@ -146,7 +146,17 @@ export interface SessionUpdate {
 /** `session/request_permission` params — the options list is agent-defined. */
 export interface RequestPermissionRequest {
   sessionId: string;
-  toolCall?: { toolCallId?: string; title?: string; kind?: string; [k: string]: unknown };
+  toolCall?: {
+    toolCallId?: string;
+    name?: string;
+    title?: string;
+    kind?: string;
+    rawInput?: unknown;
+    rawOutput?: unknown;
+    content?: unknown;
+    locations?: Array<{ path?: string; line?: number }>;
+    [k: string]: unknown;
+  };
   options?: Array<{ optionId?: string; name?: string; kind?: string }>;
   [key: string]: unknown;
 }

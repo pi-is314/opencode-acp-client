@@ -236,7 +236,8 @@ export function relativeDisplayPath(filePath: string, directory?: string): strin
   return filePath;
 }
 
-function buildPatchEntry(
+/** Build one `PatchFileEntry` from a diff kind, path, and old/new text, or `undefined` if unchanged. */
+export function buildPatchEntry(
   type: 'update' | 'add' | 'delete',
   filePath: string,
   oldText: string | null | undefined,
