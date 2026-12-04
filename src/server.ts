@@ -209,6 +209,12 @@ export interface BridgeServerOptions {
    * its sessions are per-tab and start on the first message.
    */
   eagerCatalog?: boolean;
+  /** Override the `session/load` retry delay (default `2_000` ms) for tests. */
+  loadRetryDelayMs?: number;
+  /** Override the stale active prompt retry delay (default `1_500` ms) for tests. */
+  stalePromptRetryDelayMs?: number;
+  /** Override the startup prefetch focus-gap window (default `1_000` ms) for tests. */
+  focusGapMs?: number;
   onLog?: (line: string) => void;
 }
 
@@ -3906,7 +3912,9 @@ export class BridgeServer {
         `[bridge] the agent still reports an active prompt for ${acpSessionId}; cancelling the stale turn and retrying once`,
       );
       agent.cancel(acpSessionId);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await new Promise((resolve) =>
+        setTimeout(resolve, this.options.stalePromptRetryDelayMs ?? BridgeServer.STALE_PROMPT_RETRY_DELAY_MS),
+      );
       return await agent.prompt(acpSessionId, blocks);
     }
   }
@@ -5364,6 +5372,8 @@ export class BridgeServer {
 
   /** Must match the client's mount sync: a tab switch is a mount, a prefetch is a burst. */
   private static readonly FOCUS_GAP_MS = 1000;
+  private static readonly LOAD_RETRY_DELAY_MS = 2_000;
+  private static readonly STALE_PROMPT_RETRY_DELAY_MS = 1_500;
   /** SessionTabsProvider background prefetches request ?limit=20; active tab mounts request ?limit=200. */
   private static readonly PREFETCH_MESSAGE_LIMIT = 20;
   /** Grace window before showing a loading indicator on an unqueued foreground session/load. */
@@ -5612,7 +5622,8 @@ export class BridgeServer {
       return;
     }
     // Another session inside the same burst is the startup prefetch, not a tab switch.
-    if (now - previous.at < BridgeServer.FOCUS_GAP_MS) return;
+    const focusGapMs = this.options.focusGapMs ?? BridgeServer.FOCUS_GAP_MS;
+    if (now - previous.at < focusGapMs) return;
     this.focus = { id: sessionId, at: now };
   }
 
@@ -5822,10 +5833,11 @@ export class BridgeServer {
               // (backends are one-writer-per-session) — answers "Internal error",
               // and a moment later the same load succeeds. One delayed retry
               // covers both; the NOT-resumed path below stays for real failures.
+              const retryDelayMs = this.options.loadRetryDelayMs ?? BridgeServer.LOAD_RETRY_DELAY_MS;
               this.log(
-                `[bridge] history: load of '${wanted}' failed (${String(firstErr)}); retrying once in 2s`,
+                `[bridge] history: load of '${wanted}' failed (${String(firstErr)}); retrying once in ${retryDelayMs === BridgeServer.LOAD_RETRY_DELAY_MS ? '2s' : `${retryDelayMs}ms`}`,
               );
-              await new Promise((resolve) => setTimeout(resolve, 2_000));
+              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
               try {
                 await agent.loadSession(wanted, (record.directory ?? this.options.directory));
                 this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);

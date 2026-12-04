@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
-import { BridgeServer, canonicalPath, derivedTitle, markTitle, projectIdFor } from '../src/server.js';
+import { BridgeServer, type BridgeServerOptions, canonicalPath, derivedTitle, markTitle, projectIdFor } from '../src/server.js';
 import { resolveSessionId } from '../src/index.js';
 
 const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url));
@@ -145,7 +145,11 @@ async function waitForCondition<T>(
   return undefined;
 }
 
-async function start(scenario: string, extra: Record<string, string> = {}): Promise<string> {
+async function start(
+  scenario: string,
+  extra: Record<string, string> = {},
+  options: Partial<BridgeServerOptions> = {},
+): Promise<string> {
   const server = new BridgeServer({
     command: process.execPath,
     args: [FAKE_AGENT],
@@ -153,6 +157,7 @@ async function start(scenario: string, extra: Record<string, string> = {}): Prom
     port: 0,
     env: { FAKE_ACP_SCENARIO: scenario, FAKE_ACP_MODELS: '1', ...extra },
     onLog: (line) => logs.push(line),
+    ...options,
   });
   servers.push(server);
   const { host, port } = await server.listen();
@@ -1592,7 +1597,11 @@ describe('an agent that still reports an active prompt', () => {
     // idle, the agent still has a prompt registered, and the first attempt comes back
     // as `Session already has an active ACP prompt`. Reported as a red line at the end
     // of an otherwise good reply. The bridge now cancels the stale prompt and retries.
-    const url = await start('rich-turn', { FAKE_ACP_STALE_PROMPT: '1', FAKE_ACP_REPLY: 'retried-reply' });
+    const url = await start(
+      'rich-turn',
+      { FAKE_ACP_STALE_PROMPT: '1', FAKE_ACP_REPLY: 'retried-reply' },
+      { stalePromptRetryDelayMs: 50 },
+    );
     const session = await createSession(url);
     const stream = await sseDuring(url, () => runTurn(url, session, 'after the long task'));
 
@@ -1816,6 +1825,22 @@ describe('the title a restored tab shows', () => {
   });
 });
 
+async function waitForFallbackSession(
+  url: string,
+  sessionId: string,
+): Promise<{ data: { id: string; title?: string; acpSessionId?: string } } | undefined> {
+  return waitForCondition(async () => {
+    const body = (await (
+      await fetch(`${url}/api/session/${sessionId}`)
+    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
+    return body.data.title?.startsWith('[new conversation] ') &&
+      body.data.acpSessionId &&
+      body.data.acpSessionId !== sessionId
+      ? body
+      : undefined;
+  }, 8_000);
+}
+
 describe('a restore whose load is refused', () => {
   it('quotes the agent and names the usual cause (another writer holding it)', async () => {
     // Measured with dsh: `session/load` answers "Internal error" while another
@@ -1829,19 +1854,15 @@ describe('a restore whose load is refused', () => {
       port: 0,
       env: { FAKE_ACP_MODELS: '1', FAKE_ACP_LOAD_FAILS: '1' },
       resumeSession: 'held-by-another-process',
+      loadRetryDelayMs: 50,
       onLog: (line) => logs.push(line),
     });
     servers.push(server);
     const { host, port } = await server.listen();
     const url = `http://${host}:${port}`;
     await fetch(`${url}/api/session`).catch(() => undefined);
-    // The failed load retries once after 2s; wait past that.
-    await new Promise((resolve) => setTimeout(resolve, 3200));
-
-    const info = (await (
-      await fetch(`${url}/api/session/held-by-another-process`)
-    ).json()) as { data: { title?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
+    const info = await waitForFallbackSession(url, 'held-by-another-process');
+    expect(info?.data.title).toMatch(/^\[new conversation\] /);
 
     const listed = (await (
       await fetch(`${url}/api/session/held-by-another-process/message`)
@@ -2054,6 +2075,7 @@ describe('an agent that promises a load and then fails it', () => {
       // Advertises loadSession, then answers session/load with an error.
       env: { FAKE_ACP_MODELS: '1', FAKE_ACP_LOAD_FAILS: '1' },
       resumeSession: 'promised-but-broken',
+      loadRetryDelayMs: 50,
       onLog: (line) => logs.push(line),
     });
     servers.push(server);
@@ -2062,19 +2084,17 @@ describe('an agent that promises a load and then fails it', () => {
     // runs the resume path in server mode. A `POST` create does not, which is why an
     // earlier version of this test saw no `[bridge]` line at all.
     await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const info = await waitForFallbackSession(`http://${host}:${port}`, 'promised-but-broken');
 
     expect(logs.join('\n')).toMatch(/could not load 'promised-but-broken'/);
     // And the point of catching it: the session comes up under that id, marked, with
     // a real agent session behind it. Before the catch there was no session at all.
     // The marker says NEW CONVERSATION — the old one was not opened, and claiming
     // "not resumed" made the user think their context was gone when it was intact.
-    const info = (await (
-      await fetch(`http://${host}:${port}/api/session/promised-but-broken`)
-    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
-    expect(info.data.id).toBe('promised-but-broken');
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
+    expect(info?.data.id).toBe('promised-but-broken');
+    expect(info?.data.title).toMatch(/^\[new conversation\] /);
+    expect(info?.data.acpSessionId).toBeTruthy();
+    expect(info?.data.acpSessionId).not.toBe('promised-but-broken');
   });
 });
 
