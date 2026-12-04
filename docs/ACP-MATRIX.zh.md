@@ -46,10 +46,8 @@ stable `schema.json` 里 `NewSessionRequest = {_meta, additionalDirectories, cwd
 | 切模型发 agent 自己宣告的那个值 | **规范内** —— `SessionConfigOption` 自己的值 ✓ |
 | 每会话 `cwd` | **规范内，而且规范要求**：`cwd` 是 `NewSessionRequest` 的**必需**字段 ✓。**已启用** ✓）：会话采用请求里指定的目录 ✓。TUI 指定的是它启动时所在目录 ✓（= 桥自己的目录 ✓，所以对它的行为不变 ✓）；程序化开的会话则指定它正在展示的那个目录 ✓|
 | 不发 `additionalDirectories` | **规范内** —— 规范要求**只有** agent 宣告了 `sessionCapabilities.additionalDirectories` 才能发 ✓ |
-| ★ 读 `session/new` 的 `models` | ✗ **规范里没有**：stable 与 unstable schema 的 `NewSessionResponse` 都没有这个属性 ✓。它是 **agent 扩展**（qwen ✓，以及调研里提到的 gemini/kimi ✓）。我们**只读不写** ✓，而且正是它让这三家的模型选择器能用 ✓；规范给的通道是 `configOptions` ✓。**在此登记为"刻意的、只读的偏离"** ✓。使用者于 决定：：**保留读取** ✓（去掉它那三家的选择器就是空的 ✗）。
-  我们**从不写**它 ✓；长期正解在上游 —— 要么那些 agent 改走 `configOptions` ✓，要么 ACP 标准化一个模型列表（提 RFD ✓），
-  这与"客户端设标题"那个问题得出的结论一致 ✓。 |
-| `session/set_model` | 两个 registry 都没有 ✗（属于 unstable 面 ✓）。若要使用，**必须**放在规范给定的 capability 门控之后 ✓ |
+| ★ 读 `session/new` 的 `models` | ✗ **规范里没有**：stable 与 unstable schema 的 `NewSessionResponse` 都没有这个属性 ✓。它是 **agent 扩展**（`qwen`、`gemini`、`copilot`、`kimi`）。我们**只读不写** ✓，且**仅当 `configOptions` 未宣告非空 `model` 选项时才读取**；一旦 `configOptions` 已带有 `model`，则由 `configOptions` 独占模型目录，避免双通道 agent 把 `model` × 思考强度的组合平铺进 `models.availableModels`（如 `codex-acp`、`agy acp`）时注入伪造的单模型 provider 并在 `config_option_update` 时导致目录数量跳变（权衡：若某 agent 在已有 `configOptions[model]` 的同时仅在 `models.availableModels` 里放了额外不同模型，这些额外项将被忽略）。对不含 `configOptions[model]` 的 agent 仍保留读取（去掉它选择器就是空的 ✗）；长期正解仍在推进上游改用 `configOptions` 或标准 RFD。 |
+| `session/set_model` | 两个 registry 都没有 ✗（属于 unstable 面 ✓）。仅当模型目录完全来自 `models.availableModels`（无 `configOptions[model]`）时才调用；只要 `configOptions` 已定义 `model`，切模型一律使用稳定的 `session/set_config_option`。 |
 
 ## 1. 我们宣告了什么
 

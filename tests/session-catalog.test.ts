@@ -20,12 +20,12 @@ const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url
 
 const clients: AcpClient[] = [];
 
-function makeClient(): AcpClient {
+function makeClient(env: Record<string, string> = { FAKE_ACP_MODELS: '1' }, logs?: string[]): AcpClient {
   const client = new AcpClient({
     command: process.execPath,
     args: [FAKE_AGENT],
-    env: { FAKE_ACP_MODELS: '1' },
-    onLog: () => {},
+    env,
+    onLog: (line) => logs?.push(line),
   });
   clients.push(client);
   return client;
@@ -74,5 +74,43 @@ describe('per-session catalogs on one connection', () => {
     ]);
     expect(modelValue(client, b.sessionId)).toBe('["fake","model-2"]');
     expect(modelValue(client, a.sessionId)).toBe('["fake","model-2"]');
+  });
+
+  it('keeps configOptions[model] authoritative over hyphen-suffixed models and switches via session/set_config_option', async () => {
+    const logs: string[] = [];
+    const client = makeClient({ FAKE_ACP_MODELS: 'bare', FAKE_ACP_MODELS_HYPHEN: '1' }, logs);
+    await client.initialize();
+    const session = await client.newSession(process.cwd());
+
+    const modelOptions = client
+      .configOptionsFor(session.sessionId)
+      .filter((entry) => entry.category === 'model' || (entry.id ?? entry.configId) === 'model');
+    expect(modelOptions).toHaveLength(1);
+    expect(modelOptions[0]?.options).toEqual([
+      { value: 'bare-1', name: 'Bare One' },
+      { value: 'bare-2', name: 'Bare Two' },
+    ]);
+    expect(client.standardModelsFor(session.sessionId)).toBeUndefined();
+
+    await client.setConfig(session.sessionId, 'model', 'bare-2');
+    expect(modelValue(client, session.sessionId)).toBe('bare-2');
+    expect(logs.some((line) => line.includes('[fake] set_config_option model=bare-2'))).toBe(true);
+    expect(logs.some((line) => line.includes('[fake] set_model='))).toBe(false);
+  });
+
+  it('keeps session/set_model for agents that only advertise models.availableModels', async () => {
+    const logs: string[] = [];
+    const client = makeClient({ FAKE_ACP_MODELS_FIELD: '1' }, logs);
+    await client.initialize();
+    const session = await client.newSession(process.cwd());
+
+    const modelOptions = client
+      .configOptionsFor(session.sessionId)
+      .filter((entry) => entry.category === 'model' || (entry.id ?? entry.configId) === 'model');
+    expect(modelOptions).toHaveLength(1);
+
+    await client.setConfig(session.sessionId, 'model', 'qwen-like-2');
+    expect(logs.some((line) => line.includes('[fake] set_model=qwen-like-2'))).toBe(true);
+    expect(logs.some((line) => line.includes('[fake] set_config_option model='))).toBe(false);
   });
 });

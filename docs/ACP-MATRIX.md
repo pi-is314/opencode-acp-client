@@ -64,12 +64,8 @@ and `NewSessionResponse = {_meta, configOptions, modes, sessionId}`.
 | A model switch sends the value the agent advertised | in spec — `SessionConfigOption`'s own value |
 | Per-session `cwd` | in spec, and **required** by it: `cwd` is a mandatory `NewSessionRequest` field. **Enabled**: the session takes the directory the request names. The TUI names the directory it was started in (the bridge's own, so nothing changes for it); a session opened programmatically names whatever it is showing |
 | `additionalDirectories` not sent | in spec — it MUST only be sent when the agent advertises `sessionCapabilities.additionalDirectories` |
-| ★ reading `models` from `session/new` | **NOT in spec.** `NewSessionResponse` has no such property, in the stable schema or the unstable one. It is an agent extension (qwen, and per the ecosystem survey gemini and kimi). We read it and never write it, and it is what makes those three agents' model pickers work; the spec's own channel is `configOptions`. **Registered here as a deliberate, read-only deviation.** Keep reading it — dropping it
-  empties those pickers. We never write it, and the
-  long-term fix belongs upstream — either those agents publish models through
-  `configOptions`, or ACP standardises a model list (an RFD), which is the same conclusion
-  the client-side-title question reached. |
-| `session/set_model` | not in either registry (it is an unstable-surface method). If used, it must sit behind the capability the spec gates it on. |
+| ★ reading `models` from `session/new` | **NOT in spec.** `NewSessionResponse` has no such property, in the stable schema or the unstable one. It is an agent extension (`qwen`, `gemini`, `copilot`, `kimi`). We read it and never write it, and only when `configOptions` does **not** already declare a non-empty `model` option; when `configOptions` carries `model`, `configOptions` owns the catalog exclusively so dual-surface agents that flatten `model` × effort combinations into `models.availableModels` (`codex-acp`, `agy acp`) do not inject fake per-model providers or flip catalog counts on `config_option_update` (trade-off: any disjoint model listed only in `models.availableModels` alongside a `configOptions[model]` is ignored). Keep reading `models` for `configOptions`-less agents — dropping it empties their pickers; the long-term fix belongs upstream. |
+| `session/set_model` | not in either registry (it is an unstable-surface method). Only called when the agent's model catalog came solely from `models.availableModels` (no `model` entry in `configOptions`); otherwise model switches use stable `session/set_config_option`. |
 
 ## 1. What we advertise
 

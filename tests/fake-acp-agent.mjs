@@ -220,6 +220,7 @@ function childUpdate(fields) {
 // ★ NOT `thought_level`: dsh leaves the category off and names the option `effort`, so a
 // fixture that set the category would let a name-blind check pass.
 let effortValue = 'off'
+let thoughtLevelValue = 'high'
 function effortOption() {
   return {
     id: 'effort',
@@ -236,6 +237,22 @@ function effortOption() {
       { value: 'high', name: 'high' },
       { value: 'max', name: 'max' },
       { value: 'default', name: 'default' },
+    ],
+  }
+}
+
+function thoughtLevelOption() {
+  return {
+    id: 'thought_level',
+    name: 'Thought Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: thoughtLevelValue,
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'XHigh' },
     ],
   }
 }
@@ -285,9 +302,21 @@ function modeOption(currentValue = 'default') {
   }
 }
 
+function advertisedModelValues() {
+  if (process.env.FAKE_ACP_MODELS_SUFFIXED === '1') return ['suffixed-1', 'suffixed-2']
+  if (process.env.FAKE_ACP_MODELS === 'bare' || process.env.FAKE_ACP_MODELS === 'grouped') {
+    return ['bare-1', 'bare-2']
+  }
+  return ['["fake","model-1"]', '["fake","model-2"]']
+}
+
+function defaultModelValue() {
+  return advertisedModelValues()[0]
+}
+
 function configOptionsFor(sessionId, overrides = {}) {
-  const session = sessions.get(sessionId) ?? { model: '["fake","model-1"]', mode: defaultModeValue() }
-  const model = overrides.model ?? session.model ?? '["fake","model-1"]'
+  const session = sessions.get(sessionId) ?? { model: defaultModelValue(), mode: defaultModeValue() }
+  const model = overrides.model ?? session.model ?? defaultModelValue()
   const mode = overrides.mode ?? session.mode ?? defaultModeValue()
   const list = []
   if (process.env.FAKE_ACP_MODELS_SUFFIXED === '1') {
@@ -296,18 +325,59 @@ function configOptionsFor(sessionId, overrides = {}) {
       name: 'Model',
       category: 'model',
       type: 'select',
-      currentValue: 'suffixed-1',
+      currentValue: model,
       options: [
         { value: 'suffixed-1', name: 'Suffixed One' },
         { value: 'suffixed-2', name: 'Suffixed Two' },
       ],
     })
+  } else if (process.env.FAKE_ACP_MODELS === 'bare') {
+    list.push({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        { value: 'bare-1', name: 'Bare One' },
+        { value: 'bare-2', name: 'Bare Two' },
+      ],
+    })
+    list.push(thoughtLevelOption())
+  } else if (process.env.FAKE_ACP_MODELS === 'grouped') {
+    list.push({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [
+        {
+          groupId: 'grp-a',
+          name: 'Group A',
+          options: [{ value: 'bare-1', name: 'Bare One' }],
+        },
+        {
+          group: 'grp-b',
+          name: 'Group B',
+          options: [{ value: 'bare-2', name: 'Bare Two' }],
+        },
+      ],
+    })
   } else if (process.env.FAKE_ACP_MODELS === '1') {
-    list.push(modelOption(model))
+    const mOpt = modelOption(model)
+    if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+      mOpt.options.push({ value: '["fake","model-extra"]', name: 'Fake Extra' })
+    }
+    list.push(mOpt)
     if (process.env.FAKE_ACP_EFFORT === '1') list.push(effortOption())
   }
   if (process.env.FAKE_ACP_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both') {
-    list.push(modeOption(mode))
+    const modeOpt = modeOption(mode)
+    if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+      modeOpt.options.push({ value: 'extra-mode', name: 'Extra Mode', description: 'Extra mode' })
+    }
+    list.push(modeOpt)
   }
   return list
 }
@@ -1144,7 +1214,7 @@ async function onMessage(msg) {
       const sessionId = `fake-session-${nextSession}`
       sessions.set(sessionId, {
         cwd: msg.params?.cwd ?? process.cwd(),
-        model: '["fake","model-1"]',
+        model: defaultModelValue(),
         mode: defaultModeValue(),
       })
       // A load must report the configuration too, not just the replayed messages. A restore never
@@ -1183,6 +1253,7 @@ async function onMessage(msg) {
       // ★ `FAKE_ACP_MODELS_SUFFIXED=1` reproduces codex-acp 2.8.0 (see below); declared
       // before `configOptions` because that line reads it.
       const suffixed = process.env.FAKE_ACP_MODELS_SUFFIXED === '1'
+      const hyphen = process.env.FAKE_ACP_MODELS_HYPHEN === '1'
       const configOptions = initialOptions.length > 0 ? initialOptions : undefined
       // The ACP-standard model list, which real agents (qwen, gemini, kimi) use
       // instead of an opencode-shaped config option.
@@ -1192,18 +1263,24 @@ async function onMessage(msg) {
       // suffixed spelling ("Unsupported format of modelId … Expected: modelId[effort]").
       // The bare/suffixed split is what made a switch fail with `Internal error`.
       const standardModels =
-        process.env.FAKE_ACP_MODELS_FIELD === '1' || suffixed
+        process.env.FAKE_ACP_MODELS_FIELD === '1' || suffixed || hyphen
           ? {
-              currentModelId: suffixed ? 'suffixed-1[high]' : 'qwen-like-1',
-              availableModels: suffixed
+              currentModelId: hyphen ? 'bare-1-high' : suffixed ? 'suffixed-1[high]' : 'qwen-like-1',
+              availableModels: hyphen
                 ? [
-                    { modelId: 'suffixed-1[none]', name: 'Suffixed One (none)' },
-                    { modelId: 'suffixed-1[high]', name: 'Suffixed One (high)' },
+                    { modelId: 'bare-1-high', name: 'Bare One (high)' },
+                    { modelId: 'bare-1-xhigh', name: 'Bare One (xhigh)' },
+                    { modelId: 'bare-2-medium', name: 'Bare Two (medium)' },
                   ]
-                : [
-                    { modelId: 'qwen-like-1', name: 'Qwen Like One' },
-                    { modelId: 'qwen-like-2', name: 'Qwen Like Two' },
-                  ],
+                : suffixed
+                  ? [
+                      { modelId: 'suffixed-1[none]', name: 'Suffixed One (none)' },
+                      { modelId: 'suffixed-1[high]', name: 'Suffixed One (high)' },
+                    ]
+                  : [
+                      { modelId: 'qwen-like-1', name: 'Qwen Like One' },
+                      { modelId: 'qwen-like-2', name: 'Qwen Like Two' },
+                    ],
             }
           : undefined
       const standardModes =
@@ -1244,6 +1321,7 @@ async function onMessage(msg) {
       // modelId[effort]" for `suffixed-1` and accepts `suffixed-1[high]`. Without this
       // check the fixture would accept anything and prove nothing.
       const wanted = String(msg.params?.modelId ?? '')
+      process.stderr.write(`[fake] set_model=${wanted}\n`)
       if (/^suffixed-1$/.test(wanted)) {
         respondError(msg.id, {
           code: -32603,
@@ -1285,17 +1363,21 @@ async function onMessage(msg) {
       // ★ The effort option (`FAKE_ACP_EFFORT=1`) is a separate config id; accept only the
       // values it advertised, and answer with the full state carrying the new value — which
       // is what lets a test assert the agent really moved, not just that a request was sent.
-      if (msg.params?.configId === 'effort') {
-        // Must match `effortOption()`'s list exactly — a value the option advertises but the
+      if (msg.params?.configId === 'effort' || msg.params?.configId === 'thought_level') {
+        // Must match the option's own list exactly — a value the option advertises but the
         // handler refuses is a fixture bug that reads like a bridge bug (a `default` reset came
         // back as `Invalid params: effort must be one of off, high, max`).
-        const levels = ['off', 'high', 'max', 'default']
+        const levels =
+          msg.params.configId === 'thought_level'
+            ? ['low', 'medium', 'high', 'xhigh']
+            : ['off', 'high', 'max', 'default']
         if (!levels.includes(msg.params?.value)) {
-          respondError(msg.id, -32602, `Invalid params: effort must be one of ${levels.join(', ')}`)
+          respondError(msg.id, -32602, `Invalid params: ${msg.params.configId} must be one of ${levels.join(', ')}`)
           return
         }
-        effortValue = msg.params.value
-        process.stderr.write(`[fake] set effort=${effortValue}\n`)
+        if (msg.params.configId === 'thought_level') thoughtLevelValue = msg.params.value
+        else effortValue = msg.params.value
+        process.stderr.write(`[fake] set ${msg.params.configId}=${msg.params.value}\n`)
         respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId) })
         return
       }
@@ -1311,7 +1393,7 @@ async function onMessage(msg) {
         respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId, { mode: value }) })
         return
       }
-      const advertised = ['["fake","model-1"]', '["fake","model-2"]']
+      const advertised = advertisedModelValues()
       const value = msg.params?.value
       if (typeof value !== 'string' || !advertised.includes(value)) {
         respondError(msg.id, -32602, `Invalid params: model value must be one of ${advertised.join(', ')}`)
@@ -1319,6 +1401,7 @@ async function onMessage(msg) {
       }
       const session = sessions.get(msg.params?.sessionId)
       if (session) session.model = value
+      process.stderr.write(`[fake] set_config_option model=${value}\n`)
       respond(msg.id, { configOptions: configOptionsFor(msg.params?.sessionId, { model: value }) })
       return
     }
@@ -1397,7 +1480,7 @@ async function onMessage(msg) {
       }
       sessions.set(sessionId, {
         cwd: msg.params?.cwd ?? process.cwd(),
-        model: '["fake","model-1"]',
+        model: process.env.FAKE_ACP_LOAD_MODEL ?? defaultModelValue(),
         mode: defaultModeValue(),
       })
       // A restored session never goes through `session/new`, so a load has to report the
@@ -1415,6 +1498,22 @@ async function onMessage(msg) {
           update: {
             sessionUpdate: 'config_option_update',
             configOptions: loadOptions,
+          },
+        })
+      }
+      if (process.env.FAKE_ACP_COMMANDS === '1') {
+        const commands = [
+          { name: 'greet', description: 'Run the greet skill', input: { hint: 'who to greet' } },
+          { name: 'status', description: 'Show session status' },
+        ]
+        if (process.env.FAKE_ACP_EXTRA_FOR_SESSION && sessionId === process.env.FAKE_ACP_EXTRA_FOR_SESSION) {
+          commands.push({ name: 'extra', description: 'Run the extra skill' })
+        }
+        notify('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: commands,
           },
         })
       }

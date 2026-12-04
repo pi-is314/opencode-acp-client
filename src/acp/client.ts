@@ -94,8 +94,55 @@ type StandardModeState = {
   availableModes?: Array<{ id?: string; name?: string; description?: string | null }>;
 };
 
+type StandardModelState = {
+  currentModelId?: string;
+  availableModels?: Array<{ modelId?: string; name?: string }>;
+};
+
+type SessionCatalogState = {
+  configOptions: SessionConfigOption[];
+  standardModels?: StandardModelState | undefined;
+  standardModes?: StandardModeState | undefined;
+};
+
 function isClientModeOption(option: SessionConfigOption): boolean {
   return option.category === 'mode' || (option.id ?? option.configId) === 'mode';
+}
+
+export function isModelOption(option: SessionConfigOption): boolean {
+  return option.category === 'model' || (option.id ?? option.configId) === 'model';
+}
+
+export function modelChoicesOf(
+  option: SessionConfigOption,
+): Array<{ value: string; name: string; groupId?: string }> {
+  const choices: Array<{ value: string; name: string; groupId?: string }> = [];
+  for (const entry of option.options ?? []) {
+    const group = entry as { group?: string; groupId?: string; options?: Array<{ value: string; name: string }> };
+    if (Array.isArray(group.options)) {
+      const groupId = group.group ?? group.groupId;
+      for (const item of group.options) {
+        if (typeof item.value === 'string' && item.value.length > 0) {
+          choices.push({ value: item.value, name: item.name, groupId });
+        }
+      }
+    } else {
+      const item = entry as { value?: string; name?: string };
+      if (typeof item.value === 'string' && item.value.length > 0) {
+        choices.push({ value: item.value, name: item.name ?? item.value });
+      }
+    }
+  }
+  return choices;
+}
+
+function modelOptionValues(options: readonly SessionConfigOption[]): string[] {
+  const values: string[] = [];
+  for (const option of options) {
+    if (!isModelOption(option)) continue;
+    for (const choice of modelChoicesOf(option)) values.push(choice.value);
+  }
+  return values;
 }
 
 /** Raised when the agent answered with a JSON-RPC error. */
@@ -199,6 +246,8 @@ export class AcpClient extends EventEmitter<AcpEvents> {
 
   constructor(private readonly options: AcpClientOptions) {
     super();
+    // One pooled AcpClient multiplexes many open tabs (each with an 'update' and 'child' translator).
+    this.setMaxListeners(0);
     this.timeoutMs = options.requestTimeoutMs ?? 120_000;
     // ★ No prompt clock by default (2026-10-20). A real long task was killed
     // twice at 30 minutes while the agent was still working; the TUI showed "timed
@@ -341,7 +390,9 @@ export class AcpClient extends EventEmitter<AcpEvents> {
 
   async newSession(cwd: string): Promise<SessionNewResponse> {
     const result = await this.request<SessionNewResponse>('session/new', { cwd, mcpServers: [] });
-    this.catalog(result.sessionId).configOptions = result.configOptions ?? [];
+    const state = this.catalog(result.sessionId);
+    state.configOptions = result.configOptions ?? [];
+    state.standardModels = undefined;
     this.noteStandardModels(result.sessionId, result);
     this.noteStandardModes(result.sessionId, result);
     if (process.env.OPENCODE_ACP_CLIENT_DUMP) {
@@ -361,26 +412,11 @@ export class AcpClient extends EventEmitter<AcpEvents> {
    * one client meant one session; a shared connection would let the newest session's
    * defaults (and a `set_config_option` meant for another session) leak across.
    */
-  private catalogs = new Map<
-    string,
-    {
-      configOptions: SessionConfigOption[];
-      standardModels?:
-        | { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> }
-        | undefined;
-      standardModes?: StandardModeState | undefined;
-    }
-  >();
+  private catalogs = new Map<string, SessionCatalogState>();
   private lastSessionId: string | undefined;
 
   /** (Re)select a session's catalog state, remembering it as the most recent one. */
-  private catalog(sessionId: string): {
-    configOptions: SessionConfigOption[];
-    standardModels?:
-      | { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> }
-      | undefined;
-    standardModes?: StandardModeState | undefined;
-  } {
+  private catalog(sessionId: string): SessionCatalogState {
     let state = this.catalogs.get(sessionId);
     if (!state) {
       state = { configOptions: [] };
@@ -499,54 +535,29 @@ export class AcpClient extends EventEmitter<AcpEvents> {
    * has. Measured: qwen --acp returns four models this way.
    */
   private noteStandardModels(sessionId: string, result: SessionNewResponse): void {
-    const models = result.models as
-      | { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> }
-      | undefined;
+    const models = result.models as StandardModelState | undefined;
     const available = models?.availableModels ?? [];
     if (available.length === 0) return;
     const state = this.catalog(sessionId);
-    state.standardModels = models;
-    // ★ Merge the two sources by IDENTITY, and let `configOptions` own the spelling when
-    // both describe the same model.
+    // ★ Let `configOptions` own the model catalog whenever the agent already advertises a
+    // non-empty `model` configOption, clearing `standardModels` so callers never fall back
+    // to flattened `availableModels` entries (`bare-1-high`) or unstable `session/set_model`.
     //
-    // Measured on shapers that disagree:
-    //   • codex-acp 2.8.0 — `configOptions` says `deepseek-flash`, while `models` says
-    //     `deepseek-flash[none]` / `[high]` / `[max]` (a reasoning-effort suffix). Appending
-    //     the second on top of the first put the suffixed values in the picker; the TUI
-    //     submitted the unsuffixed one it had read from `configOptions`, the lookup found no
-    //     match, the request fell back to `acp/deepseek-flash`, codex refused it with
-    //     `Internal error`, and the session never set up.
-    //   • qwen --acp — both lists carry the identical ids, so appending only duplicated rows.
+    // Agents that support both surfaces (`codex-acp`, `agy acp`) publish base models + a
+    // separate effort/thought_level option in `configOptions`, while flattening model×effort
+    // combinations (`model[high]`, `model-high`, `model-xhigh`, …) into `models.availableModels`.
     //
-    // So: keep every `configOptions` value, and add a `models` entry only when no existing
-    // option already means that model (compared with any `[suffix]` stripped).
-    const existing = new Set<string>();
-    for (const option of state.configOptions) {
-      if (option.category !== 'model' && option.id !== 'model') continue;
-      for (const entry of option.options ?? []) {
-        const group = entry as { options?: Array<{ value?: string }>; value?: string };
-        const values = Array.isArray(group.options)
-          ? group.options.map((choice) => choice.value)
-          : [group.value];
-        for (const value of values) {
-          if (typeof value !== 'string') continue;
-          // `["provider","model"]` and `provider::model` both reduce to the model id.
-          const bare = value.replace(/\[[^\]]*\]$/, '');
-          existing.add(bare);
-          try {
-            const parsed = JSON.parse(value) as unknown;
-            if (Array.isArray(parsed) && typeof parsed[1] === 'string') existing.add(parsed[1]);
-          } catch {
-            /* not JSON: the raw string is the id */
-          }
-        }
-      }
+    // Trade-off (explicit): we rely solely on `configOptions[model]` when present instead of
+    // trying to strip every possible effort suffix heuristic; `models.availableModels` stays
+    // active for agents (`qwen`, `gemini`, `copilot`, `kimi`) that omit a `model` configOption.
+    if (modelOptionValues(state.configOptions).length > 0) {
+      state.standardModels = undefined;
+      return;
     }
-    const novel = available.filter((model) => {
-      const id = String(model.modelId ?? '');
-      return id !== '' && !existing.has(id) && !existing.has(id.replace(/\[[^\]]*\]$/, ''));
-    });
+
+    const novel = available.filter((model) => String(model.modelId ?? '') !== '');
     if (novel.length === 0) return;
+    state.standardModels = models;
     const currentId = models?.currentModelId ?? novel[0]?.modelId ?? '';
     state.configOptions = [
       ...state.configOptions,
@@ -590,7 +601,11 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     // placeholder forever after a restart, the client showed `model-1 (unavailable)`
     // and refused to submit. The response wins when it carries options; when it does
     // not, whatever the notifications already applied stands.
-    if (Array.isArray(result.configOptions)) this.catalog(sessionId).configOptions = result.configOptions;
+    if (Array.isArray(result.configOptions)) {
+      const state = this.catalog(sessionId);
+      state.configOptions = result.configOptions;
+      if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
+    }
     this.noteStandardModels(sessionId, result);
     this.noteStandardModes(sessionId, result);
   }
@@ -617,7 +632,9 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       throw new AcpMethodNotFound('session/resume');
     }
     const result = await this.request<SessionNewResponse>('session/resume', { sessionId, cwd });
-    this.catalog(sessionId).configOptions = result.configOptions ?? [];
+    const state = this.catalog(sessionId);
+    state.configOptions = result.configOptions ?? [];
+    state.standardModels = undefined;
     this.noteStandardModels(sessionId, result);
     this.noteStandardModes(sessionId, result);
     return result;
@@ -706,8 +723,9 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     // `session/set_model` (that is the family gemini and kimi use too), not by writing
     // a config option we synthesised on its behalf.
     const state = this.catalog(sessionId);
-    const standard = state.standardModels ?? this.anyStandardModels();
-    if (configId === 'model' && standard) {
+    const hasRealModelConfig = !state.standardModels && modelOptionValues(state.configOptions).length > 0;
+    const standard = state.standardModels ?? (hasRealModelConfig ? undefined : this.anyStandardModels());
+    if (configId === 'model' && standard && !hasRealModelConfig) {
       let modelId = value;
       try {
         const parsed = JSON.parse(value) as unknown;
@@ -778,6 +796,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   applyConfigOptions(sessionId: string, options: SessionConfigOption[] | undefined): void {
     if (!Array.isArray(options)) return;
     const state = this.catalog(sessionId);
+    if (modelOptionValues(options).length > 0) state.standardModels = undefined;
     if (options.some(isClientModeOption)) {
       state.standardModes = undefined;
       state.configOptions = options;
