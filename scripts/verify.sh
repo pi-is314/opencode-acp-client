@@ -23,7 +23,7 @@
 #                          (default 86400; 0 always fetches, a large value pins it)
 #   PYTHON=<cmd>           python3 by default (the spec check needs jsonschema)
 #   VERIFY_SKIP_TUI=1      skip the real-TUI step (prints a loud warning)
-#   VERIFY_JOBS=<N>        max parallel real-TUI jobs (default: min(4, max(1, cpus / 2)),
+#   VERIFY_JOBS=<N>        max parallel real-TUI jobs (default: max(1, cpus / 2),
 #                          1 runs real-TUI modes sequentially)
 set -uo pipefail
 
@@ -35,6 +35,7 @@ SPEC_URL="https://opencode.ai/v2/openapi.json"
 TEST_OUT=""
 TUI_RUN_DIR=""
 ACTIVE_PIDS=()
+CLEANED_UP=0
 
 step() { printf '\n▸ %s\n' "$1"; }
 fail() { printf '\n✗ %s\n' "$1" >&2; exit 1; }
@@ -47,12 +48,40 @@ fi
 
 kill_tree() {
   local root="$1"
-  local pids
-  pids="$(ps -o pid= -o ppid= -ax 2>/dev/null | awk -v r="$root" '{ ppid[$1]=$2 } END {
-    ours[r]=1; changed=1
-    while (changed) { changed=0
-      for (p in ppid) if (!(p in ours) && (ppid[p] in ours)) { ours[p]=1; changed=1 } }
-    for (p in ours) if (p != r) print p }')"
+  local pids=""
+  if [ -d /proc ]; then
+    pids="$(node -e '
+      const fs = require("node:fs");
+      const root = process.argv[1];
+      const ppid = new Map();
+      for (const name of fs.readdirSync("/proc")) {
+        if (!/^\d+$/.test(name)) continue;
+        try {
+          const stat = fs.readFileSync("/proc/" + name + "/stat", "utf8");
+          const idx = stat.lastIndexOf(") ");
+          if (idx === -1) continue;
+          const fields = stat.slice(idx + 2).split(" ");
+          ppid.set(name, fields[1]);
+        } catch {}
+      }
+      const ours = new Set([root]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const [p, pp] of ppid) {
+          if (!ours.has(p) && ours.has(pp)) { ours.add(p); changed = true; }
+        }
+      }
+      ours.delete(root);
+      if (ours.size) console.log([...ours].join(" "));
+    ' "$root" 2>/dev/null || true)"
+  else
+    pids="$(ps -o pid= -o ppid= -ax 2>/dev/null | awk -v r="$root" '{ ppid[$1]=$2 } END {
+      ours[r]=1; changed=1
+      while (changed) { changed=0
+        for (p in ppid) if (!(p in ours) && (ppid[p] in ours)) { ours[p]=1; changed=1 } }
+      for (p in ours) if (p != r) print p }')"
+  fi
   kill -TERM "$root" 2>/dev/null || true
   if [ -n "$pids" ]; then
     kill -TERM $pids 2>/dev/null || true
@@ -60,6 +89,8 @@ kill_tree() {
 }
 
 cleanup_verify() {
+  [ "$CLEANED_UP" = "1" ] && return 0
+  CLEANED_UP=1
   local pid
   if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
     for pid in "${ACTIVE_PIDS[@]}"; do
@@ -68,6 +99,7 @@ cleanup_verify() {
     for pid in "${ACTIVE_PIDS[@]}"; do
       wait "$pid" 2>/dev/null || true
     done
+    ACTIVE_PIDS=()
   fi
   [ -n "$TEST_OUT" ] && rm -f "$TEST_OUT"
   [ -n "$TUI_RUN_DIR" ] && rm -rf "$TUI_RUN_DIR"
@@ -161,21 +193,48 @@ default_verify_jobs() {
   cpus="$(detect_cpus)"
   jobs=$(( cpus / 2 ))
   [ "$jobs" -lt 1 ] && jobs=1
-  [ "$jobs" -gt 4 ] && jobs=4
   printf '%s\n' "$jobs"
 }
 
+port_is_free() {
+  node -e '
+    const net = require("node:net");
+    const port = Number(process.argv[1]);
+    const srv = net.createServer();
+    srv.once("error", () => process.exit(1));
+    srv.listen(port, "127.0.0.1", () => srv.close(() => process.exit(0)));
+  ' "$1" 2>/dev/null
+}
+
 pick_port_slot() {
-  local idx="$1"
-  local port=$(( 4820 + idx * 10 ))
-  if command -v lsof >/dev/null 2>&1; then
-    local attempt=0
-    while [ "$attempt" -lt 20 ] && lsof -i ":$port" >/dev/null 2>&1; do
-      port=$(( port + 250 ))
-      attempt=$(( attempt + 1 ))
-    done
+  local idx="$1" base_offset="$2"
+  local port=$(( 4820 + base_offset * 250 + idx * 10 ))
+  local attempt=0
+  while [ "$attempt" -lt 20 ]; do
+    if port_is_free "$port"; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+    port=$(( port + 10000 ))
+    attempt=$(( attempt + 1 ))
+  done
+  fail "could not find a free port for real-TUI slot $idx"
+}
+
+is_pid_finished() {
+  local pid="$1"
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 0
   fi
-  printf '%s\n' "$port"
+  if [ -r "/proc/$pid/stat" ]; then
+    local rest
+    rest="$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null || true)"
+    case "$rest" in
+      Z*) return 0 ;;
+    esac
+    return 1
+  fi
+  ps -o stat= -p "$pid" 2>/dev/null | grep -q '^Z'
 }
 
 spawn_case() {
@@ -190,7 +249,7 @@ spawn_case() {
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     entry-shell)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
+      ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     cancel)
@@ -217,12 +276,9 @@ else
   command -v tmux >/dev/null || fail "tmux is required for the real-TUI step (or set VERIFY_SKIP_TUI=1 and accept the gap)"
 
   JOBS="${VERIFY_JOBS:-$(default_verify_jobs)}"
-  case "$JOBS" in
-    ''|*[!0-9]*|0) fail "VERIFY_JOBS must be a positive integer (got: '$JOBS')" ;;
-  esac
-
   ARTIFACTS_BASE="${ARTIFACTS_DIR:-$REPO/.artifacts}"
   TUI_RUN_DIR="$(mktemp -d)"
+  PORT_BASE_OFFSET=$(( $$ % 20 ))
 
   CASE_SLUGS=()
   CASE_LABELS=()
@@ -266,7 +322,7 @@ else
   while [ "$next_idx" -lt "$total" ] || [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; do
     while [ "$next_idx" -lt "$total" ] && [ "${#ACTIVE_PIDS[@]}" -lt "$JOBS" ]; do
       slug="${CASE_SLUGS[$next_idx]}"
-      port="$(pick_port_slot "$next_idx")"
+      port="$(pick_port_slot "$next_idx" "$PORT_BASE_OFFSET")"
       art_dir="$ARTIFACTS_BASE/$slug"
       log_file="$TUI_RUN_DIR/$slug.log"
       if [ "$JOBS" -eq 1 ]; then
@@ -288,7 +344,7 @@ else
       pid="${ACTIVE_PIDS[$k]}"
       cidx="${ACTIVE_IDXS[$k]}"
       cstart="${ACTIVE_STARTS[$k]}"
-      if ! kill -0 "$pid" 2>/dev/null || ps -o stat= -p "$pid" 2>/dev/null | grep -q '^Z'; then
+      if is_pid_finished "$pid"; then
         wait "$pid"
         rc=$?
         elapsed=$(( $(date +%s) - cstart ))
