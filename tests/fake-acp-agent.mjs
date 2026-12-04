@@ -8,6 +8,10 @@
  *   FAKE_ACP_LOAD_FAILS=1            advertise session/load, then reject it (`-32000`)
  *   FAKE_ACP_LOAD_FAILS_DETAILS="…"  …with this sentence in `error.data.details`, the way
  *                                    dsh explains a failure its `message` cannot (`Internal error`)
+ *   FAKE_ACP_LOAD_FAILS_FILE=<path>  advertise session/load, reject it while <path> exists, and
+ *                                    succeed once it is gone. A RELEASABLE lock: dsh's "one writer
+ *                                    still holds it" failure is transient, and a switch read once
+ *                                    at spawn cannot model it across two requests in one bridge.
  *   FAKE_ACP_CAPS_LIST_SESSIONS=1    advertise session/list and return a titled old session
  *   FAKE_ACP_CAPS_RESUME=1           advertise session/resume and accept it (reconnect
  *                                    WITHOUT replaying history — the backend's plain ACP
@@ -88,7 +92,9 @@ const CAPS = {
   // `session/load` handler already answers -32601, so advertising the capability is
   // all it takes to reproduce "promised, then did not deliver".
   loadSession:
-    process.env.FAKE_ACP_CAPS_LOAD_SESSION === '1' || process.env.FAKE_ACP_LOAD_FAILS === '1',
+    process.env.FAKE_ACP_CAPS_LOAD_SESSION === '1' ||
+    process.env.FAKE_ACP_LOAD_FAILS === '1' ||
+    process.env.FAKE_ACP_LOAD_FAILS_FILE !== undefined,
   sessionCapabilities: (() => {
     const caps = {}
     if (process.env.FAKE_ACP_CAPS_LIST_SESSIONS === '1') caps.list = {}
@@ -1587,7 +1593,16 @@ async function onMessage(msg) {
           setTimeout(resolve, Number(process.env.FAKE_ACP_DELAY_SESSION_LOAD_MS) || 0),
         )
       }
-      if (process.env.FAKE_ACP_LOAD_FAILS === '1') {
+      // A RELEASABLE failure: while this file exists a load is refused; delete it and the same
+      // agent loads the same id. This is the transient lock a real agent reports ("another
+      // process still holds the session"), and it has to be readable at REQUEST time — an env
+      // flag is frozen when this child was spawned, so it could never be turned off between two
+      // requests served by one bridge.
+      const failsWhile = process.env.FAKE_ACP_LOAD_FAILS_FILE
+      const loadFails =
+        process.env.FAKE_ACP_LOAD_FAILS === '1' ||
+        (failsWhile !== undefined && existsSync(failsWhile))
+      if (loadFails) {
         // Advertised the capability and then failed anyway — the case a client gets
         // wrong by assuming "the agent said it could" means "it did". My first
         // fixture only turned the capability ON, and the handler below then

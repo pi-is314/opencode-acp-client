@@ -1791,6 +1791,35 @@ export class BridgeServer {
     // the conversation rendered empty. The TUI asks in the other order, which is why this never
     // showed there. Anything untrustworthy still answers 404 for a subroute, as before.
     const subrouteMayAdopt = rest === '/message';
+    // ★ A rescued record is a STAND-IN: the map still knows the conversation the client
+    // asked for, and `startFreshAfterLoad` deliberately left it pointing there. Serving
+    // the stand-in forever is the measured failure — after one failed load (the old build
+    // logged nothing), `-s <visible id>` answered a `[new conversation]` record and the log
+    // had no `asking the agent to load` at all, while the real history sat intact in the
+    // agent's store. So re-consult the map: tear the stand-in down exactly as DELETE does
+    // (minus `sessionMap.forget` — that pairing is the truth we re-adopt FROM) and fall
+    // through to the adoption path below, which loads the original agent session.
+    if (
+      record &&
+      (rest === '' || subrouteMayAdopt) &&
+      record.session.id === sessionId &&
+      !this.pendingAgents.has(record.session.id) &&
+      this.rescuedSessions.has(record.session.id)
+    ) {
+      const mapped = this.sessionMap.acpIdFor(record.session.id);
+      if (
+        mapped !== undefined &&
+        mapped !== record.acpSessionId &&
+        this.mapPairingAdoptable(record.session.id)
+      ) {
+        this.log(
+          `[bridge] re-adopting '${record.session.id}' from the map: the tab held a rescued conversation ` +
+            `(${record.acpSessionId}), the map still knows '${mapped}'`,
+        );
+        this.dropRescuedRecord(record);
+        record = undefined;
+      }
+    }
     if (!record && (rest === '' || subrouteMayAdopt)) {
       // The client remembers sessions across runs — that is where a tab for a session from
       // a previous bridge comes from — and asks for it by the id it saw. A fresh bridge
@@ -4638,6 +4667,20 @@ export class BridgeServer {
    * the user deleted must stay gone, or deleting looks like it failed.
    */
   private readonly deletedSessions = new Set<string>();
+  /**
+   * Visible ids whose record is a failed load's STAND-IN, not the conversation asked for.
+   *
+   * `startFreshAfterLoad` writes its fresh pairing `missingOnly`, precisely so the map keeps
+   * pointing at the real session — which means the rescue also leaves the record disagreeing
+   * with the map forever. Serving that record is how the owner's restored tab stayed a
+   * `[new conversation]`: `-s <visible>` answered the rescued record from memory and the log
+   * never showed another `asking the agent to load` (measured after a service restart). The
+   * session route re-consults the map for exactly these ids (`dropRescuedRecord`).
+   *
+   * A deliberate new session is never added here: `POST /api/session` is the user saying
+   * "start over", and re-adopting there would undo it.
+   */
+  private readonly rescuedSessions = new Set<string>();
   /** Prompts accepted while a turn is running, in arrival order. */
   private readonly pendingInbox = new Map<string, InboxEntry>();
   /**
@@ -5651,6 +5694,45 @@ export class BridgeServer {
     this.log(`[bridge] adopted the pre-created session as ${newId} (it keeps its agent)`);
   }
 
+  /**
+   * Whether this bridge can re-adopt the pairing the map holds for `visibleId`.
+   *
+   * The adoption path below refuses a pairing whose `agent` binding is absent (an entry
+   * written before that field existed) or belongs to another agent. Re-adopting such a
+   * pairing would drop a working rescued tab and answer the 404 the adoption path gives —
+   * measured with a map entry that had no `agent`: a 200 turned into a 404 and the client
+   * lost the tab. Trading a usable conversation for a refusal gains nothing, so the rescue
+   * stays.
+   */
+  private mapPairingAdoptable(visibleId: string): boolean {
+    const rememberedAgent = this.sessionMap.agentFor(visibleId);
+    if (rememberedAgent === undefined) return false;
+    return agentBindingKey(rememberedAgent) === agentBindingKey(this.agentBinding());
+  }
+
+  /**
+   * Drop the record a failed load's rescue left behind, keeping the map pairing.
+   *
+   * The DELETE path's teardown minus two deliberate differences:
+   *  - `sessionMap.forget` is NOT called: the pairing is the conversation we are re-adopting
+   *    from, and forgetting it would lose the only pointer to the user's history;
+   *  - the agent is unbound, not disposed. `pools` shares one connection per agent program,
+   *    so disposing it here would kill every other tab's session; `ensureAgent` finds the same
+   *    pooled client again and, because the per-session binding is gone, runs the load branch.
+   *
+   * `wiredTranslators` must go too: it is keyed by the VISIBLE id, so leaving it would make the
+   * new record reuse the old record's listener and silently drop its live updates.
+   */
+  private dropRescuedRecord(record: SessionRecord): void {
+    const sessionId = record.session.id;
+    this.agents.delete(sessionId);
+    this.translators.delete(sessionId);
+    this.wiredTranslators.delete(sessionId);
+    this.wiredTranslators.delete(`${sessionId}:child`);
+    this.rescuedSessions.delete(sessionId);
+    this.state.removeSession(sessionId);
+  }
+
   /** Must match the client's mount sync: a tab switch is a mount, a prefetch is a burst. */
   private static readonly FOCUS_GAP_MS = 1000;
   /** SessionTabsProvider background prefetches request ?limit=20; active tab mounts request ?limit=200. */
@@ -6146,6 +6228,11 @@ export class BridgeServer {
               const fresh = await agent.newSession(directory);
               record.acpSessionId = fresh.sessionId;
               record.session.acpSessionId = fresh.sessionId;
+              // ★ This record is now a stand-in. `rememberPairing` below is `missingOnly`, so
+              // the map kept the REAL pairing; without this mark the bridge would serve this
+              // rescue under the visible id for the rest of its life and never ask the agent
+              // to load the conversation the user actually opened.
+              this.rescuedSessions.add(record.session.id);
               this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
               this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
               if (agent.configOptionsFor(fresh.sessionId).length > 0) {
