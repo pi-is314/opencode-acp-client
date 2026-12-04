@@ -1,7 +1,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -416,10 +416,22 @@ describe('TUI state isolation from a native opencode install', () => {
   it('follows a relocated state directory instead of the home default', () => {
     // A gate owns its state directory; the per-agent roots (tabs.json, the db) have to move with
     // it, or a gate writes each TUI's tabs into the owner's home — measured on `verify:version`.
-    const relocated = withEnv({ OPENCODE_ACP_CLIENT_STATE: '/tmp/oac-relocated-state' }, () =>
-      isolatedTuiRoots({ command: 'fake', args: [] }),
-    );
-    expect(relocated!['XDG_STATE_HOME']).toMatch(/^\/tmp\/oac-relocated-state\/opencode\/fake-[0-9a-f]{8}\/state$/);
+    //
+    // ★ The path is compared with `dirname`, not as a literal: Windows spells it `\tmp\…`, and a
+    // `/`-only regex made this test the single red step on the branch's Windows CI (measured:
+    // `"\\tmp\\oac-relocated-state\\opencode\\fake-6e03b9dd\\state"` vs `/^\/tmp\/…/`).
+    const stateDir = mkdtempSync(join(tmpdir(), 'oac-relocated-'));
+    try {
+      const relocated = withEnv({ OPENCODE_ACP_CLIENT_STATE: stateDir }, () =>
+        isolatedTuiRoots({ command: 'fake', args: [] }),
+      );
+      const value = relocated!['XDG_STATE_HOME'] ?? '';
+      expect(dirname(dirname(value))).toBe(join(stateDir, 'opencode'));
+      expect(basename(value)).toBe('state');
+      expect(basename(dirname(value))).toMatch(/^fake-[0-9a-f]{8}$/);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   it('optional private config root, and an explicit opt-out for a shared world', () => {
