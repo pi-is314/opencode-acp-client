@@ -45,34 +45,6 @@ export function modelValueParts(value: string): { providerID?: string; modelID: 
   return parseModelValue(value);
 }
 
-function parseModelValue(value: string): { providerID?: string; modelID: string } {
-  const raw = value.trim();
-  if (raw.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed) && parsed.length >= 2) {
-        return { providerID: String(parsed[0]), modelID: String(parsed[1]) };
-      }
-      if (Array.isArray(parsed) && parsed.length === 1) return { modelID: String(parsed[0]) };
-    } catch {
-      /* fall through to the slash form */
-    }
-  }
-  // `provider::model` — the form dsh's ACP profile advertises in its model option
-  // (`acme::model-1`). Missing it made `modelFromConfigOptions` return
-  // undefined, so the "already on this model" short-circuit below never fired: the TUI
-  // re-posts its selection before every prompt, that re-post reached the agent, and the
-  // agent refuses a config switch while a prompt runs — the reply was a 400, and the TUI
-  // then retried instead of sending the prompt (owner: "a second message does nothing").
-  const doubleColon = raw.indexOf('::');
-  if (doubleColon > 0) {
-    return { providerID: raw.slice(0, doubleColon), modelID: raw.slice(doubleColon + 2) };
-  }
-  const slash = raw.indexOf('/');
-  if (slash > 0) return { providerID: raw.slice(0, slash), modelID: raw.slice(slash + 1) };
-  return { modelID: raw };
-}
-
 import http from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
@@ -81,7 +53,15 @@ import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
-import { AcpClient, AcpError, isModelOption, modelChoicesOf } from './acp/client.js';
+import {
+  AcpClient,
+  AcpError,
+  isEffortOption,
+  isModelOption,
+  modelChoicesOf,
+  parseModelValue,
+  resolveAdvertisedModelValue,
+} from './acp/client.js';
 import { authCookieHeader, forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
@@ -103,6 +83,7 @@ import {
   type FormFieldOption,
   type FormInfo,
   type Location,
+  type PermissionRequestInfo,
   type PromptBody,
   type ShellRecord,
 } from './contract.js';
@@ -121,6 +102,7 @@ import {
 } from './session-map.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
+import { buildPermissionRequestInfo } from './translate/permissions.js';
 
 /** Reported by /api/info. Clients compare it against their own build. */
 /** The provider/agent id opencode sees before a backend has named itself. */
@@ -269,6 +251,7 @@ interface PendingPermission {
   sessionId: string;
   requestId: string;
   request: RequestPermissionRequest;
+  info: PermissionRequestInfo;
   resolve: (answer: RequestPermissionResponse) => void;
 }
 
@@ -744,24 +727,27 @@ export class BridgeServer {
           adopted.session.location = { ...adopted.session.location, directory };
           adopted.session.directory = directory;
           adopted.session.projectID = projectIdFor(directory);
-          if (requestedModel && this.canAcceptRequestedModel(adopted, requestedModel)) {
-            this.setSessionModel(adopted, requestedModel);
-            adopted.pendingVariant = requestedModel.variant;
-            const attached = this.agents.get(adopted.session.id);
-            if (attached && adopted.acpSessionId) {
-              await this.reconcileSessionVariant(adopted, attached, adopted.acpSessionId);
+          await this.withMutedConfigUpdates(adopted.session.id, async () => {
+            if (requestedModel && this.canAcceptRequestedModel(adopted, requestedModel)) {
+              this.setSessionModel(adopted, requestedModel);
+              adopted.pendingVariant = requestedModel.variant;
+              const attached = this.agents.get(adopted.session.id);
+              if (attached && adopted.acpSessionId) {
+                await this.reconcileSessionModel(adopted, attached, adopted.acpSessionId);
+                await this.reconcileSessionVariant(adopted, attached, adopted.acpSessionId);
+              }
             }
-          }
-          if (requestedAgent) {
-            await this.applyRequestedMode(adopted, requestedAgent, {
-              emitSelected: false,
-              failOnUnsupported: false,
-            });
-          } else if (!adopted.session.agent) {
-            const initialMode =
-              this.sessionMap.modeFor(adopted.session.id) ?? this.defaultModeFor(adopted);
-            if (initialMode) adopted.session.agent = initialMode;
-          }
+            if (requestedAgent) {
+              await this.applyRequestedMode(adopted, requestedAgent, {
+                emitSelected: false,
+                failOnUnsupported: false,
+              });
+            } else if (!adopted.session.agent) {
+              const initialMode =
+                this.sessionMap.modeFor(adopted.session.id) ?? this.defaultModeFor(adopted);
+              if (initialMode) adopted.session.agent = initialMode;
+            }
+          });
           // Creating a session is a deliberate tab switch, not a startup prefetch read:
           // make it the focus, so the model catalog the client asks for next is THIS
           // session's agent (the one the user launched), not whichever restored tab the
@@ -939,14 +925,7 @@ export class BridgeServer {
 
     // ── permissions / forms (list) ─────────────────────────────────────────
     if (path === '/api/permission/request' && method === 'GET') {
-      located(
-        [...this.pendingPermissions.values()].map((p) => ({
-          id: p.requestId,
-          sessionID: p.sessionId,
-          tool: p.request.toolCall?.title ?? p.request.toolCall?.kind ?? 'tool',
-          options: p.request.options ?? [],
-        })),
-      );
+      located([...this.pendingPermissions.values()].map((p) => p.info));
       return;
     }
     // Pending forms, location-wide. This is the route the TUI polls for a form
@@ -2071,17 +2050,17 @@ export class BridgeServer {
         const activeModeBeforeMove = record.session.agent;
         const translator = this.translators.get(record.session.id);
         translator?.mute();
-        this.mutingModeUpdates.add(record.session.id);
         try {
-          await agent.loadSession(record.acpSessionId, directory);
-          await this.reconcileSessionMode(record, agent, record.acpSessionId, activeModeBeforeMove);
+          await this.withMutedConfigUpdates(record.session.id, async () => {
+            await agent.loadSession(record.acpSessionId!, directory);
+            await this.reconcileSessionMode(record, agent, record.acpSessionId!, activeModeBeforeMove);
+          });
         } catch (err) {
           const text = err instanceof Error ? err.message : String(err);
           this.log(`[bridge] /move refused by the agent: ${text}`);
           json({ _tag: 'InvalidRequestError', message: `the agent refused the move: ${text}` }, 400);
           return;
         } finally {
-          this.mutingModeUpdates.delete(record.session.id);
           translator?.unmute();
         }
       }
@@ -2609,7 +2588,7 @@ export class BridgeServer {
       located(
         [...this.pendingPermissions.values()]
           .filter((p) => p.sessionId === sessionId)
-          .map((p) => ({ id: p.requestId, tool: p.request.toolCall?.title ?? 'tool', options: p.request.options ?? [] })),
+          .map((p) => p.info),
       );
       return;
     }
@@ -2878,9 +2857,39 @@ export class BridgeServer {
           previousSessionModel?.id !== modelID ||
           normalizeVariant(previousSessionModel?.variant) !== nextVariant;
         const current = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
+        if (this.isSessionBusy(record)) {
+          const sessionOptions = agent.configOptionsFor(record.acpSessionId);
+          const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
+          const effortOpt = effortOptions.find(isEffortOption);
+          if (nextVariant && effortOpt && !selectChoicesOf(effortOpt).some((c) => c.value === nextVariant)) {
+            json(
+              {
+                _tag: 'InvalidRequestError',
+                message: `the agent refused the model switch: variant '${nextVariant}' is not offered`,
+              },
+              400,
+            );
+            return;
+          }
+          this.log(
+            `[bridge] /model: deferring ${providerID}/${modelID} mid-turn until current turn finishes`,
+          );
+          record.pendingModel = { providerID, modelID };
+          if (nextVariant) {
+            record.pendingVariant = nextVariant;
+          } else if (previousVariant !== undefined || record.pendingVariant !== undefined) {
+            record.pendingVariant = 'default';
+          }
+          this.setSessionModel(record, nextModel);
+          if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
+          noContent();
+          return;
+        }
         if (current && current.providerID === providerID && current.modelID === modelID) {
           this.log(`[bridge] /model: ${providerID}/${modelID} is already selected; not calling the agent`);
-          await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+          await this.withMutedConfigUpdates(record.session.id, () =>
+            this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant),
+          );
           const afterApply = record.session.model;
           const changed =
             afterApply?.providerID !== providerID ||
@@ -2892,64 +2901,19 @@ export class BridgeServer {
           noContent();
           return;
         }
-        // ★ Second guard, for a turn that is already running.
-        //
-        // The TUI re-posts agent + model before EVERY prompt. While a prompt runs the
-        // agent refuses a config switch ("Invalid params: cannot switch models while a
-        // prompt is running"), so a re-post that is really "no change" must not reach it —
-        // the TUI then retries the 400 instead of sending the message, and the owner sees
-        // "typing a second message does nothing". `modelFromConfigOptions` reads the value
-        // the agent advertises and can miss an unfamiliar spelling (it missed dsh's
-        // `provider::model`); this compares against what WE last recorded, which cannot be
-        // spelled differently. Only applies mid-turn: outside one a real switch must still
-        // be attempted.
-        if (
-          record.busy &&
-          record.model &&
-          record.model.providerID === providerID &&
-          record.model.modelID === modelID
-        ) {
-          this.log(
-            `[bridge] /model: ${providerID}/${modelID} is already this session's model; not switching mid-turn`,
-          );
-          // ★ `undefined` means "the TUI did not mention a variant", NOT "back to default".
-          //
-          // The client re-posts agent + model before EVERY prompt. When that re-post carries no
-          // `variant`, coercing it to `'default'` schedules an effort reset the user never asked
-          // for, and the transcript shows the switch they did not make — measured on a dsh session
-          // with effort `high`: the row read `Switched variant to high`, then `… to default`, then
-          // `… to high` again around the first prompt. Only an EXPLICIT variant is remembered; a
-          // prompt that omits it leaves the session on the effort it already has.
-          if (nextVariant !== undefined && nextVariant !== previousVariant) {
-            record.pendingVariant = nextVariant;
-          }
-          this.setSessionModel(record, nextModel);
-          if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
-          noContent();
-          return;
-        }
         // Send back the value the agent itself advertises, rather than a format we
         // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
         // publishes `provider/model`, and writing the wrong one is an error from the
         // agent — "Invalid params: model value must be a \"provider/model\" string" —
         // which the desktop shows as "request failed / unknown error" and leaves the
         // session on the old model (with the picker claiming the new one).
-        const advertised: Array<{ value: string; groupId?: string }> = [];
         const sessionOptions = agent.configOptionsFor(record.acpSessionId);
         const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
-        for (const option of switchOptions) {
-          if (!isModelOption(option)) continue;
-          for (const choice of modelChoicesOf(option)) {
-            advertised.push({ value: choice.value, groupId: choice.groupId });
-          }
-        }
-        const wanted = advertised.find((choice) => {
-          const parsed = parseModelValue(choice.value);
-          const choiceProvider = choice.groupId ?? parsed.providerID;
-          return parsed.modelID === modelID && (!choiceProvider || choiceProvider === providerID);
-        })?.value;
-        await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
-        await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+        const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
+        await this.withMutedConfigUpdates(record.session.id, async () => {
+          await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
+          await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+        });
         const afterSwitch = record.session.model;
         const switchChanged =
           afterSwitch?.providerID !== providerID ||
@@ -3593,6 +3557,17 @@ export class BridgeServer {
    * 400 with the agent's own message rather than a 204 that would let the TUI claim a level
    * the session is not on.
    */
+  private defaultResetEffort(
+    choices: readonly SessionConfigSelectOption[],
+    agent: AcpClient,
+    acpSessionId: string,
+  ): string | undefined {
+    if (choices.some((choice) => choice.value === 'default')) return 'default';
+    const baseline = agent.defaultEffortFor(acpSessionId);
+    if (baseline && choices.some((choice) => choice.value === baseline)) return baseline;
+    return undefined;
+  }
+
   private async applyVariant(
     record: SessionRecord,
     agent: AcpClient,
@@ -3605,18 +3580,20 @@ export class BridgeServer {
     const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
     const option = effortOptions.find(isEffortOption);
     if (!targetVariant) {
-      // ★ An omitted variant is "the caller has no opinion", NOT "go back to default".
-      //
-      // Measured, and this is the whole of the "the variant flickers three times" report: the
-      // client re-posts agent + model before every prompt, and that re-post carries no `variant`.
-      // For the SAME model the bridge takes the "already selected" short path (below), which calls
-      // this method with `undefined` — and this branch used to see `previousVariant === 'high'`,
-      // find a `default` choice in the picker, and tell the agent to reset. The transcript showed
-      // `Switched variant to high` → `… to default` → `… to high` around the first prompt, none of
-      // which the user asked for.
-      //
-      // A deliberate reset still works: it arrives as the literal value `default`, which is a
-      // truthy target variant and takes the normal path below.
+      // ★ An omitted variant is "the caller has no opinion", NOT "go back to default" — only an
+      // EXPLICIT clear reaches this method with `undefined`, and that one resets the backend effort.
+      // (Measured: the client re-posts agent + model before every prompt, and coercing that re-post
+      // to `default` produced `Switched variant to high → default → high` around the first prompt.)
+      if (!previousVariant || !option) return;
+      const choices = selectChoicesOf(option);
+      const resetValue = this.defaultResetEffort(choices, agent, acpSessionId);
+      if (resetValue && option.currentValue !== resetValue) {
+        const configId = String(option.id ?? option.configId);
+        await this.withMutedConfigUpdates(record.session.id, () =>
+          agent.setConfig(acpSessionId, configId, resetValue),
+        );
+        this.log(`[bridge] ${configId} -> ${resetValue}`);
+      }
       return;
     }
     if (!option) {
@@ -3628,8 +3605,64 @@ export class BridgeServer {
       this.log(`[bridge] /model: ${configId} is already '${targetVariant}'`);
       return;
     }
-    await agent.setConfig(acpSessionId, configId, targetVariant);
+    await this.withMutedConfigUpdates(record.session.id, () =>
+      agent.setConfig(acpSessionId, configId, targetVariant),
+    );
     this.log(`[bridge] ${configId} -> ${targetVariant}`);
+  }
+
+  private async reconcileSessionModel(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+  ): Promise<void> {
+    const desired = record.pendingModel ?? record.model;
+    record.pendingModel = undefined;
+    if (!desired || (desired.providerID === PLACEHOLDER_BACKEND && desired.modelID === 'default')) {
+      return;
+    }
+    const reported = this.reportedModelFor(record);
+    if (reported && reported.providerID === desired.providerID && reported.modelID === desired.modelID) {
+      return;
+    }
+    const sessionOptions = agent.configOptionsFor(acpSessionId);
+    const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
+    const hasModelSwitch =
+      switchOptions.some(isModelOption) || Boolean(agent.standardModelsFor(acpSessionId));
+    if (!hasModelSwitch) return;
+    const wanted =
+      resolveAdvertisedModelValue(switchOptions, desired.providerID, desired.modelID) ??
+      `${desired.providerID}/${desired.modelID}`;
+    await this.withMutedConfigUpdates(record.session.id, async () => {
+      try {
+        await agent.setConfig(acpSessionId, 'model', wanted);
+        this.log(`[bridge] reconciled model -> ${desired.providerID}/${desired.modelID}`);
+      } catch (err) {
+        this.log(
+          `[bridge] could not reconcile model '${desired.providerID}/${desired.modelID}': ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+  }
+
+  private async applyEffortConfig(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+    option: SessionConfigOption,
+    value: string,
+    logContext: string,
+  ): Promise<void> {
+    await this.withMutedConfigUpdates(record.session.id, async () => {
+      try {
+        await agent.setConfig(acpSessionId, String(option.id ?? option.configId), value);
+        this.log(`[bridge] ${logContext} -> ${value}`);
+      } catch (err) {
+        this.log(
+          `[bridge] could not ${logContext} '${value}': ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
   }
 
   private async reconcileSessionVariant(
@@ -3641,17 +3674,11 @@ export class BridgeServer {
     record.pendingVariant = undefined;
     const option = agent.configOptionsFor(acpSessionId).find(isEffortOption);
     if (!option) return;
-    const choices = modeChoicesOf(option);
+    const choices = selectChoicesOf(option);
     if (rawDesired === 'default') {
-      if (choices.some((choice) => choice.value === 'default') && option.currentValue !== 'default') {
-        try {
-          await agent.setConfig(acpSessionId, String(option.id ?? option.configId), 'default');
-          this.log(`[bridge] restored sticky variant -> default`);
-        } catch (err) {
-          this.log(
-            `[bridge] could not reset sticky variant: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+      const resetValue = this.defaultResetEffort(choices, agent, acpSessionId);
+      if (resetValue && option.currentValue !== resetValue) {
+        await this.applyEffortConfig(record, agent, acpSessionId, option, resetValue, 'reset sticky variant');
       }
       return;
     }
@@ -3661,14 +3688,7 @@ export class BridgeServer {
       normalizeVariant(record.model?.variant);
     if (!desired) return;
     if (!choices.some((choice) => choice.value === desired) || option.currentValue === desired) return;
-    try {
-      await agent.setConfig(acpSessionId, String(option.id ?? option.configId), desired);
-      this.log(`[bridge] restored sticky variant -> ${desired}`);
-    } catch (err) {
-      this.log(
-        `[bridge] could not restore sticky variant '${desired}': ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    await this.applyEffortConfig(record, agent, acpSessionId, option, desired, 'restore sticky variant');
   }
 
   private persistTitle(record: SessionRecord): void {
@@ -4030,9 +4050,7 @@ export class BridgeServer {
     // adopt the real default now, and tell the client, so the composer/footer stop
     // showing `default acp` before the first token.
     this.adoptCatalogModels();
-    if (record.pendingVariant !== undefined) {
-      await this.reconcileSessionVariant(record, agent, acpSessionId);
-    }
+    await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
     const translator = this.translators.get(record.session.id) ?? this.attachTranslator(record, agent);
 
     const caps = agent.capabilities;
@@ -4130,9 +4148,11 @@ export class BridgeServer {
     const translator = this.translators.get(record.session.id);
     if (!translator) return;
     this.promptsInFlight.add(record.session.id);
+    const acpSessionId = record.acpSessionId ?? record.session.id;
+    await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
     translator.beginTurn(record);
     try {
-      const result = await this.runPrompt(agent, record.acpSessionId ?? record.session.id, [
+      const result = await this.runPrompt(agent, acpSessionId, [
         { type: 'text', text: next.text },
       ]);
       translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
@@ -4583,8 +4603,23 @@ export class BridgeServer {
 
   private readonly translators = new Map<string, AcpTranslator>();
   private readonly pendingAgents = new Map<string, Promise<{ agent: AcpClient; sessionId: string }>>();
-  /** Sessions currently booting or reloading where startup `config_option_update` must not emit `session.agent.selected`. */
-  private readonly mutingModeUpdates = new Set<string>();
+  /** Ref-counted sessions where bridge-initiated `setConfig` / boot / reload mutes echoed switch side-effects. */
+  private readonly mutedConfigUpdateDepth = new Map<string, number>();
+
+  private isConfigUpdateMuted(sessionId: string): boolean {
+    return (this.mutedConfigUpdateDepth.get(sessionId) ?? 0) > 0;
+  }
+
+  private async withMutedConfigUpdates<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    this.mutedConfigUpdateDepth.set(sessionId, (this.mutedConfigUpdateDepth.get(sessionId) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const next = (this.mutedConfigUpdateDepth.get(sessionId) ?? 1) - 1;
+      if (next <= 0) this.mutedConfigUpdateDepth.delete(sessionId);
+      else this.mutedConfigUpdateDepth.set(sessionId, next);
+    }
+  }
   /** True once any agent has advertised `session/new` config options. */
   private get agentConfigReady(): boolean {
     for (const agent of this.agents.values()) {
@@ -4788,7 +4823,7 @@ export class BridgeServer {
     // the next raw report then read as a switch back. The URL is only ever needed when SENDING it
     // back to the agent, which `applyRequestedMode` does by translating from the short form.
     const mode = nextMode ? readableModeId(nextMode) : undefined;
-    if (!mode || mode === record.session.agent || this.mutingModeUpdates.has(record.session.id)) {
+    if (!mode || mode === record.session.agent || this.isConfigUpdateMuted(record.session.id)) {
       return;
     }
     const previousMode = record.session.agent;
@@ -4812,6 +4847,8 @@ export class BridgeServer {
       this.log('[bridge] config_option_update without a configOptions array; ignoring');
       return;
     }
+    const prevOptions = agent.configOptionsFor(record.acpSessionId);
+    const prevModeOpt = prevOptions.find(isModeOption);
     {
       // One line per update: which option changed and to what. Without it "the variant flickered
       // three times" has no evidence to look at — the TUI's `Switched variant to X` lines come from
@@ -4823,10 +4860,10 @@ export class BridgeServer {
           `effort=${String(effort?.currentValue ?? '(none)')} (${options.length} option(s))`,
       );
     }
-    const prevModeOpt = agent.configOptionsFor(record.acpSessionId).find(isModeOption);
     const prevModeChoiceIds = prevModeOpt
-      ? modeChoicesOf(prevModeOpt).map((c) => c.value).join('\u0000')
+      ? selectChoicesOf(prevModeOpt).map((c) => c.value).join('\u0000')
       : '';
+    const prevEffort = variantFromConfigOptions(prevOptions);
     agent.applyConfigOptions(record.acpSessionId ?? record.session.id, options);
     if (
       options.some(
@@ -4839,11 +4876,14 @@ export class BridgeServer {
 
     const nextModeOpt = options.find(isModeOption);
     if (nextModeOpt) {
-      const nextChoiceIds = modeChoicesOf(nextModeOpt).map((c) => c.value).join('\u0000');
+      const nextChoiceIds = selectChoicesOf(nextModeOpt).map((c) => c.value).join('\u0000');
       if (nextChoiceIds && nextChoiceIds !== prevModeChoiceIds) {
         this.emitAgentUpdated(record);
       }
       this.applyAgentModeUpdate(record, modeFromConfigOptions(options));
+    }
+    if (this.isConfigUpdateMuted(record.session.id)) {
+      return;
     }
 
     const model = modelFromConfigOptions(options);
@@ -4865,6 +4905,7 @@ export class BridgeServer {
       if (
         record.model &&
         record.pendingVariant === undefined &&
+        agentEffort !== prevEffort &&
         agentEffort !== currentVariant &&
         !(currentVariant === undefined && agentEffort === 'off')
       ) {
@@ -5100,10 +5141,32 @@ export class BridgeServer {
   private modeOptionFor(only?: SessionRecord): SessionConfigOption | undefined {
     for (const { record, agent } of this.liveAgentSessions(only)) {
       for (const option of agent.configOptionsFor(record.acpSessionId)) {
-        if (isModeOption(option) && modeChoicesOf(option).length > 0) return option;
+        if (isModeOption(option) && selectChoicesOf(option).length > 0) return option;
       }
     }
     return undefined;
+  }
+
+  private isSessionBusy(record: SessionRecord): boolean {
+    return record.busy || this.promptsInFlight.has(record.session.id);
+  }
+
+  private async reconcileSessionConfig(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+    options?: { pendingOnly?: boolean },
+  ): Promise<void> {
+    const pendingOnly = options?.pendingOnly === true;
+    if (!pendingOnly || record.pendingModel !== undefined) {
+      await this.reconcileSessionModel(record, agent, acpSessionId);
+    }
+    if (!pendingOnly || record.pendingMode !== undefined) {
+      await this.reconcileSessionMode(record, agent, acpSessionId);
+    }
+    if (!pendingOnly || record.pendingVariant !== undefined) {
+      await this.reconcileSessionVariant(record, agent, acpSessionId);
+    }
   }
 
   private async applyRequestedMode(
@@ -5117,14 +5180,19 @@ export class BridgeServer {
         : { status: 204 };
     }
     const prevBeforeEnsure = record.session.agent;
-    record.pendingMode = wanted;
+    let setStartupPending = false;
+    if (!this.isSessionBusy(record)) {
+      record.pendingMode = wanted;
+      setStartupPending = true;
+    }
+    let deferred = false;
     try {
       const { agent, sessionId: acpSessionId } = await this.ensureAgent(record);
       const sessionOptions = agent.configOptionsFor(acpSessionId);
       const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
       const option = switchOptions.find(isModeOption);
       if (!option) return { status: 204 };
-      const choices = modeChoicesOf(option);
+      const choices = selectChoicesOf(option);
       if (choices.length === 0) return { status: 204 };
       // ★ The client sends back the `id` we showed it, which is the shortened form for an agent
       // whose mode values are URLs (`copilot --acp`). Translate back to the value the agent expects
@@ -5148,8 +5216,14 @@ export class BridgeServer {
       }
       const current = modeFromConfigOptions(switchOptions);
       const previous = prevBeforeEnsure ?? current;
-      if (current !== wantedValue) {
-        await agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), wantedValue);
+      if (this.isSessionBusy(record)) {
+        record.pendingMode = wantedValue;
+        deferred = true;
+        this.log(`[bridge] /agent: deferring mode '${wantedValue}' mid-turn until current turn finishes`);
+      } else if (current !== wantedValue) {
+        await this.withMutedConfigUpdates(record.session.id, () =>
+          agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), wantedValue),
+        );
         this.log(`[bridge] mode -> ${wantedValue}`);
       } else {
         this.log(`[bridge] /agent: ${wantedValue} is already selected; not calling the agent`);
@@ -5179,14 +5253,14 @@ export class BridgeServer {
         ? { status: 400, message: `the agent refused the mode switch: ${text}` }
         : { status: 204 };
     } finally {
-      record.pendingMode = undefined;
+      if (setStartupPending && !deferred) record.pendingMode = undefined;
     }
   }
 
   private defaultModeFor(record?: SessionRecord): string | undefined {
     const option = this.modeOptionFor(record);
     if (!option) return undefined;
-    const choices = modeChoicesOf(option);
+    const choices = selectChoicesOf(option);
     if (choices.length === 0) return undefined;
     if (
       typeof option.currentValue === 'string' &&
@@ -5205,7 +5279,7 @@ export class BridgeServer {
   ): Promise<void> {
     const option = agent.configOptionsFor(acpSessionId).find(isModeOption);
     if (!option) return;
-    const choices = modeChoicesOf(option);
+    const choices = selectChoicesOf(option);
     if (choices.length === 0) return;
     const desired =
       record.pendingMode ??
@@ -5217,14 +5291,16 @@ export class BridgeServer {
       choices.some((choice) => choice.value === desired) &&
       option.currentValue !== desired
     ) {
-      try {
-        await agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), desired);
-        this.log(`[bridge] restored sticky mode -> ${desired}`);
-      } catch (err) {
-        this.log(
-          `[bridge] could not restore sticky mode '${desired}': ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      await this.withMutedConfigUpdates(record.session.id, async () => {
+        try {
+          await agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), desired);
+          this.log(`[bridge] restored sticky mode -> ${desired}`);
+        } catch (err) {
+          this.log(
+            `[bridge] could not restore sticky mode '${desired}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
     }
     const finalMode = modeFromConfigOptions(agent.configOptionsFor(acpSessionId)) ?? option.currentValue;
     if (finalMode) record.session.agent = finalMode;
@@ -5234,7 +5310,7 @@ export class BridgeServer {
   private agentCatalog(only?: SessionRecord): Array<Record<string, unknown>> {
     const option = this.modeOptionFor(only);
     if (!option) return [this.primaryAgent()];
-    const choices = modeChoicesOf(option);
+    const choices = selectChoicesOf(option);
     if (choices.length === 0) return [this.primaryAgent()];
     // ★ The mode the agent says it is IN comes first. opencode v2 has no "default agent" field to
     // read here, so its composer takes the first entry of this list as the current one — and the
@@ -5248,7 +5324,9 @@ export class BridgeServer {
       typeof current === 'string' && choices.some((choice) => choice.value === current)
         ? [...choices].sort((a, b) => (a.value === current ? -1 : b.value === current ? 1 : 0))
         : choices;
-    // Omit explicit colors so the TUI derives consistent colors from the user's active theme.
+    // Omit `model` and explicit colors: opencode resolves per-agent slots (`newSessionModelByLocationAgent`)
+    // before `Agent.Info.model`, so mirroring the active model here wouldn't unify `Shift+Tab` slots
+    // and would churn `agent.updated` across tabs. Explicit colors are omitted so the TUI uses theme colors.
     return ordered.map((choice) => ({
       // ★ The `id` is what the client SHOWS, so an agent that puts a URL in its mode value makes the
       // footer read `Https://Agentclientprotocol.Com/Protocol/Session-Modes#Agent`. Measured with
@@ -5541,6 +5619,7 @@ export class BridgeServer {
     };
     move(this.agents);
     move(this.pendingAgents);
+    move(this.mutedConfigUpdateDepth);
     move(this.translators);
     move(this.wiredTranslators);
     const childTranslator = this.wiredTranslators.get(`${oldId}:child`);
@@ -5852,8 +5931,8 @@ export class BridgeServer {
     const inFlight = this.pendingAgents.get(record.session.id);
     if (inFlight) return inFlight;
     const attempt = (async () => {
-      let agent = this.agents.get(record.session.id);
-      if (!agent) {
+      let existing = this.agents.get(record.session.id);
+      if (!existing) {
         // A restored tab may belong to another agent than the one this bridge launched with;
         // the record carries that binding (see the adoption path). Spawn argv directly — no
         // shell — and say which agent this session is getting.
@@ -5874,7 +5953,7 @@ export class BridgeServer {
         const pooled = this.pools.get(key);
         if (pooled) {
           this.log(`[bridge] reusing the '${agentBindingLabel(binding)}' connection for ${record.session.id}`);
-          agent = pooled;
+          existing = pooled;
         } else {
           const created = new AcpClient({
             command: binding.command,
@@ -5904,8 +5983,9 @@ export class BridgeServer {
             return this.awaitElicitation(bridgeId, req);
           });
           await created.initialize();
-          agent = created;
+          existing = created;
         }
+        const agent = existing;
         this.agents.set(record.session.id, agent);
         const who = agent.capabilities.agentName;
         record.backendName = who && who !== 'unknown' ? who : this.launchName();
@@ -5916,8 +5996,7 @@ export class BridgeServer {
         // load branch below mutes the translator for its replay window, so the replay
         // still lands only in `record.history` and never renders twice.
         this.attachTranslator(record, agent);
-        this.mutingModeUpdates.add(record.session.id);
-        try {
+        await this.withMutedConfigUpdates(record.session.id, async () => {
         // ★ The record's OWN id wins; the options-level `resumeSession` is for the
         // pre-created resume record ONLY (it has no acpSessionId of its own yet).
         // The reversed precedence — `resumeSession ?? record.acpSessionId` — made
@@ -6092,8 +6171,7 @@ export class BridgeServer {
                   this.adoptCatalogModels();
                   this.emitModelUpdated(record);
                 }
-                await this.reconcileSessionMode(record, agent, fresh.sessionId);
-                await this.reconcileSessionVariant(record, agent, fresh.sessionId);
+                await this.reconcileSessionConfig(record, agent, fresh.sessionId);
               }
             } finally {
               collecting = false;
@@ -6203,8 +6281,7 @@ export class BridgeServer {
                 this.adoptCatalogModels();
                 this.emitModelUpdated(record);
               }
-              await this.reconcileSessionMode(record, agent, fresh.sessionId);
-              await this.reconcileSessionVariant(record, agent, fresh.sessionId);
+              await this.reconcileSessionConfig(record, agent, fresh.sessionId);
             }
             void this.applyBackendTitle(record, agent);
             return { agent, sessionId: record.acpSessionId ?? wanted };
@@ -6234,15 +6311,15 @@ export class BridgeServer {
             this.adoptCatalogModels();
             this.emitModelUpdated(record);
           }
-          await this.reconcileSessionMode(record, agent, rescued.sessionId);
-          await this.reconcileSessionVariant(record, agent, rescued.sessionId);
+          await this.reconcileSessionConfig(record, agent, rescued.sessionId);
           return { agent, sessionId: rescued.sessionId };
         }
         const session = await agent.newSession((record.directory ?? this.options.directory));
         record.acpSessionId = session.sessionId;
         record.session.acpSessionId = session.sessionId;
         const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
-        const savedSessionModel = this.sessionMap.modelFor(record.session.id) ?? record.model;
+        const savedSessionModel =
+          this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
         this.sessionMap.rememberBoth(
           record.session.id,
           session.sessionId,
@@ -6270,13 +6347,10 @@ export class BridgeServer {
           this.adoptCatalogModels();
           this.emitModelUpdated(record);
         }
-        await this.reconcileSessionMode(record, agent, session.sessionId);
-        await this.reconcileSessionVariant(record, agent, session.sessionId);
-        } finally {
-          this.mutingModeUpdates.delete(record.session.id);
-        }
+        await this.reconcileSessionConfig(record, agent, session.sessionId);
+        });
       }
-      return { agent, sessionId: record.acpSessionId ?? record.session.id };
+      return { agent: existing, sessionId: record.acpSessionId ?? record.session.id };
     })();
     this.pendingAgents.set(record.session.id, attempt);
     void attempt
@@ -6389,20 +6463,24 @@ export class BridgeServer {
 
   private awaitPermission(sessionId: string, request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     const requestId = this.state.newId('perm');
+    const record = this.state.get(sessionId);
+    const translator = this.translators.get(sessionId);
+    const activeTool = record ? translator?.activeToolContext(record, request.toolCall?.toolCallId) : undefined;
+    const info = buildPermissionRequestInfo({
+      requestId,
+      sessionId,
+      request,
+      activeTool,
+      directory: record?.directory ?? this.options.directory,
+    });
+    const opts = (request.options ?? []).map((o) => `${o.kind ?? '?'}:${o.optionId ?? '?'}`).join(', ');
+    this.log(`[bridge] permission ${requestId}: action=${info.action} options=[${opts}]`);
+
     return new Promise<RequestPermissionResponse>((resolve) => {
-      this.pendingPermissions.set(requestId, { sessionId, requestId, request, resolve });
-      // v2 shape (`PermissionInfo`): {id, sessionID, action, resources,...}.
-      // The v1 `tool`/`options` fields are not read by the TUI at all.
+      this.pendingPermissions.set(requestId, { sessionId, requestId, request, info, resolve });
       this.hub.emit({
         type: EVENT.permissionAsked,
-        data: {
-          id: requestId,
-          sessionID: sessionId,
-          action: String(request.toolCall?.title ?? request.toolCall?.kind ?? 'tool'),
-          resources: [],
-          message: typeof request.toolCall?.title === 'string' ? request.toolCall.title : undefined,
-          metadata: {},
-        },
+        data: info,
         location: this.location,
       });
     });
@@ -7024,16 +7102,6 @@ function parseRequestedModel(
   return { providerID, modelID, ...(variant ? { variant } : {}) };
 }
 
-/**
- * Whether a config option is the agent's reasoning effort — the one the TUI shows as model
- * `variants` and `/thinking` picks from. One predicate for both directions, so the picker's
- * list and the switch that applies a pick can never disagree about which option it is.
- */
-function isEffortOption(option: SessionConfigOption): boolean {
-  const optionId = option.id ?? option.configId;
-  return option.category === 'thought_level' || optionId === 'reasoning_effort' || optionId === 'effort';
-}
-
 function isModeOption(option: SessionConfigOption): boolean {
   const optionId = option.id ?? option.configId;
   return option.category === 'mode' || optionId === 'mode';
@@ -7059,7 +7127,7 @@ function readableModeId(value: string): string {
   return value;
 }
 
-function modeChoicesOf(option: SessionConfigOption): SessionConfigSelectOption[] {
+function selectChoicesOf(option: SessionConfigOption): SessionConfigSelectOption[] {
   const choices: SessionConfigSelectOption[] = [];
   for (const entry of option.options ?? []) {
     const group = entry as SessionConfigSelectGroup;

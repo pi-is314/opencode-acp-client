@@ -802,3 +802,99 @@ describe('permission reply payloads', () => {
     expect(events.some((e) => e.type === toolEvent)).toBe(true);
   });
 });
+
+describe('rich permission prompts', () => {
+  it('emits rich Permission.Request across SSE, GET routes, source linkage, save, and bridge logs', async () => {
+    const logs: string[] = [];
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: process.cwd(),
+      port: 0,
+      env: {
+        FAKE_ACP_PERMISSION: 'allow',
+        FAKE_ACP_PERMISSION_OPTIONS: 'always',
+        FAKE_ACP_PERMISSION_RICH: '1',
+        FAKE_ACP_REPLY: 'done',
+      },
+      onLog: (line) => logs.push(line),
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+
+    const session = await createSession(url);
+    const reader = openStream(url);
+    try {
+      await reader.ready;
+      await prompt(url, session, 'edit demo.ts');
+      const askedEvents = await reader.until((types) => types.includes('permission.asked'));
+      const started = askedEvents.find((e) => e.type === 'session.tool.input.started')?.data as
+        | { id: string; tool: string }
+        | undefined;
+      const partUpdated = askedEvents.find(
+        (e) => e.type === 'message.part.updated' && (e.data as { part?: { id?: string } })?.part?.id === started?.id,
+      )?.data as { part: { id: string; messageID: string } } | undefined;
+      const asked = askedEvents.find((e) => e.type === 'permission.asked')!.data as Record<string, unknown>;
+
+      expect(asked['action']).toBe('edit');
+      expect(asked['save']).toEqual(['*']);
+      expect(asked['resources']).toEqual([`${process.cwd()}/demo.ts`]);
+      expect(asked['source']).toEqual({
+        type: 'tool',
+        id: started!.id,
+        messageID: partUpdated!.part.messageID,
+      });
+      const files = (asked['metadata'] as Record<string, unknown>)?.['files'] as Array<Record<string, unknown>>;
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatchObject({ type: 'update', relativePath: 'demo.ts' });
+
+      const globalRes = (await (await fetch(`${url}/api/permission/request`)).json()) as { data: unknown[] };
+      const sessionRes = (await (await fetch(`${url}/api/session/${session}/permission`)).json()) as { data: unknown[] };
+      expect(globalRes.data).toEqual([asked]);
+      expect(sessionRes.data).toEqual([asked]);
+
+      expect(
+        logs.some((line) =>
+          line.includes(`[bridge] permission ${String(asked['id'])}: action=edit options=[allow_once:allow-once, allow_always:allow-always, reject_once:reject-once]`),
+        ),
+      ).toBe(true);
+
+      const reply = await fetch(`${url}/api/session/${session}/permission/${String(asked['id'])}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'always' }),
+      });
+      expect(reply.status).toBe(204);
+      const settled = await reader.until((types) => types.includes('turn.idle'));
+      const replyText = settled
+        .filter((e) => e.type === 'session.text.delta')
+        .map((e) => String((e.data as { delta?: string }).delta ?? ''))
+        .join('');
+      expect(replyText).toContain('"optionId":"allow-always"');
+
+      const nextReader = openStream(url);
+      try {
+        await nextReader.ready;
+        await prompt(url, session, 'shell echo hello');
+        const shellAskedEvents = await nextReader.until((types) => types.includes('permission.asked'));
+        const shellAsked = shellAskedEvents.find((e) => e.type === 'permission.asked')!.data as Record<string, unknown>;
+        expect(shellAsked['action']).toBe('shell');
+        expect(shellAsked['resources']).toEqual(['echo hello-perm']);
+        expect(shellAsked['save']).toEqual(['*']);
+
+        const shellReply = await fetch(`${url}/api/session/${session}/permission/${String(shellAsked['id'])}/reply`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ decision: 'once' }),
+        });
+        expect(shellReply.status).toBe(204);
+        await nextReader.until((types) => types.includes('turn.idle'));
+      } finally {
+        nextReader.close();
+      }
+    } finally {
+      reader.close();
+    }
+  });
+});

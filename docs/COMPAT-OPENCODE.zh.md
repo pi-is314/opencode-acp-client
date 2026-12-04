@@ -232,3 +232,20 @@ postinstall 正是把真正的 200 MB 二进制拷进来的步骤——留下的
 allowBuilds:
   '@opencode/cli': true
 ```
+
+### 输入框按 agent 记忆模型槽位（`Shift+Tab`）与 `POST /api/session` 契约
+
+opencode v2 会按 agent 分别记忆模型与变体选择（主页用 `newSessionModelByLocationAgent`，会话内用
+`selectionBySessionAgent`），因此在按下 `<ENTER>` 前按 `Shift+Tab` 切换 ACP 模式时，若目标模式此前
+使用过别的模型，输入框显示的模型也会随之切换。
+
+- **不要在 `GET /api/agent`（`agentCatalog`）里填充 `Agent.Info.model`：** opencode 会优先读取
+  `newSessionModelByLocationAgent[location:agent]` 再看 `agent.model`，因此只要 `/new` 或模型
+  选择器写过该槽位，`/api/agent` 里的 `model` 依然会被覆盖；同时每次切模型就改 `/api/agent` 还会在
+  所有标签页之间反复触发 `agent.updated`。
+- **为何 `POST /api/session` 必须同步完整 `(agent, model, variant)` 组合：** 在主页按 `<ENTER>`
+  新建会话后，新会话的 `selectionBySessionAgent[id]` 为空，页脚直接读取 `store.session.info[id]`
+  （会被 `POST /api/session` 响应与 `session.model.selected` / `session.agent.selected` SSE 事件
+  覆盖）；并且主页直接按 `!command` 提交时只会发 `POST /api/session` + `POST /api/session/:id/shell`，
+  **不会**补发 `POST /agent` 或 `POST /model`。因此无论是热壳领养还是冷建 `session/new`，都必须在
+  静默屏蔽回显更新的前提下先向 agent 同步 `model`、`mode` 与 `variant`。

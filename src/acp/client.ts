@@ -103,10 +103,38 @@ type SessionCatalogState = {
   configOptions: SessionConfigOption[];
   standardModels?: StandardModelState | undefined;
   standardModes?: StandardModeState | undefined;
+  defaultEffort?: string | undefined;
 };
 
 function isClientModeOption(option: SessionConfigOption): boolean {
   return option.category === 'mode' || (option.id ?? option.configId) === 'mode';
+}
+
+export function isEffortOption(option: SessionConfigOption): boolean {
+  const optionId = option.id ?? option.configId;
+  return option.category === 'thought_level' || optionId === 'reasoning_effort' || optionId === 'effort';
+}
+
+export function parseModelValue(value: string): { providerID?: string; modelID: string } {
+  const raw = value.trim();
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length >= 2) {
+        return { providerID: String(parsed[0]), modelID: String(parsed[1]) };
+      }
+      if (Array.isArray(parsed) && parsed.length === 1) return { modelID: String(parsed[0]) };
+    } catch {
+      /* fall through to the slash form */
+    }
+  }
+  const doubleColon = raw.indexOf('::');
+  if (doubleColon > 0) {
+    return { providerID: raw.slice(0, doubleColon), modelID: raw.slice(doubleColon + 2) };
+  }
+  const slash = raw.indexOf('/');
+  if (slash > 0) return { providerID: raw.slice(0, slash), modelID: raw.slice(slash + 1) };
+  return { modelID: raw };
 }
 
 export function isModelOption(option: SessionConfigOption): boolean {
@@ -134,6 +162,40 @@ export function modelChoicesOf(
     }
   }
   return choices;
+}
+
+export function resolveAdvertisedModelValue(
+  options: readonly SessionConfigOption[],
+  providerID: string,
+  modelID: string,
+): string | undefined {
+  for (const option of options) {
+    if (!isModelOption(option)) continue;
+    for (const choice of modelChoicesOf(option)) {
+      const parsed = parseModelValue(choice.value);
+      const choiceProvider = choice.groupId ?? parsed.providerID;
+      if (parsed.modelID === modelID && (!choiceProvider || choiceProvider === providerID)) {
+        return choice.value;
+      }
+    }
+  }
+  return undefined;
+}
+
+function effortOptionValue(options: readonly SessionConfigOption[]): string | undefined {
+  const option = options.find(isEffortOption);
+  return typeof option?.currentValue === 'string' && option.currentValue.length > 0
+    ? option.currentValue
+    : undefined;
+}
+
+function effortChoicesKey(options: readonly SessionConfigOption[]): string {
+  const option = options.find(isEffortOption);
+  if (!option) return '';
+  return modelChoicesOf(option)
+    .map((item) => item.value)
+    .filter(Boolean)
+    .join('\u0000');
 }
 
 function modelOptionValues(options: readonly SessionConfigOption[]): string[] {
@@ -391,8 +453,10 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   async newSession(cwd: string): Promise<SessionNewResponse> {
     const result = await this.request<SessionNewResponse>('session/new', { cwd, mcpServers: [] });
     const state = this.catalog(result.sessionId);
+    const prevOptions = state.configOptions;
     state.configOptions = result.configOptions ?? [];
     state.standardModels = undefined;
+    this.syncDefaultEffort(state, prevOptions, state.configOptions);
     this.noteStandardModels(result.sessionId, result);
     this.noteStandardModes(result.sessionId, result);
     if (process.env.OPENCODE_ACP_CLIENT_DUMP) {
@@ -430,6 +494,29 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   configOptionsFor(sessionId?: string): SessionConfigOption[] {
     const id = sessionId ?? this.lastSessionId;
     return id ? (this.catalogs.get(id)?.configOptions ?? []) : [];
+  }
+
+  /** Baseline reasoning effort when effort options first arrived (or last changed choices). */
+  defaultEffortFor(sessionId?: string): string | undefined {
+    const id = sessionId ?? this.lastSessionId;
+    return id ? this.catalogs.get(id)?.defaultEffort : undefined;
+  }
+
+  private syncDefaultEffort(
+    state: SessionCatalogState,
+    prevOptions: readonly SessionConfigOption[],
+    nextOptions: readonly SessionConfigOption[],
+  ): void {
+    const nextEffort = effortOptionValue(nextOptions);
+    const prevChoices = effortChoicesKey(prevOptions);
+    const nextChoices = effortChoicesKey(nextOptions);
+    if (state.defaultEffort === undefined) {
+      if (nextEffort !== undefined) state.defaultEffort = nextEffort;
+      return;
+    }
+    if (nextChoices && nextChoices !== prevChoices) {
+      state.defaultEffort = nextEffort;
+    }
   }
 
   /** First non-empty config option list on this connection (fallback when a restored session omitted its own). */
@@ -603,8 +690,10 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     // not, whatever the notifications already applied stands.
     if (Array.isArray(result.configOptions)) {
       const state = this.catalog(sessionId);
+      const prevOptions = state.configOptions;
       state.configOptions = result.configOptions;
       if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
+      this.syncDefaultEffort(state, prevOptions, state.configOptions);
     }
     this.noteStandardModels(sessionId, result);
     this.noteStandardModes(sessionId, result);
@@ -633,8 +722,10 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     }
     const result = await this.request<SessionNewResponse>('session/resume', { sessionId, cwd });
     const state = this.catalog(sessionId);
+    const prevOptions = state.configOptions;
     state.configOptions = result.configOptions ?? [];
     state.standardModels = undefined;
+    this.syncDefaultEffort(state, prevOptions, state.configOptions);
     this.noteStandardModels(sessionId, result);
     this.noteStandardModes(sessionId, result);
     return result;
@@ -796,18 +887,18 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   applyConfigOptions(sessionId: string, options: SessionConfigOption[] | undefined): void {
     if (!Array.isArray(options)) return;
     const state = this.catalog(sessionId);
+    const prevOptions = state.configOptions;
     if (modelOptionValues(options).length > 0) state.standardModels = undefined;
     if (options.some(isClientModeOption)) {
       state.standardModes = undefined;
       state.configOptions = options;
-      return;
-    }
-    if (state.standardModes) {
+    } else if (state.standardModes) {
       const synthesized = this.synthesizeModeOption(state.standardModes);
       state.configOptions = synthesized ? [...options, synthesized] : options;
-      return;
+    } else {
+      state.configOptions = options;
     }
-    state.configOptions = options;
+    this.syncDefaultEffort(state, prevOptions, state.configOptions);
   }
 
   /** Record an agent-pushed or confirmed `currentModeId` / mode value for this session. */

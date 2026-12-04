@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { get as httpGet, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -987,6 +987,276 @@ describe('cold-start /api/agent without waitForCatalog (no-tui startup race)', (
       const body = (await resp.json()) as { data: Array<{ id: string; mode: string }> };
       expect(body.data).toHaveLength(1);
       expect(body.data[0]?.mode).toBe('primary');
+    }
+  });
+});
+
+describe('composer (agent, model, variant) invariant on <ENTER>', () => {
+  it('syncs requested combo on warm-shell and cold POST /api/session without flip banners or variant injection (!shell-style)', async () => {
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const stream = subscribe(url);
+    await stream.ready;
+
+    try {
+      // 1. First Home <ENTER> (warm-shell adoption): no follow-up POST /model.
+      const warmResp = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent: 'auto',
+          model: { providerID: 'acp', id: 'bare-2', variant: 'medium' },
+        }),
+      });
+      expect(warmResp.status).toBe(200);
+      const warm = (await warmResp.json()) as {
+        data: { id: string; agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(warm.data.agent).toBe('auto');
+      expect(warm.data.model).toEqual({ providerID: 'acp', id: 'bare-2', variant: 'medium' });
+
+      // Simulate Home !shell <ENTER> (never posts /agent or /model afterwards).
+      const shellResp = await fetch(`${url}/api/session/${warm.data.id}/shell`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'echo ok' }),
+      });
+      expect(shellResp.status).toBe(204);
+
+      const warmAfterShell = (await (await fetch(`${url}/api/session/${warm.data.id}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(warmAfterShell.data.agent).toBe('auto');
+      expect(warmAfterShell.data.model).toEqual({ providerID: 'acp', id: 'bare-2', variant: 'medium' });
+
+      const warmReply = await promptAndWaitReply(url, warm.data.id, 'warm check');
+      expect(warmReply).toContain('[mode=auto model=bare-2 effort=medium]');
+
+      // 2. Second Home <ENTER> (cold newSession): no variant requested, no follow-up POST /model.
+      const coldResp = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent: 'plan',
+          model: { providerID: 'acp', id: 'bare-2' },
+        }),
+      });
+      expect(coldResp.status).toBe(200);
+      const cold = (await coldResp.json()) as {
+        data: { id: string; agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(cold.data.agent).toBe('plan');
+      expect(cold.data.model).toEqual({ providerID: 'acp', id: 'bare-2' });
+      expect('variant' in (cold.data.model ?? {})).toBe(false);
+
+      const coldShellResp = await fetch(`${url}/api/session/${cold.data.id}/shell`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'echo cold' }),
+      });
+      expect(coldShellResp.status).toBe(204);
+
+      const coldReply = await promptAndWaitReply(url, cold.data.id, 'cold check');
+      expect(coldReply).toContain('[mode=plan model=bare-2 effort=high]');
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const switchEvents = stream.events.filter(
+        (e) => e.type === 'session.agent.selected' || e.type === 'session.model.selected',
+      );
+      expect(switchEvents).toEqual([]);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('preserves cleared variant (low -> undefined) across muted and unmuted config_option_update echoes and resets backend effort', async () => {
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_MODE_UPDATE: 'plan',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1', variant: 'low' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const firstReply = await promptAndWaitReply(url, sessionId, 'with low variant');
+    expect(firstReply).toContain('[mode=plan model=bare-1 effort=low]');
+
+    const stream = subscribe(url);
+    await stream.ready;
+
+    try {
+      // Clear variant back to undefined (no variant) on a backend whose thought_level has no 'off'/'default'.
+      const clearResp = await fetch(`${url}/api/session/${sessionId}/model`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: { providerID: 'acp', id: 'bare-1' } }),
+      });
+      expect(clearResp.status).toBe(204);
+
+      const afterClear = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(afterClear.data.model).toEqual({ providerID: 'acp', id: 'bare-1' });
+
+      // Subsequent mode switch triggers muted config_option_update echoing thought_level: 'high'.
+      const modeResp = await fetch(`${url}/api/session/${sessionId}/agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'auto' }),
+      });
+      expect(modeResp.status).toBe(204);
+
+      const afterMode = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(afterMode.data.agent).toBe('auto');
+      expect(afterMode.data.model).toEqual({ providerID: 'acp', id: 'bare-1' });
+
+      // Prompt triggers an unmuted agent config_option_update (FAKE_ACP_MODE_UPDATE=plan)
+      // with unchanged thought_level: 'high'; backend must run with reset effort=high and
+      // variant must remain undefined.
+      const secondReply = await promptAndWaitReply(url, sessionId, 'after clearing variant');
+      expect(secondReply).toContain('[mode=plan model=bare-1 effort=high]');
+
+      const afterUnmutedUpdate = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(afterUnmutedUpdate.data.agent).toBe('plan');
+      expect(afterUnmutedUpdate.data.model).toEqual({ providerID: 'acp', id: 'bare-1' });
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const modelEvents = stream.events.filter((e) => e.type === 'session.model.selected');
+      expect(modelEvents).toHaveLength(1);
+      expect((modelEvents[0]?.data as { model?: { variant?: string } }).model?.variant).toBeUndefined();
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('defers mode/model/variant switches while busy and flushes them before queued Turn 2 (FAKE_ACP_GATE)', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+
+    const createResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1', variant: 'low' },
+      }),
+    });
+    expect(createResp.status).toBe(200);
+    const sessionId = ((await createResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 1' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+
+      // Release before-tool so Turn 1 opens the tool and pauses on before-complete mid-turn.
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.tool.input.started'));
+
+      // Invalid mode/variant switches while busy must still fail fast with 400.
+      const badMode = await fetch(`${url}/api/session/${sessionId}/agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'nonexistent-mode' }),
+      });
+      expect(badMode.status).toBe(400);
+
+      const badVariant = await fetch(`${url}/api/session/${sessionId}/model`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: { providerID: 'acp', id: 'bare-2', variant: 'bogus' } }),
+      });
+      expect(badVariant.status).toBe(400);
+
+      // Valid mid-turn switches + queued prompt must succeed with 204/200 without hitting agent mid-turn.
+      const modeSwitch = await fetch(`${url}/api/session/${sessionId}/agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'auto' }),
+      });
+      expect(modeSwitch.status).toBe(204);
+
+      const modelSwitch = await fetch(`${url}/api/session/${sessionId}/model`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: { providerID: 'acp', id: 'bare-2', variant: 'medium' } }),
+      });
+      expect(modelSwitch.status).toBe(204);
+
+      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2', delivery: 'steer' }),
+      });
+      expect(turn2Resp.status).toBe(200);
+
+      const midSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(midSession.data.agent).toBe('auto');
+      expect(midSession.data.model).toEqual({ providerID: 'acp', id: 'bare-2', variant: 'medium' });
+
+      // Release Turn 1 and wait for both turns to complete.
+      writeFileSync(`${gatePath}.before-complete`, '');
+      let assistants: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }> = [];
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const msgBody = (await (await fetch(`${url}/api/session/${sessionId}/message`)).json()) as {
+          data: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+        };
+        assistants = msgBody.data.filter((m) => m.type === 'assistant');
+        const texts = assistants.map((a) => a.content?.find((c) => c.type === 'text')?.text ?? '');
+        if (assistants.length >= 2 && texts[0] && texts[1]) break;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+
+      expect(assistants.length).toBeGreaterThanOrEqual(2);
+      const turn2Text = assistants[0]?.content?.find((c) => c.type === 'text')?.text ?? '';
+      const turn1Text = assistants[1]?.content?.find((c) => c.type === 'text')?.text ?? '';
+      expect(turn1Text).toContain('[mode=default model=bare-1 effort=low]');
+      expect(turn2Text).toContain('[mode=auto model=bare-2 effort=medium]');
+
+      const agentSelected = stream.events.filter((e) => e.type === 'session.agent.selected');
+      const modelSelected = stream.events.filter((e) => e.type === 'session.model.selected');
+      expect(agentSelected).toHaveLength(1);
+      expect(modelSelected).toHaveLength(1);
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      stream.close();
     }
   });
 });
