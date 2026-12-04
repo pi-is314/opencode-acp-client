@@ -361,6 +361,13 @@ export const EVENT = {
   sessionIdle: 'session.idle',
   sessionStatus: 'session.status',
   sessionError: 'session.error',
+  /**
+   * Ephemeral inline notice (`◈ <description>`). OpenCode's store inserts a
+   * `{ type: "synthetic", text, description }` row (`packages/client/src/solid/data.ts`)
+   * when `description?.trim()` is non-empty (`rows.ts`), and `message.sync` atomically
+   * replaces it on initial transcript sync (`!anchored.has(sessionID)`).
+   */
+  sessionSynthetic: 'session.synthetic',
   messageUpdated: 'message.updated',
   messagePartUpdated: 'message.part.updated',
   messagePartDelta: 'message.part.delta',
