@@ -102,6 +102,7 @@ import {
   type FormFieldOption,
   type FormInfo,
   type Location,
+  type PermissionRequestInfo,
   type PromptBody,
   type ShellRecord,
 } from './contract.js';
@@ -119,6 +120,7 @@ import {
 } from './session-map.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
+import { buildPermissionRequestInfo } from './translate/permissions.js';
 
 /** Reported by /api/info. Clients compare it against their own build. */
 /** The provider/agent id opencode sees before a backend has named itself. */
@@ -234,6 +236,7 @@ interface PendingPermission {
   sessionId: string;
   requestId: string;
   request: RequestPermissionRequest;
+  info: PermissionRequestInfo;
   resolve: (answer: RequestPermissionResponse) => void;
 }
 
@@ -789,14 +792,7 @@ export class BridgeServer {
 
     // ── permissions / forms (list) ─────────────────────────────────────────
     if (path === '/api/permission/request' && method === 'GET') {
-      located(
-        [...this.pendingPermissions.values()].map((p) => ({
-          id: p.requestId,
-          sessionID: p.sessionId,
-          tool: p.request.toolCall?.title ?? p.request.toolCall?.kind ?? 'tool',
-          options: p.request.options ?? [],
-        })),
-      );
+      located([...this.pendingPermissions.values()].map((p) => p.info));
       return;
     }
     // Pending forms, location-wide. This is the route the TUI polls for a form
@@ -2283,7 +2279,7 @@ export class BridgeServer {
       located(
         [...this.pendingPermissions.values()]
           .filter((p) => p.sessionId === sessionId)
-          .map((p) => ({ id: p.requestId, tool: p.request.toolCall?.title ?? 'tool', options: p.request.options ?? [] })),
+          .map((p) => p.info),
       );
       return;
     }
@@ -6082,20 +6078,24 @@ export class BridgeServer {
 
   private awaitPermission(sessionId: string, request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     const requestId = this.state.newId('perm');
+    const record = this.state.get(sessionId);
+    const translator = this.translators.get(sessionId);
+    const activeTool = record ? translator?.activeToolContext(record, request.toolCall?.toolCallId) : undefined;
+    const info = buildPermissionRequestInfo({
+      requestId,
+      sessionId,
+      request,
+      activeTool,
+      directory: record?.directory ?? this.options.directory,
+    });
+    const opts = (request.options ?? []).map((o) => `${o.kind ?? '?'}:${o.optionId ?? '?'}`).join(', ');
+    this.log(`[bridge] permission ${requestId}: action=${info.action} options=[${opts}]`);
+
     return new Promise<RequestPermissionResponse>((resolve) => {
-      this.pendingPermissions.set(requestId, { sessionId, requestId, request, resolve });
-      // v2 shape (`PermissionInfo`): {id, sessionID, action, resources,...}.
-      // The v1 `tool`/`options` fields are not read by the TUI at all.
+      this.pendingPermissions.set(requestId, { sessionId, requestId, request, info, resolve });
       this.hub.emit({
         type: EVENT.permissionAsked,
-        data: {
-          id: requestId,
-          sessionID: sessionId,
-          action: String(request.toolCall?.title ?? request.toolCall?.kind ?? 'tool'),
-          resources: [],
-          message: typeof request.toolCall?.title === 'string' ? request.toolCall.title : undefined,
-          metadata: {},
-        },
+        data: info,
         location: this.location,
       });
     });

@@ -302,6 +302,25 @@ export interface FormInfo {
 /** `Form.Answer` — one value per field, keyed by the field's `key`. */
 export type FormAnswer = Record<string, string | number | boolean | string[]>;
 
+/** `Permission.Source` — links a pending permission prompt to an in-flight tool part. */
+export interface PermissionSource {
+  type: 'tool';
+  id: string;
+  messageID: string;
+}
+
+/** `Permission.Request` — emitted on `permission.asked` and served by `/api/permission/request` and `/api/session/:id/permission`. */
+export interface PermissionRequestInfo {
+  id: string;
+  sessionID: string;
+  action: string;
+  resources: string[];
+  save?: string[];
+  metadata?: Record<string, unknown>;
+  source?: PermissionSource;
+  message?: string;
+}
+
 /** The event names we emit. Proven against the real TUI via the backend-oc. */
 export const EVENT = {
   serverConnected: 'server.connected',

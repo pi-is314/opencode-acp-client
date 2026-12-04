@@ -82,7 +82,7 @@ elif [ "$MODE" = "permission" ]; then
   # The agent asks and *waits*, so the turn can only finish if the keystrokes
   # actually reached it — that is what makes this a test of the dialog rather
   # than of our own event stream.
-  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_PERMISSION=allow FAKE_ACP_MODELS=1}"
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_PERMISSION=allow FAKE_ACP_PERMISSION_OPTIONS=always FAKE_ACP_PERMISSION_RICH=1 FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "restore-turn" ]; then
   # Same prerequisite as restore-tab (the agent must be able to load and replay), plus a tool the
   # second turn can run. `FAKE_ACP_TOOL=1` makes the fixture emit a `tool_call` + update for the
@@ -956,7 +956,6 @@ if [ "$MODE" = "permission" ]; then
     return 1
   }
 
-  # Turn 1: Reject path (Right moves from Allow once to Reject, then Enter confirms).
   # Previously replyPermission ignored `{ decision: "reject" }` and fell back to options[0]
   # (allow_once), so Reject actually executed the tool; assert on the captured screen that
   # the agent really received reject-once (never allow-once) and failed the tool call.
@@ -969,8 +968,12 @@ if [ "$MODE" = "permission" ]; then
   ok "the permission dialog rendered"
   printf '%s' "$PANE_ASK" | grep -q 'Allow once' && ok "the options are on screen" \
     || fail "the dialog has no options"
+  printf '%s' "$PANE_ASK" | grep -q 'Always allow' && ok "Always allow option rendered when offered" \
+    || fail "Always allow did not render when allow_always was offered"
 
   REPLIES_BEFORE="$(grep -c 'permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; REPLIES_BEFORE="${REPLIES_BEFORE:-0}"
+  tmux send-keys -t "$CLIENT" Right
+  sleep 0.3
   tmux send-keys -t "$CLIENT" Right
   sleep 1.6
   tmux send-keys -t "$CLIENT" Enter
@@ -993,11 +996,42 @@ if [ "$MODE" = "permission" ]; then
     || fail "rejected tool call did not show failure on screen"
   wait_for_pane_absent 'esc interrupt' 20 || true
 
-  # Turn 2: Allow path (Enter accepts the default Allow once option).
   REPLIES_BEFORE="$(grep -c 'permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; REPLIES_BEFORE="${REPLIES_BEFORE:-0}"
-  send_prompt "do something safe"
-  wait_for_pane 'Permission required' 'the second permission dialog' 45 \
-    || fail "the agent asked for permission on the second turn and the TUI never showed it"
+  send_prompt "edit demo.ts"
+  wait_for_pane 'Permission required' 'the rich edit permission dialog' 45 \
+    || fail "the agent asked for edit permission and the TUI never showed it"
+  wait_for_pane 'const x = 2' 'the edit diff lines on screen' 10 || true
+  PANE_EDIT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane permission-edit "$PANE_EDIT"
+  printf '%s' "$PANE_EDIT" | grep -q 'Edit.*demo.ts' && ok "rich Edit title rendered on screen" \
+    || fail "rich Edit title did not render on screen"
+  printf '%s' "$PANE_EDIT" | grep -q 'const x = 2' && ok "edit diff lines rendered on screen" \
+    || fail "edit diff lines did not render on screen"
+  printf '%s' "$PANE_EDIT" | grep -q 'Always allow' && ok "Always allow rendered on edit permission" \
+    || fail "Always allow did not render on edit permission"
+  tmux send-keys -t "$CLIENT" Right
+  sleep 1.6
+  tmux send-keys -t "$CLIENT" Enter
+
+  wait_for_log_after 'permission/[^ ]*/reply' "$REPLIES_BEFORE" 'the permission reply (always)' 15 \
+    && ok "the TUI posted the always reply" \
+    || fail "approving Always allow sent no reply to the bridge"
+  wait_for_pane_absent 'Permission required' 20 && ok "the dialog closed after Always allow" \
+    || fail "the dialog stayed up after Always allow"
+  wait_for_pane 'allow-always' 'the allow-always outcome on screen' 30 \
+    && ok "Always allow reached the agent (allow-always rendered)" \
+    || fail "Always allow did not reach the agent as allow-always"
+  wait_for_pane_absent 'esc interrupt' 20 || true
+
+  REPLIES_BEFORE="$(grep -c 'permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; REPLIES_BEFORE="${REPLIES_BEFORE:-0}"
+  send_prompt "shell echo hello"
+  wait_for_pane 'Permission required' 'the rich shell permission dialog' 45 \
+    || fail "the agent asked for shell permission and the TUI never showed it"
+  wait_for_pane 'echo hello-perm' 'the shell command on screen' 10 || true
+  PANE_SHELL="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane permission-shell "$PANE_SHELL"
+  printf '%s' "$PANE_SHELL" | grep -q '\$ echo hello-perm' && ok "rich shell command rendered on screen" \
+    || fail "rich shell command did not render on screen"
   tmux send-keys -t "$CLIENT" Enter
 
   wait_for_log_after 'permission/[^ ]*/reply' "$REPLIES_BEFORE" 'the permission reply (allow)' 15 \
