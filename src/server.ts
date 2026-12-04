@@ -320,6 +320,15 @@ export class BridgeServer {
   private readonly readLoadWaiters: ReadLoadWaiter[] = [];
   private readonly loadingNoticesEmitted = new Set<string>();
   private readonly loadingNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * `record\0agent session` pairs whose foreign updates were already reported.
+   *
+   * One pooled `AcpClient` serves every record of one agent program, so a record with no binding
+   * sees other sessions' frames. Dropping them must be said out loud (the repo's "never degrade
+   * silently" rule), but a whole `session/load` replay is thousands of frames — so the line is
+   * emitted once per pair, which is enough to explain the tab.
+   */
+  private readonly foreignUpdatesReported = new Set<string>();
   private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
@@ -4716,9 +4725,18 @@ export class BridgeServer {
    * is then the one piece of identity that is always true and reproducible — it is what
    * the user typed — and it beats the `acp` placeholder, which tells them nothing. It is
    * shown as a single line: secrets in named flags are masked, long commands truncated.
+   *
+   * ★ It must be the command the USER TYPED, never the executable it resolved to. Building it
+   * from `options.command` read the resolved binary path — `dsh fish` became
+   * `…/@deepseek-ai/dsh/lib/bin.js fish`, and because `displayAgentCommand` keeps only the
+   * basename, the footer/`/api/agent`/message rows said `bin.js fish` (measured on the owner's
+   * host: a restored endpoint registered by binary path produced exactly that label). Identity and
+   * executable are two different strings; `agentBinding()` is the one that speaks identity, so the
+   * map, the "this session belongs to …" guard and this name all compare the same spelling.
    */
   private launchName(): string {
-    const command = [this.options.command, ...(this.options.args ?? [])].filter(Boolean).join(' ');
+    const binding = this.agentBinding();
+    const command = [binding.command, ...binding.args].filter(Boolean).join(' ');
     return displayAgentCommand(command) || PLACEHOLDER_BACKEND;
   }
 
@@ -5000,6 +5018,39 @@ export class BridgeServer {
     agent.on('exit', ({ code }) => this.log(`[acp] agent exited code=${code}`));
   }
 
+  /**
+   * Does one frame from the (shared) agent connection belong to THIS record?
+   *
+   * ★ Not "is there a binding?". `AcpClient` is pooled per agent program, so one connection
+   * carries several records' sessions and a listener must decide per frame. The old test —
+   * `if (record.acpSessionId && sessionId !== record.acpSessionId) return;` — accepted EVERYTHING
+   * for a record with no binding. Measured on the owner's host after `cbc8976`: the unbound tab
+   * (a failed restore) took the loaded conversation's whole `session/load` replay, rendered it as its own
+   * transcript (3179 updates) and spun forever, because the first chunk called `beginTurn` and no
+   * prompt would ever call `endTurn`.
+   *
+   * The one legitimate window for an unbound record is its own `session/new` (notifications for
+   * the fresh id arrive before the response names it). `bindingNewSession` is exactly that window,
+   * and even inside it a session another record already owns is not ours.
+   */
+  private ownsAgentSession(record: SessionRecord, agentSessionId: string): boolean {
+    if (record.acpSessionId !== undefined) return agentSessionId === record.acpSessionId;
+    if (record.bindingNewSession !== true) return false;
+    const owner = this.bridgeIdForAgentSession(agentSessionId);
+    return owner === undefined || owner === record.session.id;
+  }
+
+  /** Report the FIRST foreign frame of a `record × agent session` pair; a replay has thousands. */
+  private noteForeignUpdate(record: SessionRecord, agentSessionId: string): void {
+    const key = `${record.session.id}\u0000${agentSessionId}`;
+    if (this.foreignUpdatesReported.has(key)) return;
+    this.foreignUpdatesReported.add(key);
+    this.log(
+      `[bridge] ignoring updates for '${agentSessionId}' on '${record.session.id}': this tab has no ` +
+        `agent session yet, and one agent connection carries every tab`,
+    );
+  }
+
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
     const translator = this.translatorFor(
       record,
@@ -5017,19 +5068,21 @@ export class BridgeServer {
     if (this.wiredTranslators.get(`${record.session.id}:child`) !== agent) {
       this.wiredTranslators.set(`${record.session.id}:child`, agent);
       agent.on('child', (rootSessionId, event) => {
-        if (record.acpSessionId && rootSessionId !== record.acpSessionId) return;
+        if (!this.ownsAgentSession(record, rootSessionId)) {
+          this.noteForeignUpdate(record, rootSessionId);
+          return;
+        }
         this.translators.get(record.session.id)?.applyChildUpdate(record, event);
       });
     }
     agent.on('update', (sessionId, update) => {
-      // Filter by the agent's own session id only once the pair is known. Each record
-      // owns exactly one agent process, so before the pairing lands (during
-      // session/new, whose notifications arrive before the response resolves) every
-      // update already belongs to this record — and requiring a match here dropped
-      // the agent's start-up announcements (available_commands_update among them):
-      // the notification names the fresh agent id while record.acpSessionId is still
-      // unset, so the guard returned and the commands never landed.
-      if (record.acpSessionId && sessionId !== record.acpSessionId) return;
+      // ★ Per-frame ownership, not "is there a binding?" — see `ownsAgentSession`. The old
+      // conditional guard is what let a failed restore's tab (no binding) take another session's
+      // replay off the shared pooled connection.
+      if (!this.ownsAgentSession(record, sessionId)) {
+        this.noteForeignUpdate(record, sessionId);
+        return;
+      }
       // The agent changed its own configuration. That is session state, not
       // transcript, so it must not reach the translator (which would log it as
       // an unknown update and drop it).
@@ -5990,6 +6043,14 @@ export class BridgeServer {
         // the record carries that binding (see the adoption path). Spawn argv directly — no
         // shell — and say which agent this session is getting.
         const binding = record.agent ?? this.agentBinding();
+        // ★ IDENTITY and EXECUTABLE are two different strings. `binding.command` is the command
+        // as the user typed it (`dsh`) — that is what the map, the pool logs and the
+        // "belongs to …" guard must speak — while the thing to SPAWN is `options.command`, which
+        // the service resolved from that same typed name (`…/@deepseek-ai/dsh/lib/bin.js`).
+        // Spawning the typed form made the executable depend on PATH at request time (and made a
+        // test that passes an absolute `command` spawn whatever else answered to the typed name
+        // instead); spawning the resolved form is the point of having resolved it.
+        const executable = record.agent ? record.agent.command : this.options.command;
         const cwd = record.directory ?? this.options.directory;
         if (!existsSync(cwd)) {
           // spawn reports ENOENT for a missing cwd exactly like a missing binary, which made
@@ -6002,14 +6063,14 @@ export class BridgeServer {
               `(the agent that created it)`,
           );
         }
-        const key = `${binding.command}\u0000${binding.args.join('\u0000')}`;
+        const key = `${executable}\u0000${binding.args.join('\u0000')}`;
         const pooled = this.pools.get(key);
         if (pooled) {
           this.log(`[bridge] reusing the '${agentBindingLabel(binding)}' connection for ${record.session.id}`);
           existing = pooled;
         } else {
           const created = new AcpClient({
-            command: binding.command,
+            command: executable,
             args: binding.args,
             cwd: (record.directory ?? this.options.directory),
             env: this.options.env,
@@ -6194,6 +6255,13 @@ export class BridgeServer {
       // disposing here would kill every other tab's session. The next `ensureAgent`
       // finds the same pooled client again.
       this.agents.delete(record.session.id);
+      // ★ A failed restore must leave the tab IDLE, not mid-turn. The ownership filter makes
+      // another session's replay unable to open a turn here, but a half-applied frame could still
+      // have opened one before the failure; `abandon` settles it (only if there is something to
+      // settle) and wipes the per-record bookkeeping. The loading notice is cleared for the same
+      // reason: "Loading session history…" must not outlive the attempt that answers it.
+      this.translators.get(record.session.id)?.abandon(record);
+      this.clearLoadingNotice(record.session.id);
       this.appendNotice(record, notice);
     };
     if (agent.capabilities.loadSession) {
@@ -6450,9 +6518,21 @@ export class BridgeServer {
    * `opencode --session <unknown-id>` semantics.
    */
   private async createAgentSession(record: SessionRecord, agent: AcpClient): Promise<string> {
-    const session = await agent.newSession((record.directory ?? this.options.directory));
-    record.acpSessionId = session.sessionId;
-    record.session.acpSessionId = session.sessionId;
+    // ★ The ONLY window in which a record with no binding may accept agent updates: `session/new`
+    // announces commands/config for the fresh id BEFORE the response names it. Without the window
+    // those announcements were dropped (that is what the old conditional filter bought); with the
+    // window open forever they were another session's whole replay (what the host measured). The
+    // window is opened here and closed in the `finally`, and the binding is assigned in the same
+    // synchronous run, so the ownership test becomes exact the moment the id is known.
+    record.bindingNewSession = true;
+    let session: Awaited<ReturnType<AcpClient['newSession']>>;
+    try {
+      session = await agent.newSession(record.directory ?? this.options.directory);
+      record.acpSessionId = session.sessionId;
+      record.session.acpSessionId = session.sessionId;
+    } finally {
+      record.bindingNewSession = false;
+    }
     const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
     const savedSessionModel =
       this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;

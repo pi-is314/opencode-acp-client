@@ -17,6 +17,12 @@
  *                                    succeed once it is gone. A RELEASABLE lock: dsh's "one writer
  *                                    still holds it" failure is transient, and a switch read once
  *                                    at spawn cannot model it across two requests in one bridge.
+ *   FAKE_ACP_LOAD_FAILS_FOR_SESSION=<id>
+ *                                    advertise session/load, but reject it for THAT id only; every
+ *                                    other id loads normally. The owner's host had one conversation
+ *                                    that restored and two that failed on the SAME connection — a
+ *                                    global switch cannot reproduce "one good, one unbound" and so
+ *                                    cannot reproduce the cross-session leak those two showed.
  *   FAKE_ACP_CAPS_LIST_SESSIONS=1    advertise session/list and return a titled old session
  *   FAKE_ACP_CAPS_RESUME=1           advertise session/resume and accept it (reconnect
  *                                    WITHOUT replaying history — the backend's plain ACP
@@ -99,7 +105,8 @@ const CAPS = {
   loadSession:
     process.env.FAKE_ACP_CAPS_LOAD_SESSION === '1' ||
     process.env.FAKE_ACP_LOAD_FAILS === '1' ||
-    process.env.FAKE_ACP_LOAD_FAILS_FILE !== undefined,
+    process.env.FAKE_ACP_LOAD_FAILS_FILE !== undefined ||
+    process.env.FAKE_ACP_LOAD_FAILS_FOR_SESSION !== undefined,
   sessionCapabilities: (() => {
     const caps = {}
     if (process.env.FAKE_ACP_CAPS_LIST_SESSIONS === '1') caps.list = {}
@@ -1606,6 +1613,7 @@ async function onMessage(msg) {
       const failsWhile = process.env.FAKE_ACP_LOAD_FAILS_FILE
       const loadFails =
         process.env.FAKE_ACP_LOAD_FAILS === '1' ||
+        process.env.FAKE_ACP_LOAD_FAILS_FOR_SESSION === sessionId ||
         (failsWhile !== undefined && existsSync(failsWhile))
       if (loadFails) {
         // Advertised the capability and then failed anyway — the case a client gets

@@ -43,6 +43,22 @@ export interface SessionRecord {
    */
   restoreArmed?: boolean;
   /**
+   * This record is inside its own `session/new` call, so the agent's session id is not known yet.
+   *
+   * `AcpClient` is POOLED per agent program (`BridgeServer.pools`), so one connection carries
+   * several records' sessions. A `session/update` listener therefore cannot use "is there a
+   * binding?" as "is this mine": an UNBOUND record that accepted everything took another
+   * session's whole `session/load` replay. Measured on the owner's host after `cbc8976`: an
+   * unbound tab rendered the loaded conversation (its 3179 replayed updates) and spun forever,
+   * because the first leaked chunk opened a turn that no prompt would ever close.
+   *
+   * The one window where an unbound record legitimately sees updates is its OWN `session/new`:
+   * the agent announces commands/config for the fresh id before the response that names it. This
+   * flag is that window and nothing else — set around `agent.newSession(...)`, cleared in its
+   * `finally`. Outside it an unbound record accepts no update at all.
+   */
+  bindingNewSession?: boolean;
+  /**
    * The agent command that owns this session, when it is not the one this bridge was
    * launched with. A tab restored from a session created by `opencode acp` must be
    * reattached with THAT agent — ACP has no notion of which agent a session belongs to,
