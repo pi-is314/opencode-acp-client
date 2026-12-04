@@ -95,6 +95,23 @@ describe('the session list says what the bridge REMEMBERS', () => {
     expect(response.status).toBe(404);
   });
 
+  it('answers a PROJECT with only its own sessions', async () => {
+    // ★ Measured on the owner's web UI: one conversation appeared under THREE projects, because
+    // this route ignored `?location[directory]=` and answered with every session it held. Native
+    // opencode scopes the list per location; the web UI relies on it.
+    const url = await startWithMap({
+      ses_one: entry('first', { command: process.execPath, args: [FAKE_AGENT] }, 1_700_000_000_100),
+      ses_two: entry('second', { command: process.execPath, args: [FAKE_AGENT] }, 1_700_000_000_200),
+    });
+    const scoped = (await (
+      await fetch(`${url}/api/session?location%5Bdirectory%5D=${encodeURIComponent('/w/first')}`)
+    ).json()) as { data: Array<{ id: string }> };
+    expect(scoped.data.map((row) => row.id)).toEqual(['ses_one']);
+    const both = (await (await fetch(`${url}/api/session`)).json()) as { data: Array<{ id: string }> };
+    // The unscoped list may also carry a session the route materialised for the asked directory.
+    expect(both.data.map((row) => row.id)).toEqual(expect.arrayContaining(['ses_one', 'ses_two']));
+  });
+
   it('leaves out sessions that belong to another agent', async () => {
     const url = await startWithMap({
       ses_mine: entry('mine', { command: process.execPath, args: [FAKE_AGENT] }, 2),

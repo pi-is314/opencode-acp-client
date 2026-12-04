@@ -655,6 +655,14 @@ export class BridgeServer {
           model: { id: 'default', providerID: PLACEHOLDER_BACKEND },
           time: { created: entry.createdAt ?? entry.updatedAt, updated: entry.updatedAt },
         }));
+      const listed = [
+        ...this.state.all().map((r) =>
+          r.session.model
+            ? r.session
+            : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
+        ),
+        ...remembered,
+      ];
       json({
         location: this.location,
         // ★ Every row carries a `model`, even before one is known.
@@ -667,14 +675,19 @@ export class BridgeServer {
         // as soon as the agent says what it is really using (the placeholder is not a "real model",
         // so adoption still happens).
         data: sessionListQuery(
-          [
-            ...this.state.all().map((r) =>
-              r.session.model
-                ? r.session
-                : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
-            ),
-            ...remembered,
-          ],
+          listed.filter((row) => {
+            // ★ The web UI asks each PROJECT for its own sessions
+            // (`?location[directory]=<path>`), and answering with every session made every
+            // project show every conversation — measured on the owner's page: the metabase
+            // conversation appeared under all three projects. Native opencode owns one database
+            // and scopes the answer per location, so we filter the same way: canonical compare,
+            // because the client and the map spell a path differently (a trailing slash, a
+            // symlinked prefix). No parameter = the whole list, which is what the TUI asks for.
+            const asked = query.get('location[directory]');
+            if (!asked) return true;
+            const directory = row.location?.directory;
+            return typeof directory === 'string' && canonicalPath(directory) === canonicalPath(asked);
+          }),
           query,
         ),
         cursor: {},
