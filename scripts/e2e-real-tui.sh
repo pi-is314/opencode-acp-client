@@ -1372,16 +1372,26 @@ if [ "$MODE" = "patrol" ]; then
       continue
     fi
     tmux send-keys -t "$CLIENT" "/$WORD"
-    # The one reliable skip signal is the popup's own "No matching commands" banner: the
-    # composer echoes the typed word, so word-matching cannot tell offered from unoffered,
-    # and column-layout regexes proved brittle across commands (/share has no title in the
-    # same column, session-route commands list differently). Give the popup 10s to render
-    # its verdict; anything else is treated as offered and driven.
+    # Two-way popup readiness: break early as soon as the popup either rejects ("No matching
+    # commands") or renders an offered row for /$WORD (`┃ /$WORD`, distinct from the composer
+    # line `┃  /$WORD`). If the popup renders other fuzzy-matched rows (e.g. description hits)
+    # without `/$WORD` for 3 settled polls after `┃  /$WORD` is in the composer, treat it as
+    # unoffered rather than firing an unintended command. Keep the 10s ceiling (`OFFERED="yes"`
+    # fallback) so future TUI layouts that drop the `┃` prefix still run.
     OFFERED="yes"
-    for _ in $(seq 1 20); do
+    POPUP_MISS=0
+    for _ in $(seq 1 67); do
       PANE_NOW="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
       if printf '%s' "$PANE_NOW" | grep -q 'No matching commands'; then OFFERED="no"; break; fi
-      sleep 0.5
+      if printf '%s' "$PANE_NOW" | grep -qE "┃ /${WORD}([[:space:]]|$)"; then OFFERED="yes"; break; fi
+      if printf '%s' "$PANE_NOW" | grep -qE "┃  /${WORD}([[:space:]]|$)" \
+        && printf '%s' "$PANE_NOW" | grep -qE '┃ /[a-z0-9-]+'; then
+        POPUP_MISS=$((POPUP_MISS + 1))
+        if [ "$POPUP_MISS" -ge 3 ]; then OFFERED="no"; break; fi
+      else
+        POPUP_MISS=0
+      fi
+      sleep 0.15
     done
     if [ "$OFFERED" = "no" ]; then
       echo "  ! patrol /$WORD: not offered by this TUI context, skipping" >&2
@@ -1390,20 +1400,20 @@ if [ "$MODE" = "patrol" ]; then
       SKIPSAFE="$(printf '%s' "$WORD" | tr ' /' '__')"
       save_pane "patrol-skip-$SKIPSAFE" "$PANE_NOW"
       tmux send-keys -t "$CLIENT" C-c
-      sleep 0.5
+      sleep 0.15
       tmux send-keys -t "$CLIENT" C-u
-      sleep 0.5
+      sleep 0.15
       continue
     fi
     # Two Enters, measured: while the command autocomplete is visible, the first Enter
     # completes/inserts and the second submits; when no popup appeared the second Enter is
     # a no-op on an already-submitted (or empty) composer. /export additionally confirms
     # its options dialog with the second one.
-    for ARG in ${CMD#"$WORD"}; do tmux send-keys -t "$CLIENT" " $ARG"; sleep 0.3; done
+    for ARG in ${CMD#"$WORD"}; do tmux send-keys -t "$CLIENT" " $ARG"; sleep 0.15; done
     tmux send-keys -t "$CLIENT" Enter
-    sleep 1
+    sleep 0.3
     tmux send-keys -t "$CLIENT" Enter
-    sleep 3
+    sleep 1.0
 
     DEAD="$(tmux display-message -p -t "$CLIENT" '#{pane_dead}' 2>/dev/null || echo 1)"
     PANE="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
@@ -1444,9 +1454,9 @@ if [ "$MODE" = "patrol" ]; then
     # stray extra one on the composer only arms the interrupt gesture; C-u clears
     # anything left typed.
     tmux send-keys -t "$CLIENT" Escape
-    sleep 0.5
+    sleep 0.2
     tmux send-keys -t "$CLIENT" C-u
-    sleep 0.5
+    sleep 0.15
     # /update's DialogUpdate binds no Escape, and Enter confirms the *active* button,
     # which starts on Confirm — pressing Enter outright would install the update. Move
     # left to Skip first, then confirm to dismiss.
@@ -1466,9 +1476,9 @@ if [ "$MODE" = "patrol" ]; then
     # session page — and navigate back (C-x l → Enter, the verified session-list path).
     if ! printf '%s' "$(tmux capture-pane -p -t "$CLIENT")" | grep -q "$PROMPT_TEXT"; then
       tmux send-keys -t "$CLIENT" Escape
-      sleep 1
+      sleep 0.3
       tmux send-keys -t "$CLIENT" C-x
-      sleep 1
+      sleep 0.2
       tmux send-keys -t "$CLIENT" l
       wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20 || true
       tmux send-keys -t "$CLIENT" Enter
@@ -1482,16 +1492,16 @@ PATROL_LIST
   # later command types into the shell. Close the panel (Escape dismisses it) and give the
   # composer back its focus before the next command runs.
   tmux send-keys -t "$CLIENT" Escape
-  sleep 1
+  sleep 0.2
   tmux send-keys -t "$CLIENT" Escape
-  sleep 1
+  sleep 0.2
 
   # After the sweep the TUI must still be usable. The last commands (/reload et al.)
   # leave the home screen, so navigate back to the session first, then prove it works by
   # sending one more real turn end to end — the composer accepting and the reply arriving
   # is the alive-and-well proof.
   tmux send-keys -t "$CLIENT" C-x
-  sleep 1
+  sleep 0.2
   tmux send-keys -t "$CLIENT" l
   wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30 || true
   tmux send-keys -t "$CLIENT" Enter
