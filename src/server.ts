@@ -1654,8 +1654,16 @@ export class BridgeServer {
       return;
     }
     if (path === '/api/worktree') {
-      if (method === 'GET') json([{ directory: this.options.directory }]);
-      else noContent();
+      if (method === 'GET') {
+        // ★ A project's WORKTREES are the managed sandboxes it created; we never create any, so the
+        // honest answer is an empty list. This used to answer `[{ directory: this.options.directory }]`
+        // — the bridge's own directory — for EVERY project, and the web UI feeds this list into the
+        // directories a project's session view covers (`projectSessionDirectories` = worktree +
+        // worktrees + sandboxes). Measured on the owner's page: selecting charon-interface-optimizer
+        // showed the metabase conversation, because metabase was returned as one of charon's
+        // worktrees (and metabase's own view looked clean, since there the duplicate collapsed).
+        json([]);
+      } else noContent();
       return;
     }
     if (path === '/api/worktree/refresh') {
