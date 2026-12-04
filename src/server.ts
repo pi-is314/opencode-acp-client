@@ -78,6 +78,7 @@ import type {
 } from './acp/types.js';
 import {
   EVENT,
+  FORM_KIND_ELICITATION,
   type FormAnswer,
   type FormField,
   type FormFieldOption,
@@ -6845,7 +6846,13 @@ export function formFromElicitation(sessionId: string, formId: string, request: 
     // only human-readable thing we have, so it becomes the form's heading.
     title: message || 'Input requested',
     fields: rendered,
-    ...(request.toolCallId ? { metadata: { toolCallId: request.toolCallId } } : {}),
+    // ★ The web UI will not show this form without `kind`: its request tree drops every form
+    // whose `metadata.kind` is not one of the three it knows
+    // (`packages/app/src/session/requests/session-request-tree.ts:73-86`), so no dock opens and
+    // the agent stays blocked while the page shows only the tool row. Measured: the bridge logged
+    // `[bridge] elicitation -> form frm_…` and the browser showed nothing, because the emitted
+    // form carried only `toolCallId`. The full mechanism is recorded on `FORM_KIND_ELICITATION`.
+    metadata: { kind: FORM_KIND_ELICITATION, ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}) },
   };
 }
 
