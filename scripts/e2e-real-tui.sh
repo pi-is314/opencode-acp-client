@@ -1373,24 +1373,14 @@ if [ "$MODE" = "patrol" ]; then
     fi
     tmux send-keys -t "$CLIENT" "/$WORD"
     # Two-way popup readiness: break early as soon as the popup either rejects ("No matching
-    # commands") or renders an offered row for /$WORD (`┃ /$WORD`, distinct from the composer
-    # line `┃  /$WORD`). If the popup renders other fuzzy-matched rows (e.g. description hits)
-    # without `/$WORD` for 3 settled polls after `┃  /$WORD` is in the composer, treat it as
-    # unoffered rather than firing an unintended command. Keep the 10s ceiling (`OFFERED="yes"`
-    # fallback) so future TUI layouts that drop the `┃` prefix still run.
+    # commands") or renders an offered row for /$WORD (`┃ /$WORD `, distinct from the composer
+    # line `┃  /$WORD`). Keep the 10s ceiling (`OFFERED="yes"` fallback) so future TUI layouts
+    # without `┃ /$WORD ` still drive the command rather than falsely skipping it.
     OFFERED="yes"
-    POPUP_MISS=0
     for _ in $(seq 1 67); do
       PANE_NOW="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
       if printf '%s' "$PANE_NOW" | grep -q 'No matching commands'; then OFFERED="no"; break; fi
-      if printf '%s' "$PANE_NOW" | grep -qE "┃ /${WORD}([[:space:]]|$)"; then OFFERED="yes"; break; fi
-      if printf '%s' "$PANE_NOW" | grep -qE "┃  /${WORD}([[:space:]]|$)" \
-        && printf '%s' "$PANE_NOW" | grep -qE '┃ /[a-z0-9-]+'; then
-        POPUP_MISS=$((POPUP_MISS + 1))
-        if [ "$POPUP_MISS" -ge 3 ]; then OFFERED="no"; break; fi
-      else
-        POPUP_MISS=0
-      fi
+      if printf '%s' "$PANE_NOW" | grep -qE "┃ /${WORD}[[:space:]]"; then OFFERED="yes"; break; fi
       sleep 0.15
     done
     if [ "$OFFERED" = "no" ]; then
