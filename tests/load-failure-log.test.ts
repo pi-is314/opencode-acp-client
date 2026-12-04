@@ -17,13 +17,14 @@
  *   2. a load is refused outright when the map says the session was recorded for another
  *      directory — before the agent is even asked.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { BridgeServer } from '../src/server.js';
+import { removeDirSync } from './remove-dir.js';
 
 const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url));
 
@@ -51,7 +52,10 @@ function tempDir(prefix: string): string {
 afterEach(async () => {
   while (servers.length) await servers.pop()?.close();
   logs.length = 0;
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  // `removeDirSync`, not `rmSync`: on Windows a temp dir stays locked for a moment after
+  // the agent child exits, and an immediate removal answers EBUSY after the assertions
+  // already passed.
+  for (const dir of tempDirs.splice(0)) removeDirSync(dir);
 });
 
 describe('a session/load that fails twice', () => {
