@@ -103,6 +103,11 @@ export interface SessionRecord {
    */
   model?: { providerID: string; modelID: string; variant?: string };
   /**
+   * Transient model requested mid-turn while `record.busy` is active, flushed before
+   * the next queued/submitted turn starts.
+   */
+  pendingModel?: { providerID: string; modelID: string };
+  /**
    * Transient reasoning variant requested on `POST /api/session` before
    * `ensureAgent` finishes starting the ACP session, so startup reconciliation
    * applies it once.

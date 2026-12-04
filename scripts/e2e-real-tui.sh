@@ -153,7 +153,7 @@ elif [ "$MODE" = "shell" ] || [ "$MODE" = "shell-history" ]; then
 elif [ "$MODE" = "mode" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_MODE_IN_REPLY=1}"
 elif [ "$MODE" = "variant" ]; then
-  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_EFFORT=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLY=VARIANT_OK}"
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
 elif [ "$MODE" = "multi-tab-resume" ]; then
   # Exercises both blank-resume regressions together:
@@ -2003,38 +2003,166 @@ if [ "$MODE" = "mode" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# `MODE=variant` — reasoning variant picked on Home view stays visible in live & reopened Session view.
+# `MODE=variant` — composer (agent, model, variant) invariant across Home #1 (warm),
+# Session variant clear, Home #2 (/new cold), and restart persistence.
 # ---------------------------------------------------------------------------
 if [ "$MODE" = "variant" ]; then
+  has_footer_variant() {  # $1 = pane text
+    printf '%s' "$1" | grep -E 'Bare (One|Two)' | tail -1 | grep -qE 'Bare (One|Two).*·[[:space:]]+(low|medium|high|xhigh)'
+  }
+
+  pick_mode() {  # $1 = target mode regex (case-insensitive)
+    local target="$1"
+    for _ in $(seq 1 6); do
+      if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qiE "$target"; then return 0; fi
+      tmux send-keys -t "$CLIENT" BTab
+      sleep 0.4
+    done
+    wait_for_pane_ci "$target" "mode $target after Shift+Tab" 15
+  }
+
+  pick_model() {  # $1 = model name ('Bare One' | 'Bare Two')
+    local target="$1"
+    local other
+    [ "$target" = "Bare Two" ] && other="Bare One" || other="Bare Two"
+    tmux send-keys -t "$CLIENT" C-x
+    sleep 0.2
+    tmux send-keys -t "$CLIENT" m
+    wait_for_pane "$target" "model picker showing $target" 15 || return 1
+    tmux send-keys -t "$CLIENT" "$target"
+    wait_for_pane_absent "$other" 5 || true
+    tmux send-keys -t "$CLIENT" Enter
+    wait_for_pane "$target" "footer showing $target" 15
+  }
+
+  select_variant() {  # $1 = target ('medium' | 'low' | 'Default')
+    local target="$1"
+    local before_footer
+    before_footer="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 || true)"
+    tmux send-keys -t "$CLIENT" C-t
+    for _ in $(seq 1 12); do
+      if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q 'Select variant'; then
+        for _ in $(seq 1 8); do
+          if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qE "^[[:space:]]+┃.*$target([[:space:]]|$)"; then
+            tmux send-keys -t "$CLIENT" Enter
+            wait_for_pane_absent 'Select variant' 5 || true
+            return 0
+          fi
+          tmux send-keys -t "$CLIENT" Down
+          sleep 0.25
+        done
+        echo "  ! select_variant '$target' missed in Select variant dialog:" >&2
+        tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
+        tmux send-keys -t "$CLIENT" Escape 2>/dev/null || true
+        return 1
+      fi
+      local now_footer
+      now_footer="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 || true)"
+      [ "$now_footer" != "$before_footer" ] && break
+      sleep 0.25
+    done
+    for _ in $(seq 1 6); do
+      local pane_now
+      pane_now="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+      if [ "$target" = "Default" ]; then
+        if ! has_footer_variant "$pane_now"; then
+          return 0
+        fi
+      else
+        if printf '%s' "$pane_now" | grep -q "· $target"; then
+          return 0
+        fi
+      fi
+      tmux send-keys -t "$CLIENT" C-t
+      sleep 0.4
+    done
+    return 1
+  }
+
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
-  wait_for_pane 'Fake One' 'the initial model footer' 30 || fail "the composer never showed Fake One"
+  wait_for_pane 'Bare One' 'the initial model footer' 30 || fail "the composer never showed Bare One"
 
-  # Cycle variants via Ctrl+T until 'max' is shown on the Home prompt footer.
-  for _ in $(seq 1 6); do
-    if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q '· max'; then break; fi
-    tmux send-keys -t "$CLIENT" C-t
-    sleep 0.4
-  done
-  wait_for_pane '· max' 'Home view variant · max after Ctrl+T' 15 || fail "Home view never showed · max"
-  ok "Home view shows · max"
+  # 1. Home #1 (warm shell): select Auto + Bare Two + medium.
+  pick_mode '\bauto\b' || fail "Home #1 never showed Auto"
+  pick_model 'Bare Two' || fail "Home #1 footer never showed Bare Two"
+  select_variant "medium" || fail "could not select medium variant on Home #1"
+  wait_for_pane '· medium' 'Home #1 variant · medium' 15 \
+    && ok "Home #1 shows Auto · Bare Two · medium before <ENTER>" \
+    || fail "Home #1 never showed · medium"
 
-  send_prompt "variant persistence check"
-  wait_for_pane "$REPLY_TEXT" 'the variant turn reply' 60 || fail "variant turn never replied"
-  sleep 0.5
+  send_prompt "home 1 combo check"
+  wait_for_pane 'VARIANT_OK \[mode=auto model=bare-2 effort=medium\]' 'Home #1 reply matching combo' 60 \
+    && ok "Home #1 executed [mode=auto model=bare-2 effort=medium]" \
+    || fail "Home #1 reply did not match [mode=auto model=bare-2 effort=medium]"
+  wait_for_pane 'Bare Two.*· medium' 'Home #1 live footer after turn' 15 || true
   PANE_VAR1="$(tmux capture-pane -p -t "$CLIENT")"
-  save_pane variant-live "$PANE_VAR1"
-  if printf '%s' "$PANE_VAR1" | grep -q '· max'; then
-    ok "live Session view preserves · max"
+  save_pane variant-home1-live "$PANE_VAR1"
+  if printf '%s' "$PANE_VAR1" | grep -q 'Bare Two' && printf '%s' "$PANE_VAR1" | grep -q '· medium' && printf '%s' "$PANE_VAR1" | grep -qiE '\bauto\b'; then
+    ok "Home #1 live Session view preserves Auto · Bare Two · medium"
   else
-    fail "live Session view lost · max"
+    fail "Home #1 live Session view lost combo"
   fi
-  if printf '%s' "$PANE_VAR1" | grep -q 'UnexpectedStatus'; then
-    fail "UnexpectedStatus appeared during live variant turn"
+  if printf '%s' "$PANE_VAR1" | grep -qE 'Switched (model|agent)|UnexpectedStatus'; then
+    fail "Home #1 emitted unexpected switch banner or UnexpectedStatus"
   fi
+
+  # 2. Session view: clear variant to Default (no variant) and submit.
+  select_variant "Default" || fail "could not select Default (clear variant) on Session view"
+  if has_footer_variant "$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"; then
+    fail "Session view still showed a variant before <ENTER>"
+  else
+    ok "cleared variant on Session composer"
+  fi
+
+  send_prompt "clear variant check"
+  wait_for_pane 'VARIANT_OK \[mode=auto model=bare-2 effort=high\]' 'cleared-variant reply with baseline effort=high' 60 \
+    && ok "Session clear reset backend effort to high" \
+    || fail "Session clear did not reset backend effort to high"
+  PANE_VAR_CLEAR="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane variant-session-clear "$PANE_VAR_CLEAR"
+  if has_footer_variant "$PANE_VAR_CLEAR"; then
+    fail "Session view re-injected a variant after <ENTER>"
+  else
+    ok "Session view preserved no-variant footer after <ENTER>"
+  fi
+  if printf '%s' "$PANE_VAR_CLEAR" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared after variant clear"
+  fi
+
+  # 3. Home #2 (/new cold): select Plan + Bare One + low.
+  tmux send-keys -t "$CLIENT" C-x
+  sleep 0.2
+  tmux send-keys -t "$CLIENT" n
+  wait_for_pane 'Ask anything' 'Home #2 composer after /new' 30 || fail "never returned to Home #2"
+
+  pick_mode '\bplan\b' || fail "Home #2 never showed Plan"
+  pick_model 'Bare One' || fail "Home #2 footer never showed Bare One"
+  select_variant "low" || fail "could not select low variant on Home #2"
+  wait_for_pane '· low' 'Home #2 variant · low' 15 \
+    && ok "Home #2 shows Plan · Bare One · low before <ENTER>" \
+    || fail "Home #2 never showed · low"
+
+  send_prompt "home 2 cold combo check"
+  wait_for_pane 'VARIANT_OK \[mode=plan model=bare-1 effort=low\]' 'Home #2 reply matching cold combo' 60 \
+    && ok "Home #2 cold session executed [mode=plan model=bare-1 effort=low]" \
+    || fail "Home #2 cold session reply did not match [mode=plan model=bare-1 effort=low]"
+  wait_for_pane 'Bare One.*· low' 'Home #2 live footer after turn' 15 || true
+  PANE_VAR2="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane variant-home2-cold "$PANE_VAR2"
+  if printf '%s' "$PANE_VAR2" | grep -q 'Bare One' && printf '%s' "$PANE_VAR2" | grep -q '· low' && printf '%s' "$PANE_VAR2" | grep -qiE '\bplan\b'; then
+    ok "Home #2 live Session view preserves Plan · Bare One · low"
+  else
+    fail "Home #2 live Session view lost combo"
+  fi
+  if printf '%s' "$PANE_VAR2" | grep -qE 'Switched (model|agent)|UnexpectedStatus'; then
+    fail "Home #2 emitted unexpected switch banner or UnexpectedStatus"
+  fi
+
   SESSION_ID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
   [ -n "$SESSION_ID" ] && ok "captured session $SESSION_ID" || { fail "no session id in bridge log"; exit 1; }
 
+  # 4. Restart bridge and verify sticky combo on reopened Session #2.
   tmux kill-session -t "$CLIENT" 2>/dev/null || true
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
   sleep 1
@@ -2047,13 +2175,13 @@ if [ "$MODE" = "variant" ]; then
   ok "restarted the bridge"
 
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
-  wait_for_pane 'Fake One' 'the resumed session footer' 180 || fail "resumed session never became ready"
-  wait_for_pane '· max' 'sticky · max on reopened session' 30 \
-    && ok "reopened Session view preserves · max" \
-    || fail "reopened Session view lost · max"
-  PANE_VAR2="$(tmux capture-pane -p -t "$CLIENT")"
-  save_pane variant-resumed "$PANE_VAR2"
-  if printf '%s' "$PANE_VAR2" | grep -q 'UnexpectedStatus'; then
+  wait_for_pane 'Bare One' 'the resumed session footer' 180 || fail "resumed session never became ready"
+  wait_for_pane '· low' 'sticky · low on reopened session' 30 \
+    && ok "reopened Session view preserves · low" \
+    || fail "reopened Session view lost · low"
+  PANE_VAR_RESUMED="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane variant-resumed "$PANE_VAR_RESUMED"
+  if printf '%s' "$PANE_VAR_RESUMED" | grep -q 'UnexpectedStatus'; then
     fail "UnexpectedStatus appeared on reopened variant session"
   fi
   exit "$FAILED"
