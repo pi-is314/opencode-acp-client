@@ -248,6 +248,37 @@ GET /            -> 404 "not implemented: GET /"
 原因写在日志里而不是页面上：两个真相里这是更吵的那个，也是运维能据以行动的那个 —— 把
 `OPENCODE_BIN` 指向一个 v2 安装就能拿到页面。
 
+## 5.7 侧栏的「项目」列表是**客户端状态**，不是 `/api/project`
+
+实测：`GET /api/project` 返回 **3 个**项目，页面自己的 Network 面板里也是 3 条，而侧栏只显示 **2 个**。
+这不是桥的 bug —— 侧栏渲染的是客户端的**持久化 layout**，而往里面加项目只有三条路径：
+
+```ts
+// packages/app/src/home/projects/controller.tsx —— home.project.add 的唯一调用方
+pickDirectory({ … onSelect: (result) => home.project.add(conn, homeProjectDirectories(result)) })
+// home/model.ts → home/projects/add.ts: addProjects(context, directories) → context.projects.open(item)
+// shell/state/layout.tsx: LocalProject = Partial<Project> & { worktree, expanded }; Persist.global("layout")
+```
+
+1. **「添加项目」的目录选择器**（侧栏标题旁的文件夹＋图标）；
+2. **Settings → Workspaces → Projects**；
+3. 添加/编辑服务器时选中的目录。
+
+**打开会话不会把它的项目加进来。** layout 写进 `localStorage`、按浏览器 profile 存，并且**不会**从服务端重新播种。排查前先记住这几条：
+
+| 现象 | 解释 |
+|---|---|
+| 服务端有这个项目，侧栏却没有 | 这个浏览器里**从没加过**它（layout 早于它） |
+| 同一个地址换浏览器 / 无痕窗口列表不同 | layout 是 per profile 的，空的是正常 |
+| 项目不在，但它的**会话**都列出来了（带项目徽标） | 会话来自 `/api/session`，项目来自 layout |
+| 手动加一次后就一直在 | 这就是设计上的持久化 |
+
+**十秒自证**：DevTools → Application → Local Storage → 该 origin → `…layout` 这个键。目录不在里面，
+就说明侧栏是对的、服务端也是对的。
+
+**桥这边没有要修的。** `/api/project` 把所有已知目录都答出来就是正确行为；要让侧栏自动显示服务端项目，
+得改 opencode 的 app 逻辑，而本项目刻意不做这种改动。
+
 ## 6. 测了什么，用什么测
 
 `scripts/e2e-web.mjs` —— 一个真实的 `opencode serve` 当 helper，桥挡在前面，无头浏览器驱动页面：需要登录

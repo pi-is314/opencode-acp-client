@@ -295,6 +295,40 @@ does, instead of typing a route at it.
 **The lesson worth keeping**: the stack trace under `错误详情` is in the `<textarea>`'s `.value`. When
 a page "draws nothing", read that before reaching for a platform difference.
 
+## 5.7 The project list in the sidebar is CLIENT state, not `/api/project`
+
+Measured on a live page: `GET /api/project` returned **three** projects, the page's own Network
+panel showed all three, and the sidebar still listed **two**. That is not a bridge bug — the sidebar
+renders the client's **persisted layout**, and only these three flows ever add to it:
+
+```ts
+// packages/app/src/home/projects/controller.tsx — the ONLY caller of home.project.add
+pickDirectory({ … onSelect: (result) => home.project.add(conn, homeProjectDirectories(result)) })
+// home/model.ts → home/projects/add.ts: addProjects(context, directories) → context.projects.open(item)
+// shell/state/layout.tsx: LocalProject = Partial<Project> & { worktree, expanded }; Persist.global("layout")
+```
+
+1. the **add-project** picker (the folder+ icon beside the sidebar heading),
+2. **Settings → Workspaces → Projects**,
+3. adding/editing a server, which seeds the directory you pick.
+
+**Opening a session does not add its project.** The layout is written to `localStorage`, per browser
+profile, and it is not re-seeded from the server. Consequences worth knowing before debugging:
+
+| Symptom | Explanation |
+|---|---|
+| a project exists on the server but not in the sidebar | it was never added **in that browser** (the layout predates it) |
+| the same URL in another browser / a private window shows a different list | the layout is per profile — an empty one is normal |
+| the project is missing but its **sessions** are listed (with the project's badge) | sessions come from `/api/session`, projects from the layout |
+| adding it once makes it stay | that is the intended persistence |
+
+**Self-check, ten seconds**: DevTools → Application → Local Storage → the origin → the `…layout` key.
+If the directory is not in it, the sidebar is right and the server is right.
+
+**Nothing to fix in the bridge.** `/api/project` answering every known directory is correct; making
+the sidebar auto-show server projects would mean changing opencode's app logic, which this project
+deliberately does not do.
+
 ## 6. What was measured, and with what
 
 `scripts/e2e-web.mjs` — a real `opencode serve` as the helper, the bridge in front of it, and a
