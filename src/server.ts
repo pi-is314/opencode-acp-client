@@ -309,6 +309,8 @@ export class BridgeServer {
    * turn, so this can end up naming a tab the user never opened.
    */
   private lastViewedSessionId: string | undefined;
+  private foregroundSessionId: string | undefined;
+  private readonly startupViewedIds = new Set<string>();
   private readonly hub: SseHub;
   private readonly agents = new Map<string, AcpClient>();
   /**
@@ -329,9 +331,11 @@ export class BridgeServer {
    * returning `200 []`, because opencode's `createSync()` permanently caches any HTTP
    * 200 response and will not re-read on tab switch.
    */
-  private readLoad: { sessionId: string; done: Promise<void> } | null = null;
+  private readLoad: { sessionId: string; startedAt: number; done: Promise<void> } | null = null;
   private readLoadGrant: ReadLoadWaiter | null = null;
   private readonly readLoadWaiters: ReadLoadWaiter[] = [];
+  private readonly loadingNoticesEmitted = new Set<string>();
+  private readonly loadingNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
@@ -472,6 +476,9 @@ export class BridgeServer {
 
   async close(): Promise<void> {
     this.closing = true;
+    for (const timer of this.loadingNoticeTimers.values()) clearTimeout(timer);
+    this.loadingNoticeTimers.clear();
+    this.loadingNoticesEmitted.clear();
     this.hub.closeAll();
     while (this.readLoadWaiters.length > 0) {
       this.readLoadWaiters.shift()?.wake();
@@ -2181,6 +2188,7 @@ export class BridgeServer {
       // fall back to the TUI's native `opencode -s …`, naming neither this
       // product nor an id the native daemon knows.
       this.lastViewedSessionId = sessionId;
+      if (this.foregroundSessionId === undefined) this.startupViewedIds.add(sessionId);
       located(record.session);
       return;
     }
@@ -2390,8 +2398,8 @@ export class BridgeServer {
       // There is no race into a second concurrent load: nothing between being granted
       // the slot (`loadTranscriptWithPriority` returns) and `loadTranscript` claiming it
       // awaits.
-      const isSessionReady = (): boolean =>
-        this.agents.has(record.session.id) && !this.pendingAgents.has(record.session.id);
+      // (the check itself lives on the class now — the loading-notice scheduler needs it too)
+      const isSessionReady = () => this.isSessionReady(record.session.id);
       if (record.acpSessionId && !isSessionReady()) {
         // ★ Serialize transcript loads (single-flight), never answer 200 [] while
         // another tab is loading.
@@ -5567,6 +5575,88 @@ export class BridgeServer {
   private static readonly FOCUS_GAP_MS = 1000;
   /** SessionTabsProvider background prefetches request ?limit=20; active tab mounts request ?limit=200. */
   private static readonly PREFETCH_MESSAGE_LIMIT = 20;
+  /** Grace window before showing a loading indicator on an unqueued foreground session/load. */
+  private static readonly LOADING_NOTICE_GRACE_MS = 150;
+  private static readonly LOADING_NOTICE_TEXT = 'Loading session history…';
+
+  private isSessionReady(sessionId: string): boolean {
+    return this.agents.has(sessionId) && !this.pendingAgents.has(sessionId);
+  }
+
+  private isForegroundSession(sessionId: string): boolean {
+    if (this.foregroundSessionId !== undefined) return sessionId === this.foregroundSessionId;
+    return sessionId === this.lastViewedSessionId && this.startupViewedIds.size <= 1;
+  }
+
+  private cancelLoadingNoticeTimer(sessionId: string): void {
+    const pending = this.loadingNoticeTimers.get(sessionId);
+    if (pending !== undefined) {
+      clearTimeout(pending);
+      this.loadingNoticeTimers.delete(sessionId);
+    }
+  }
+
+  private emitLoadingNotice(sessionId: string): void {
+    this.cancelLoadingNoticeTimer(sessionId);
+    if (this.closing || this.loadingNoticesEmitted.has(sessionId)) return;
+    this.loadingNoticesEmitted.add(sessionId);
+    this.hub.emit({
+      type: EVENT.sessionSynthetic,
+      data: {
+        sessionID: sessionId,
+        text: BridgeServer.LOADING_NOTICE_TEXT,
+        description: BridgeServer.LOADING_NOTICE_TEXT,
+      },
+      location: this.location,
+    });
+  }
+
+  private scheduleLoadingNotice(sessionId: string): void {
+    if (this.closing || !this.isForegroundSession(sessionId)) return;
+    if (
+      this.loadingNoticesEmitted.has(sessionId) ||
+      this.loadingNoticeTimers.has(sessionId) ||
+      this.isSessionReady(sessionId)
+    ) {
+      return;
+    }
+    let delayMs = BridgeServer.LOADING_NOTICE_GRACE_MS;
+    if (this.readLoad?.sessionId === sessionId) {
+      delayMs = Math.max(0, BridgeServer.LOADING_NOTICE_GRACE_MS - (Date.now() - this.readLoad.startedAt));
+    } else if (this.readLoad || this.readLoadGrant) {
+      delayMs = 0;
+    }
+    if (delayMs === 0) {
+      this.emitLoadingNotice(sessionId);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.loadingNoticeTimers.delete(sessionId);
+      if (this.closing || this.isSessionReady(sessionId) || !this.isForegroundSession(sessionId)) return;
+      this.emitLoadingNotice(sessionId);
+    }, delayMs);
+    timer.unref?.();
+    this.loadingNoticeTimers.set(sessionId, timer);
+  }
+
+  private isReadLoadPending(sessionId: string): boolean {
+    return (
+      this.readLoad?.sessionId === sessionId ||
+      this.readLoadGrant?.sessionId === sessionId ||
+      this.readLoadWaiters.some((waiter) => waiter.sessionId === sessionId)
+    );
+  }
+
+  private clearLoadingNoticeIfIdle(sessionId: string): void {
+    if (!this.isReadLoadPending(sessionId)) {
+      this.clearLoadingNotice(sessionId);
+    }
+  }
+
+  private clearLoadingNotice(sessionId: string): void {
+    this.cancelLoadingNoticeTimer(sessionId);
+    this.loadingNoticesEmitted.delete(sessionId);
+  }
 
   private readLoadPriority(sessionId: string): number {
     if (sessionId === this.lastViewedSessionId) return 0;
@@ -5599,8 +5689,12 @@ export class BridgeServer {
     isSessionReady: () => boolean,
   ): Promise<void> {
     const isAborted = () => this.closing || req.destroyed || res.destroyed || res.writableEnded;
+    this.scheduleLoadingNotice(record.session.id);
     while (this.readLoad || this.readLoadGrant) {
-      if (isAborted()) return;
+      if (isAborted()) {
+        this.clearLoadingNoticeIfIdle(record.session.id);
+        return;
+      }
       const inFlight = this.readLoad;
       if (inFlight && inFlight.sessionId === record.session.id) {
         await inFlight.done;
@@ -5627,6 +5721,7 @@ export class BridgeServer {
           this.readLoadGrant = null;
           this.dispatchNextReadLoad();
         }
+        this.clearLoadingNoticeIfIdle(record.session.id);
         return;
       }
       if (this.readLoadGrant === waiter) {
@@ -5636,6 +5731,8 @@ export class BridgeServer {
     }
     if (!isAborted() && !isSessionReady()) {
       await this.loadTranscript(record);
+    } else {
+      this.clearLoadingNoticeIfIdle(record.session.id);
     }
   }
 
@@ -5655,11 +5752,12 @@ export class BridgeServer {
         this.log(`[bridge] could not load the transcript for ${record.session.id}: ${String(err)}`);
       }
     })();
-    this.readLoad = { sessionId: record.session.id, done: load };
+    this.readLoad = { sessionId: record.session.id, startedAt: Date.now(), done: load };
     try {
       await load;
     } finally {
       if (this.readLoad?.sessionId === record.session.id) this.readLoad = null;
+      this.clearLoadingNotice(record.session.id);
       this.dispatchNextReadLoad();
     }
   }
@@ -5670,7 +5768,15 @@ export class BridgeServer {
 
   private promoteForeground(sessionId: string): void {
     this.lastViewedSessionId = sessionId;
+    this.foregroundSessionId = sessionId;
+    this.startupViewedIds.clear();
     this.focus = { id: sessionId, at: Date.now() };
+    // OpenCode's TUI often coalesces an already-in-flight background /message prefetch on
+    // tab switch and only signals the switch via /terminal, /job, or /rpc; schedule here
+    // if this session is already queued or running its session/load.
+    if (this.isReadLoadPending(sessionId)) {
+      this.scheduleLoadingNotice(sessionId);
+    }
   }
 
   private recordSessionFocus(

@@ -160,7 +160,7 @@ elif [ "$MODE" = "multi-tab-resume" ]; then
   # 1) ACP session/list discovery (must not poison sessions via session.created)
   # 2) Slow session/load (>300ms TAB_PREFETCH_DELAY) across multiple persisted tabs
   #    (must serialize single-flight instead of returning a cached 200 []).
-  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LIST_SESSIONS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_DELAY_SESSION_LOAD_MS=700}"
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LIST_SESSIONS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_DELAY_SESSION_LOAD_MS=1800}"
   REPLAY_TEXT="${REPLAY_TEXT:-replayed-from-agent}"
 else
   # The default history run uses the interleaved scenario on purpose: text before a tool and
@@ -260,14 +260,15 @@ dismiss_announcements() {
   return 1
 }
 
-wait_for_pane() {  # $1 = extended regex, $2 = what we are waiting for, $3 = seconds
+wait_for_pane() {  # $1 = extended regex, $2 = what we are waiting for, $3 = seconds, $4 = poll interval
   local deadline=$(( $(date +%s) + ${3:-45} ))
+  local interval="${4:-0.5}"
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qE "$1"; then
       return 0
     fi
     dismiss_announcements >/dev/null 2>&1 || true
-    sleep 0.5
+    sleep "$interval"
   done
   # ★ On timeout, say what the screen ACTUALLY held. Two gate runs failed in different
   # modes with "the TUI never became ready" while the bridge log proved the TUI had
@@ -1938,19 +1939,30 @@ EOF
     || fail "Tab 1 rendered blank transcript"
   save_pane multi-tab-resume-tab1 "$(tmux capture-pane -p -t "$CLIENT")"
 
-  # Allow session/list and the 300ms tab prefetch to run, then switch to Tab 2.
-  sleep 1.2
+  # Switch to Tab 2 while its delayed session/load is still queued/running, and verify the
+  # ephemeral `session.synthetic` loading indicator renders before the transcript replaces it.
   tmux send-keys -t "$CLIENT" M-Down
-  sleep 1.5
+  if wait_for_pane 'Loading session history' 'Tab 2 loading indicator' 10 0.15; then
+    save_pane multi-tab-resume-tab2-loading "$(tmux capture-pane -p -t "$CLIENT")"
+    ok "Tab 2 rendered loading indicator during delayed session/load"
+  else
+    fail "Tab 2 did not render 'Loading session history' while loading"
+  fi
+
+  wait_for_pane "$REPLAY_TEXT" 'Tab 2 replayed transcript' 30 \
+    && ok "Tab 2 rendered replayed transcript" \
+    || fail "Tab 2 rendered blank transcript"
   PANE_TAB2="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane multi-tab-resume-tab2 "$PANE_TAB2"
 
   grep -q "$TAB2/permission" "$LOG" \
     && ok "switched to Tab 2 ($TAB2)" \
     || fail "Tab 2 was not visited (M-Down did not switch tabs)"
-  printf '%s' "$PANE_TAB2" | grep -q "$REPLAY_TEXT" \
-    && ok "Tab 2 rendered replayed transcript" \
-    || fail "Tab 2 rendered blank transcript"
+  if printf '%s' "$PANE_TAB2" | grep -q 'Loading session history'; then
+    fail "Tab 2 loading indicator remained after transcript loaded"
+  else
+    ok "Tab 2 loading indicator cleared cleanly after message.sync"
+  fi
   grep -q "GET /api/session/$TAB1/message ?limit=20&order=desc" "$LOG" \
     && grep -q "GET /api/session/$TAB2/message ?limit=20&order=desc" "$LOG" \
     && ok "both tabs fetched /message?limit=20&order=desc" \
