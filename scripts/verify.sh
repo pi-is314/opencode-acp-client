@@ -23,6 +23,8 @@
 #                          (default 86400; 0 always fetches, a large value pins it)
 #   PYTHON=<cmd>           python3 by default (the spec check needs jsonschema)
 #   VERIFY_SKIP_TUI=1      skip the real-TUI step (prints a loud warning)
+#   VERIFY_JOBS=<N>        max parallel real-TUI jobs (default: min(4, max(1, cpus / 2)),
+#                          1 runs real-TUI modes sequentially)
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,16 +32,55 @@ cd "$REPO"
 SPEC="${OPENCODE_SPEC:-$REPO/.cache/openapi.json}"
 PY="${PYTHON:-python3}"
 SPEC_URL="https://opencode.ai/v2/openapi.json"
+TEST_OUT=""
+TUI_RUN_DIR=""
+ACTIVE_PIDS=()
 
 step() { printf '\n▸ %s\n' "$1"; }
 fail() { printf '\n✗ %s\n' "$1" >&2; exit 1; }
+
+if [ -n "${VERIFY_JOBS:-}" ]; then
+  case "$VERIFY_JOBS" in
+    ''|*[!0-9]*|0) fail "VERIFY_JOBS must be a positive integer (got: '$VERIFY_JOBS')" ;;
+  esac
+fi
+
+kill_tree() {
+  local root="$1"
+  local pids
+  pids="$(ps -o pid= -o ppid= -ax 2>/dev/null | awk -v r="$root" '{ ppid[$1]=$2 } END {
+    ours[r]=1; changed=1
+    while (changed) { changed=0
+      for (p in ppid) if (!(p in ours) && (ppid[p] in ours)) { ours[p]=1; changed=1 } }
+    for (p in ours) if (p != r) print p }')"
+  kill -TERM "$root" 2>/dev/null || true
+  if [ -n "$pids" ]; then
+    kill -TERM $pids 2>/dev/null || true
+  fi
+}
+
+cleanup_verify() {
+  local pid
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+    for pid in "${ACTIVE_PIDS[@]}"; do
+      kill_tree "$pid"
+    done
+    for pid in "${ACTIVE_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+  fi
+  [ -n "$TEST_OUT" ] && rm -f "$TEST_OUT"
+  [ -n "$TUI_RUN_DIR" ] && rm -rf "$TUI_RUN_DIR"
+}
+trap cleanup_verify EXIT
+trap 'cleanup_verify; exit 130' INT
+trap 'cleanup_verify; exit 143' TERM
 
 step "typecheck"
 pnpm typecheck || fail "typecheck"
 
 step "unit tests (0 skipped)"
 TEST_OUT="$(mktemp)"
-trap 'rm -f "$TEST_OUT"' EXIT
 pnpm test 2>&1 | tee "$TEST_OUT" || fail "unit tests"
 ESC=$'\033'
 TEST_CLEAN="$(sed -E "s/${ESC}\\[[0-9;]*m//g" "$TEST_OUT")"
@@ -50,6 +91,7 @@ if printf '%s\n' "$TEST_CLEAN" | grep -E '^[[:space:]]*(Test Files|Tests)[[:spac
   fail "unit tests: skipped tests are not allowed"
 fi
 rm -f "$TEST_OUT"
+TEST_OUT=""
 
 step "build (the e2e scripts drive dist/)"
 pnpm build || fail "build"
@@ -98,118 +140,201 @@ bash scripts/e2e-smoke.sh || fail "e2e-smoke"
 step "e2e: entry (single command, exit code, no strays)"
 bash scripts/e2e-entry.sh || fail "e2e-entry"
 
+detect_cpus() {
+  local cpus=""
+  if command -v nproc >/dev/null 2>&1; then
+    cpus="$(nproc 2>/dev/null || true)"
+  elif command -v sysctl >/dev/null 2>&1; then
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+  elif command -v getconf >/dev/null 2>&1; then
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
+  case "$cpus" in
+    ''|*[!0-9]*) cpus=4 ;;
+  esac
+  [ "$cpus" -lt 1 ] && cpus=1
+  printf '%s\n' "$cpus"
+}
+
+default_verify_jobs() {
+  local cpus jobs
+  cpus="$(detect_cpus)"
+  jobs=$(( cpus / 2 ))
+  [ "$jobs" -lt 1 ] && jobs=1
+  [ "$jobs" -gt 4 ] && jobs=4
+  printf '%s\n' "$jobs"
+}
+
+pick_port_slot() {
+  local idx="$1"
+  local port=$(( 4820 + idx * 10 ))
+  if command -v lsof >/dev/null 2>&1; then
+    local attempt=0
+    while [ "$attempt" -lt 20 ] && lsof -i ":$port" >/dev/null 2>&1; do
+      port=$(( port + 250 ))
+      attempt=$(( attempt + 1 ))
+    done
+  fi
+  printf '%s\n' "$port"
+}
+
+spawn_case() {
+  local slug="$1" port="$2" art_dir="$3" log_file="$4"
+  case "$slug" in
+    rendering)
+      PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      ;;
+    patrol)
+      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=patrol \
+        PROMPT_TEXT="patrol anchor line" REPLY_TEXT="PONG_FROM_AGENT" FAKE_ACP_REPLY="PONG_FROM_AGENT" \
+        bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      ;;
+    entry-shell)
+      PORT="$port" ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
+        bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      ;;
+    cancel)
+      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=cancel \
+        FAKE_ENV="FAKE_ACP_HANG=1 FAKE_ACP_HANG_TOOL=1 FAKE_ACP_MODELS=1" \
+        bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      ;;
+    epilogue)
+      ARTIFACTS_DIR="$art_dir" OC="${OC:-}" \
+        bash scripts/e2e-epilogue.sh >"$log_file" 2>&1 &
+      ;;
+    *)
+      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE="$slug" \
+        bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      ;;
+  esac
+  LAUNCHED_PID="$!"
+}
+
 if [ "${VERIFY_SKIP_TUI:-0}" = "1" ]; then
   printf '\n! e2e: real TUI SKIPPED (VERIFY_SKIP_TUI=1)\n'
   printf '! that is the only step that renders the real client — this run proves less\n'
 else
-  step "e2e: real TUI, rendering (tmux; one assertion per layer, plus history)"
   command -v tmux >/dev/null || fail "tmux is required for the real-TUI step (or set VERIFY_SKIP_TUI=1 and accept the gap)"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (rendering): the captured panes are in ${ARTIFACTS_DIR:-$REPO/.artifacts}"
 
-  # The cancel gesture is a *client* interaction: a new opencode version can change
-  # which verb it sends, or what it expects back, without breaking a single render.
-  # The real TUI answered `UnexpectedStatus: 204` on every cancel once, and only this
-  # mode would have caught it — so it belongs in the gate, not in an occasional run.
-  # The permission dialog is its own interaction: the agent asks and waits, so the
-  # turn can only finish if the keystrokes reached it. Same reasoning as cancel.
-  step "e2e: real TUI, the permission dialog (asks, we answer, it closes)"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=permission \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (permission): the captured panes are in ${ARTIFACTS_DIR:-$REPO/.artifacts}"
+  JOBS="${VERIFY_JOBS:-$(default_verify_jobs)}"
+  case "$JOBS" in
+    ''|*[!0-9]*|0) fail "VERIFY_JOBS must be a positive integer (got: '$JOBS')" ;;
+  esac
 
-  step "e2e: real TUI, !command renders its output in the card"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=shell \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (shell): a !command's card did not show its output"
+  ARTIFACTS_BASE="${ARTIFACTS_DIR:-$REPO/.artifacts}"
+  TUI_RUN_DIR="$(mktemp -d)"
 
-  step "e2e: real TUI, a !command row survives reopening the session"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=shell-history \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (shell-history): the reloaded transcript lost the !command row"
+  CASE_SLUGS=()
+  CASE_LABELS=()
+  add_case() {
+    CASE_SLUGS[${#CASE_SLUGS[@]}]="$1"
+    CASE_LABELS[${#CASE_LABELS[@]}]="$2"
+  }
 
-  step "e2e: real TUI, the full slash-command patrol"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=patrol \
-    PROMPT_TEXT="patrol anchor line" REPLY_TEXT="PONG_FROM_AGENT" FAKE_ACP_REPLY="PONG_FROM_AGENT" \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (patrol): a slash command crashed the TUI or answered an undeclared status"
+  # Schedule heavier multi-restart modes first to minimize parallel tail latency.
+  # Every mode below is isolated (temp WORK, disjoint PORT, private TMUX_SOCKET,
+  # mode-scoped ARTIFACTS_DIR, and private XDG_* state).
+  add_case "patrol"           "the full slash-command patrol"
+  add_case "cd"               "the /cd working-directory switch"
+  add_case "restore-tab"      "reopening a session from the tab list after a restart"
+  add_case "variant"          "reasoning variant persists across Home, live Session, and restarted Session"
+  add_case "rich-tools"       "native Write/Edit/Read/Shell cards across live and replay"
+  add_case "epilogue"         "the exit Continue line names this product and the right session"
+  add_case "permission"       "the permission dialog (asks, we answer, it closes)"
+  add_case "plan"             "ACP plan updates & checklist tools render # Todos + Sidebar Todo (live + replay)"
+  add_case "restore-turn"     "a tool call on a session restored after a restart"
+  add_case "form"             "the form dialog (asks a question, we answer, it closes)"
+  add_case "cancel"           "cancellation (Escape twice -> session.interrupt)"
+  add_case "queue"            "a follow-up sent during a turn is queued"
+  add_case "shell-history"    "a !command row survives reopening the session"
+  add_case "rendering"        "rendering (tmux; one assertion per layer, plus history)"
+  add_case "unsupported-verb" "/compact fails in a way the client accepts"
+  add_case "entry-shell"      "single-entry !command renders its output"
+  add_case "tool-stages"      "a tool's command/query arrives after the pending frame"
+  add_case "todo"             "v2.1's todo list is fed by a todowrite call"
+  add_case "stale-prompt"     "a stale active prompt is cancelled and retried"
+  add_case "shell"            "!command renders its output in the card"
 
-  step "e2e: real TUI, the /cd working-directory switch"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=cd \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (cd): the directory switch did not hold end to end"
+  total="${#CASE_SLUGS[@]}"
+  step "e2e: real TUI ($total modes, VERIFY_JOBS=$JOBS)"
 
-  step "e2e: real TUI, a tool call on a session restored after a restart"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=restore-turn \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (restore-turn): a restored session lost its next tool call"
+  next_idx=0
+  ACTIVE_IDXS=()
+  ACTIVE_STARTS=()
+  FAILED_IDXS=()
 
-  step "e2e: real TUI, reopening a session from the tab list after a restart"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=restore-tab \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (restore-tab): the session list did not restore the transcript"
+  while [ "$next_idx" -lt "$total" ] || [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; do
+    while [ "$next_idx" -lt "$total" ] && [ "${#ACTIVE_PIDS[@]}" -lt "$JOBS" ]; do
+      slug="${CASE_SLUGS[$next_idx]}"
+      port="$(pick_port_slot "$next_idx")"
+      art_dir="$ARTIFACTS_BASE/$slug"
+      log_file="$TUI_RUN_DIR/$slug.log"
+      if [ "$JOBS" -eq 1 ]; then
+        printf '  … %s: %s\n' "$slug" "${CASE_LABELS[$next_idx]}"
+      fi
+      spawn_case "$slug" "$port" "$art_dir" "$log_file"
+      ACTIVE_PIDS[${#ACTIVE_PIDS[@]}]="$LAUNCHED_PID"
+      ACTIVE_IDXS[${#ACTIVE_IDXS[@]}]="$next_idx"
+      ACTIVE_STARTS[${#ACTIVE_STARTS[@]}]="$(date +%s)"
+      next_idx=$(( next_idx + 1 ))
+    done
 
-  step "e2e: real TUI, a stale active prompt is cancelled and retried"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=stale-prompt \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (stale-prompt): the agent's stale-prompt error reached the screen"
+    new_pids=()
+    new_idxs=()
+    new_starts=()
+    reaped=0
+    k=0
+    while [ "$k" -lt "${#ACTIVE_PIDS[@]}" ]; do
+      pid="${ACTIVE_PIDS[$k]}"
+      cidx="${ACTIVE_IDXS[$k]}"
+      cstart="${ACTIVE_STARTS[$k]}"
+      if ! kill -0 "$pid" 2>/dev/null || ps -o stat= -p "$pid" 2>/dev/null | grep -q '^Z'; then
+        wait "$pid"
+        rc=$?
+        elapsed=$(( $(date +%s) - cstart ))
+        cslug="${CASE_SLUGS[$cidx]}"
+        clabel="${CASE_LABELS[$cidx]}"
+        if [ "$rc" -eq 0 ]; then
+          printf '  ✓ %s (%ss) — %s\n' "$cslug" "$elapsed" "$clabel"
+        else
+          printf '  ✗ %s (%ss, exit %s) — %s\n' "$cslug" "$elapsed" "$rc" "$clabel" >&2
+          FAILED_IDXS[${#FAILED_IDXS[@]}]="$cidx"
+        fi
+        reaped=1
+      else
+        new_pids[${#new_pids[@]}]="$pid"
+        new_idxs[${#new_idxs[@]}]="$cidx"
+        new_starts[${#new_starts[@]}]="$cstart"
+      fi
+      k=$(( k + 1 ))
+    done
 
-  step "e2e: real TUI, a follow-up sent during a turn is queued"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=queue \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (queue): a mid-turn follow-up was not queued"
+    ACTIVE_PIDS=()
+    ACTIVE_IDXS=()
+    ACTIVE_STARTS=()
+    if [ "${#new_pids[@]}" -gt 0 ]; then
+      ACTIVE_PIDS=("${new_pids[@]}")
+      ACTIVE_IDXS=("${new_idxs[@]}")
+      ACTIVE_STARTS=("${new_starts[@]}")
+    fi
 
-  step "e2e: real TUI, a tool's command/query arrives after the pending frame"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=tool-stages \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (tool-stages): a tool row stayed on the pending label"
+    if [ "$reaped" -eq 0 ] && [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+      sleep 0.25
+    fi
+  done
 
-  step "e2e: real TUI, native Write/Edit/Read/Shell cards across live and replay"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=rich-tools \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (rich-tools): tool cards did not render native bodies/diffs"
+  if [ "${#FAILED_IDXS[@]}" -gt 0 ]; then
+    for fidx in "${FAILED_IDXS[@]}"; do
+      fslug="${CASE_SLUGS[$fidx]}"
+      flabel="${CASE_LABELS[$fidx]}"
+      printf '\n=== FAILED: %s (%s) — panes in %s ===\n' "$fslug" "$flabel" "$ARTIFACTS_BASE/$fslug" >&2
+      cat "$TUI_RUN_DIR/$fslug.log" >&2
+    done
+    fail "e2e-real-tui: ${#FAILED_IDXS[@]} of $total modes failed"
+  fi
 
-  step "e2e: real TUI, v2.1's todo list is fed by a todowrite call"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=todo \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (todo): the sidebar did not render the todowrite list"
-
-  step "e2e: real TUI, ACP plan updates & checklist tools render # Todos + Sidebar Todo (live + replay)"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=plan \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (plan): the TUI did not render plan/checklist todos"
-
-  step "e2e: real TUI, reasoning variant persists across Home, live Session, and restarted Session"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=variant \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (variant): reasoning variant did not persist across Session views"
-
-  step "e2e: real TUI, /compact fails in a way the client accepts"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=unsupported-verb \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (unsupported-verb): the TUI showed UnexpectedStatus"
-
-  step "e2e: real TUI, single-entry !command renders its output"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" ENTRY=1 MODE=shell \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (single-entry shell): a !command's card did not show its output"
-
-  step "e2e: real TUI, the form dialog (asks a question, we answer, it closes)"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=form \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (form): the captured panes are in ${ARTIFACTS_DIR:-$REPO/.artifacts}"
-
-  step "e2e: real TUI, cancellation (Escape twice → session.interrupt)"
-  ARTIFACTS_DIR="${ARTIFACTS_DIR:-$REPO/.artifacts}" MODE=cancel FAKE_ENV="FAKE_ACP_HANG=1 FAKE_ACP_HANG_TOOL=1 FAKE_ACP_MODELS=1" \
-    bash scripts/e2e-real-tui.sh \
-    || fail "e2e-real-tui (cancel): the captured panes are in ${ARTIFACTS_DIR:-$REPO/.artifacts}"
-
-  # The exit epilogue is the only handoff from a finished conversation to the same
-  # conversation again, and it is written by the client — so it is asserted on the
-  # screen, with a real TUI, immediately after the run that proves the TUI renders.
-  step "e2e: real TUI, the exit Continue line names this product and the right session"
-  OC="${OC:-}" bash scripts/e2e-epilogue.sh \
-    || fail "e2e-epilogue: the Continue line did not name this product / the right session (panes in .artifacts/epilogue)"
+  rm -rf "$TUI_RUN_DIR"
+  TUI_RUN_DIR=""
 fi
 
 printf '\n✓ verify passed\n'

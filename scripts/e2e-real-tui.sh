@@ -201,6 +201,13 @@ mkdir -p "$TUI_CONFIG_DIR"
 printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$TUI_CONFIG_DIR/cli.json"
 printf '{"highlights":false,"session":{"verbosity":"high"}}\n' > "$TUI_CONFIG_DIR/tui.json"
 export OPENCODE_CONFIG_DIR="$TUI_CONFIG_DIR"
+# Isolate opencode TUI XDG state/data/config/cache per invocation so concurrent modes
+# never contend on shared ~/.local/{state,share}/opencode files (tabs.json, model.json, opencode.db).
+mkdir -p "$WORK/xdg-state" "$WORK/xdg-data" "$WORK/xdg-config" "$WORK/xdg-cache"
+export XDG_STATE_HOME="$WORK/xdg-state"
+export XDG_DATA_HOME="$WORK/xdg-data"
+export XDG_CONFIG_HOME="$WORK/xdg-config"
+export XDG_CACHE_HOME="$WORK/xdg-cache"
 # The bridge writes a durable session-id map. This test uses fake agents and temporary
 # workspaces, so its map must not pollute the operator's ~/.opencode-acp-client state.
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$WORK/sessions.json"
@@ -396,13 +403,15 @@ save_pane() {
   local version
   version="$("$OC" --version 2>/dev/null | sed 's/[^0-9A-Za-z._-]/_/g' | head -1)"
   local target="$ARTIFACTS_DIR/tui-${version:-unknown}-$1.txt"
-  printf '%s\n' "$2" > "$target"
+  local tmp="$target.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv "$tmp" "$target"
   echo "  · saved $target"
 }
 
 cleanup() {
   tmux kill-session -t "$CLIENT" 2>/dev/null || true
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
+  rm -f "/tmp/oac-queue-release-$$"
   # ★ NOT `tmux kill-server`. The two `kill-session` lines above already clean up everything this
   # run created, and `kill-server` takes down EVERY session on the machine — the operator's own
   # work, and the tmux server the next script in the gate was about to use. That last part is
@@ -417,6 +426,8 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 [ -x "$OC" ] || { echo "no opencode TUI at $OC (set OC=)"; exit 1; }
 command -v tmux >/dev/null || { echo "tmux is required"; exit 1; }
