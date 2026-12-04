@@ -435,3 +435,109 @@ describe('an unbound tab is retried, not abandoned', () => {
     expect(loaded.data.acpSessionId).toBe('agent-held');
   });
 });
+
+describe('a palette warm-up between the failed restore and the retry', () => {
+  // ★ The production sequence, measured on the owner's host after `cbc8976` was deployed:
+  //
+  //   1. the tab is opened with the session still held by another writer → the load fails and
+  //      `abandonRestore` leaves the record REMEMBERED BUT UNBOUND (and drops the cached agent);
+  //   2. the TUI polls `GET /api/command` (the palette warm-up), which attaches the agent to the
+  //      record WITHOUT loading — a `create: false` caller may not create and, with the binding
+  //      cleared, has nothing to load;
+  //   3. the user reads the tab again → the map re-arms the remembered id, but the agent is
+  //      ALREADY cached, so `ensureAgent` used to skip its load branch: the log said
+  //      `retrying the remembered session …` and then nothing, and the tab kept the ◈ notice.
+  //
+  // The old test read the tab twice with no warm-up in between: the failure had dropped the
+  // cached agent, so the second read took the "no agent" path and loaded — which is not what
+  // production does. This one inserts the warm-up, and therefore the cached-agent path.
+  it('loads the remembered id into the agent the warm-up attached (retrying the remembered session)', async () => {
+    const mapPath = useTempMap();
+    const dir = tempDir('oac-retry-warmup-');
+    const holder = join(tempDir('oac-retry-lock-'), 'held.lock');
+    writeFileSync(holder, 'held');
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_retry_warmup: {
+          acpSessionId: 'agent-retry-warmup',
+          directory: dir,
+          title: 'the conversation the retry wants',
+          agent: { command: process.execPath, args: [FAKE_AGENT] },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }),
+    );
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: dir,
+      port: 0,
+      env: {
+        FAKE_ACP_MODELS: '1',
+        // The RELEASABLE lock, with dsh's opaque message: the first restore fails while the
+        // holder exists, and succeeds once it is gone — exactly the transient case the retry
+        // exists for.
+        FAKE_ACP_LOAD_FAILS_FILE: holder,
+        FAKE_ACP_LOAD_FAILS_MESSAGE: 'Internal error',
+      },
+      onLog: (line) => logs.push(line),
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+    const askingToLoad = () =>
+      logs.filter((line) => line.includes("history: asking the agent to load 'agent-retry-warmup'")).length;
+
+    // 1. The tab is read while the session is held: the restore fails and the record is unbound.
+    //    The notice is read from THIS response: a second `/message` read would re-arm another
+    //    attempt from the map (that is the retry under test, not part of the failure).
+    const firstRead = (await (await fetch(`${url}/api/session/ses_retry_warmup/message?limit=5`)).json()) as {
+      data: Array<{ type: string; description?: string }>;
+    };
+    await waitForLine(/history: load of 'agent-retry-warmup' failed:/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    const unbound = (await (await fetch(`${url}/api/session/ses_retry_warmup`)).json()) as {
+      data: { acpSessionId?: string; title?: string };
+    };
+    expect(unbound.data.acpSessionId).toBeUndefined();
+    expect(unbound.data.title).toBe('the conversation the retry wants');
+    const notice = firstRead.data.find((message) => message.type === 'system') as
+      | { description?: string }
+      | undefined;
+    expect(notice?.description).toContain(
+      'Cannot restore: the session is held by another process (the agent said: Internal error)',
+    );
+    expect(askingToLoad()).toBe(1);
+
+    // 2. The palette warm-up: it attaches the agent (reusing the pooled connection, now that the
+    //    failed restore un-cached it) but must NOT load — and it must not create either.
+    const palette = await fetch(`${url}/api/command`);
+    expect(palette.status).toBe(200);
+    await waitForLine(/reusing the .* connection for ses_retry_warmup/);
+    expect(askingToLoad()).toBe(1);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    const stillUnbound = (await (await fetch(`${url}/api/session/ses_retry_warmup`)).json()) as {
+      data: { acpSessionId?: string };
+    };
+    expect(stillUnbound.data.acpSessionId).toBeUndefined();
+
+    // 3. The holder goes away and the user reads the tab again. The remembered id is re-armed,
+    //    and because the warm-up left an agent attached, this is the path that used to stop
+    //    after one log line.
+    rmSync(holder, { force: true });
+    await fetch(`${url}/api/session/ses_retry_warmup/message?limit=5`).catch(() => undefined);
+    await waitForLine(/retrying the remembered session 'agent-retry-warmup'/);
+    await waitFor(async () => askingToLoad() === 2, 'the retry to ask the agent to load the remembered session');
+    await waitForLine(/history: load answered, \d+ replayed updates/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+
+    // The tab is bound to the ORIGINAL agent session, not to a new one.
+    const loaded = (await (await fetch(`${url}/api/session/ses_retry_warmup`)).json()) as {
+      data: { acpSessionId?: string; title?: string };
+    };
+    expect(loaded.data.acpSessionId).toBe('agent-retry-warmup');
+    expect(loaded.data.title).toBe('the conversation the retry wants');
+  });
+});

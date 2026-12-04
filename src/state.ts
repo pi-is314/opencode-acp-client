@@ -31,6 +31,18 @@ export interface SessionRecord {
    */
   loadFailed?: boolean;
   /**
+   * One load attempt is owed to a record whose agent is ALREADY attached.
+   *
+   * A failed restore deletes the cached agent, but a caller that may not create
+   * (`/api/command`'s palette warm-up, `/model`) attaches it again WITHOUT loading. The
+   * next `/message` read re-arms the map's remembered id, and this flag is how
+   * `ensureAgent` knows that the `wanted` id it now sees has not been loaded into the
+   * cached agent yet — without it, a cached agent on a BOUND record would be asked to
+   * load again on every call. Set by the read (one per request) and consumed by
+   * `ensureAgent` before the request, so it can never become a load loop.
+   */
+  restoreArmed?: boolean;
+  /**
    * The agent command that owns this session, when it is not the one this bridge was
    * launched with. A tab restored from a session created by `opencode acp` must be
    * reattached with THAT agent — ACP has no notion of which agent a session belongs to,
