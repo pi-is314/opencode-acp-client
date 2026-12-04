@@ -1134,8 +1134,9 @@ describe('attachments', () => {
       text: 'what is this',
       files: [{ data: PNG, mime: 'image/png', name: 'dot.png' }],
     });
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(logs.join('\n')).toMatch(/dropped unsupported prompt blocks: image/);
+    await until('the drop to be logged', () =>
+      logs.some((line) => line.includes('dropped unsupported prompt blocks: image')),
+    );
     // And the user is told WHY, naming the agent's capability (not "something failed").
     const listed = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
       data: Array<{ type: string; description?: string }>;
@@ -1836,11 +1837,17 @@ describe('the title a restored tab shows', () => {
       const secondUrl = `http://${await second.listen().then((r) => `${r.host}:${r.port}`)}`;
       // GET /api/session runs the pre-created resume path.
       await fetch(`${secondUrl}/api/session`).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 600));
 
-      const restored = (await (await fetch(`${secondUrl}/api/session/${visible}`)).json()) as {
-        data: { title?: string; acpSessionId?: string };
-      };
+      // ★ Wait for the CONDITION, not for 600 ms: the resume is asynchronous, and a fixed sleep
+      // failed under a loaded gate while passing in isolation — the same false red that cost a
+      // whole gate run before. Poll the record's own pairing instead.
+      let restored!: { data: { title?: string; acpSessionId?: string } };
+      const deadline = Date.now() + 8000;
+      for (;;) {
+        restored = (await (await fetch(`${secondUrl}/api/session/${visible}`)).json()) as typeof restored;
+        if (restored.data.acpSessionId === acpId || Date.now() > deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
       expect(restored.data.acpSessionId).toBe(acpId);
       // The REAL name — no marker (the notice in the transcript explains the empty
       // history), and not the directory.
