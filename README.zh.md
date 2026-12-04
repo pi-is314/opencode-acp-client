@@ -26,12 +26,8 @@ opencode v2 TUI ──HTTP + SSE──▶ opencode-acp-client ──ACP stdio─
 ### 第一步：先装 opencode v2
 
 本工具**不自带 TUI**，它驱动的是你自己装的 **opencode v2**（`>=2.0.0`，建议最新版）。
-**已经装了就跳过这一步**（用 `opencode --version` 确认是 v2.x）；没装则任选一种：
-
-```bash
-curl -fsSL https://opencode.ai/v2/install | bash   # 官方安装脚本
-npm install -g @opencode/cli                      # 或者用 npm（包名是 @opencode/cli）
-```
+**已经装了就跳过这一步**（用 `opencode --version` 确认是 v2.x）；没装的话去
+**<https://opencode.ai/>** 按你那台机器的平台安装即可。
 
 ### 第二步：装本工具
 

@@ -28,12 +28,8 @@ that is **not** opencode's own.
 
 This tool **does not ship the TUI**; it drives an **opencode v2** you install yourself
 (`>=2.0.0`; the latest release is recommended). **Skip this step if you already have it** (confirm
-with `opencode --version` — it must be v2.x); otherwise, any one of:
-
-```bash
-curl -fsSL https://opencode.ai/v2/install | bash   # the official install script
-npm install -g @opencode/cli                      # or npm (the package is @opencode/cli)
-```
+with `opencode --version` — it must be v2.x); otherwise install it from **<https://opencode.ai/>**,
+where every platform's instructions live.
 
 ### 2. Install this tool
 
