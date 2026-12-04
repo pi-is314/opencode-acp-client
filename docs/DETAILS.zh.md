@@ -28,7 +28,8 @@ id、目录、标题和创建它的 agent argv —— **不存消息内容，也
 - 只有 `sessionCapabilities.resume`（dsh 官方 `acp` profile 就是这样）→ ACP 的
   `session/resume` **按规范不重放历史**，tab 是空的，但保留真名，并有一条 `◈ Notice`
   说明原因。**上下文是否还在，规范不保证。**
-- 两个都没有 → 旧会话接不回来；tab 变成一个**新对话**，标题 `[new conversation] <目录名>`。
+- 两个都没有 → 旧会话接不回来；tab 保持「记得但未绑定」（标题不动，一条 `◈ Notice` 说明 agent
+  不能恢复已有会话），第一条 prompt 在那里建会话。
 
 ---
 

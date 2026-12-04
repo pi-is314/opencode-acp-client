@@ -8,6 +8,11 @@
  *   FAKE_ACP_LOAD_FAILS=1            advertise session/load, then reject it (`-32000`)
  *   FAKE_ACP_LOAD_FAILS_DETAILS="…"  …with this sentence in `error.data.details`, the way
  *                                    dsh explains a failure its `message` cannot (`Internal error`)
+ *   FAKE_ACP_LOAD_FAILS_MESSAGE="…"  …with THIS as `error.message` instead of the default
+ *                                    `session/load failed: unknown session <id>`. Use it to
+ *                                    reproduce dsh's opaque `Internal error` (a lock held by
+ *                                    another process) while keeping the failure releasable
+ *                                    through FAKE_ACP_LOAD_FAILS_FILE.
  *   FAKE_ACP_LOAD_FAILS_FILE=<path>  advertise session/load, reject it while <path> exists, and
  *                                    succeed once it is gone. A RELEASABLE lock: dsh's "one writer
  *                                    still holds it" failure is transient, and a switch read once
@@ -1613,13 +1618,17 @@ async function onMessage(msg) {
         // failure: dsh answers `message: "Internal error"` and puts the sentence that
         // explains it in `data.details`. A client that logs only `message` loses it.
         const details = process.env.FAKE_ACP_LOAD_FAILS_DETAILS
+        // dsh answers an opaque `Internal error` and puts the explanation in `details`; the
+        // default here is the other measured shape, an id the agent never had. Both must be
+        // producible because the bridge classifies them differently for the user.
+        const message =
+          process.env.FAKE_ACP_LOAD_FAILS_MESSAGE ??
+          `session/load failed: unknown session ${sessionId}`
         if (details) {
-          respondErrorWithData(msg.id, -32000, `session/load failed: unknown session ${sessionId}`, {
-            details,
-          })
+          respondErrorWithData(msg.id, -32000, message, { details })
           return
         }
-        respondError(msg.id, -32000, `session/load failed: unknown session ${sessionId}`)
+        respondError(msg.id, -32000, message)
         return
       }
       if (!CAPS.loadSession) {

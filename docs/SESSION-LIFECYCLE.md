@@ -9,7 +9,7 @@
 1. The two faces of an id and the map (including 1.2: which agent a session belongs to)
 2. The resume paths (pre-created record, reusing the shell, `-c`, adoption)
 3. `ensureAgent`'s id precedence
-4. "Newest session", the epilogue line, the three resume outcomes, where the title comes from
+4. "Newest session", the epilogue line, the resume outcomes (a failed load never creates), where the title comes from
 5. The timing traps (each one a measured failure)
 6. A resume sequence diagram
 7. Multiple tabs: prefetch, serialized loading, and each tab's own agent and model catalog
@@ -309,21 +309,30 @@ how to read it: only the in-memory accessors (`promptedSessionId` / `viewedSessi
 acceptance: `bash scripts/e2e-epilogue.sh` (real TUI + tmux + screen assertions, 4 scenarios: resume then no input, intent beats viewed, viewed only, nothing at all).
 ```
 
-### 4.2 The three resume outcomes (capability decides, the title tells the truth)
+### 4.2 The resume outcomes (capability decides; a failure never creates)
 
 `ensureAgent` only calls methods the agent **has declared** — ACP says MUST NOT for both: without
 `loadSession` no `session/load`, without `sessionCapabilities.resume` no `session/resume`.
-So a resume has exactly three outcomes, and **the title is the only explanation the user can see**
-(the client persists it into the tab layout, so the wording must match the facts — `[not resumed]` once declared a successful resume a failure):
+A restore can end four ways. ★ **A failed load never creates a session**: native
+`opencode --session <unknown-id>` keeps the id and the FIRST PROMPT materialises it
+(`packages/cli-rs/crates/cli/src/commands/default.rs:63`), and the bridge does the same. So a failed
+restore is not hidden behind a replacement conversation — the tab stays *remembered but unbound*
+(`acpSessionId` cleared) until the user types.
 
-| what the agent declares | what we do | tab title | what is on screen |
+| what happened | what we do | tab title | what is on screen |
 |---|---|---|---|
-| `loadSession` | `session/load`, the replay becomes the transcript | untouched (a title from the agent wins) | history is there |
+| `loadSession`, the load answered | `session/load`, the replay becomes the transcript | untouched (a title from the agent wins) | history is there |
 | `resume` only (dsh's plain `acp` is like this) | `session/resume`: reconnect to the same session, **no history replayed** | keep the **real name** (no marker) | empty (as the spec says), but the session area gains a `◈ Notice`: `Resumed without showing history: this agent "<agent command>" has no session/load capability` — saying plainly that "the agent cannot read the history" instead of letting people think "there is no history". ★ Whether the context is still there is **not guaranteed**: the same profile measured both (after a model switch, one remembered and one did not) — do not write either claim down as fact |
-| neither | call neither method, record "cannot resume" honestly, start a new session | `[new conversation] <directory name>` | empty, but plainly a **new conversation** |
+| the load / resume **FAILED** (id unknown, another process holds it, agent refused) | ONE attempt, no retry, and **nothing is created**: the record stays remembered but unbound (`acpSessionId` cleared, map pairing untouched) | untouched — no `[new conversation]` marker | a one-line `◈ Notice` naming the class: an id the agent never had → `this agent has no session '<id>'`; held by another process → `held by another process … try again later`; anything else quotes the agent's own message. Each ends with "sending a message starts a new conversation here" — and the first prompt then really does |
+| neither capability | call neither method (calling one would violate the spec) | untouched | a `◈ Notice`: `this agent does not support reopening an existing session`; the first prompt creates a session there |
 
-★ The marker is **idempotent**: `markTitle` strips the old marker (including the historical `[not resumed]`) before adding the new one,
-so repeated resumes never stack up as `[new conversation] [new conversation] …`.
+★ The notice is one line; the TUI draws the `◈` itself (`appendNotice`'s description), so the bridge
+never puts the glyph in the text.
+
+★ The title marker is **idempotent**: `markTitle` strips the old marker (including the historical
+`[not resumed]`) before adding a new one, so repeated restores never stack up as
+`[new conversation] [new conversation] …`. (`[new conversation]` still exists for the deliberately
+different case: `-c` resolved nothing, so the tab really is a new conversation — §4.1.)
 
 ★ The map's write rules (`rememberPairing`):
 
@@ -331,13 +340,9 @@ so repeated resumes never stack up as `[new conversation] [new conversation] …
   agent's own list)
   can only be resolved on the next `-s` thanks to this step — otherwise the id printed back to you is
   judged an "unknown session" next time.
-- on the **failure fallback** write the new session only when "this mapping did not exist anyway";
-  **existing mappings are left alone**.
-  The old session is intact on the agent's side, and the next launch retries it instead of permanently
-  repointing it at the new one.
-
-On failure (load / resume throws; the most common measured cause is **another process holding this
-session** — single writer) the current run suggests the new session, and the title already says as much.
+- **never on failure**: the pairing is left exactly as it was, so the next run can still load the real
+  conversation. The first prompt that *creates* a session is what writes a new pairing, because that
+  conversation really is the one in use.
 
 ### 4.3 Where the title comes from (who wins)
 

@@ -21,8 +21,8 @@ afterEach(async () => {
 describe('adoption of a remembered session in ANOTHER directory', () => {
   // ★ Proved first: with an agent that advertises loadSession, adoption of a remembered id whose
   // directory is NOT the bridge's launch directory DOES ask for the load. So "the default dir
-  // decides" is not the bug the owner hit; the bug is the state below (a record rescued into a new
-  // conversation keeps serving that rescue even though the map still holds the original pairing).
+  // decides" is not the bug the owner hit; that bug was a failed load's rescue (removed since —
+  // a rescue used to keep serving a new conversation under a real tab's id).
   it('still asks the agent to load it (the bridge default dir must not decide)', async () => {
     const launch = mkdtempSync(join(tmpdir(), 'oac-launch-')); dirs.push(launch);
     const home = mkdtempSync(join(tmpdir(), 'oac-home-')); dirs.push(home);

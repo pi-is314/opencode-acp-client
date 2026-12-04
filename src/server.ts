@@ -1791,43 +1791,15 @@ export class BridgeServer {
     // the conversation rendered empty. The TUI asks in the other order, which is why this never
     // showed there. Anything untrustworthy still answers 404 for a subroute, as before.
     const subrouteMayAdopt = rest === '/message';
-    // ★ A rescued record is a STAND-IN: the map still knows the conversation the client
-    // asked for, and `startFreshAfterLoad` deliberately left it pointing there. Serving
-    // the stand-in forever is the measured failure — after one failed load (the old build
-    // logged nothing), `-s <visible id>` answered a `[new conversation]` record and the log
-    // had no `asking the agent to load` at all, while the real history sat intact in the
-    // agent's store. So re-consult the map: tear the stand-in down exactly as DELETE does
-    // (minus `sessionMap.forget` — that pairing is the truth we re-adopt FROM) and fall
-    // through to the adoption path below, which loads the original agent session.
-    if (
-      record &&
-      (rest === '' || subrouteMayAdopt) &&
-      record.session.id === sessionId &&
-      !this.pendingAgents.has(record.session.id) &&
-      this.rescuedSessions.has(record.session.id)
-    ) {
-      const mapped = this.sessionMap.acpIdFor(record.session.id);
-      if (
-        mapped !== undefined &&
-        mapped !== record.acpSessionId &&
-        this.mapPairingAdoptable(record.session.id)
-      ) {
-        this.log(
-          `[bridge] re-adopting '${record.session.id}' from the map: the tab held a rescued conversation ` +
-            `(${record.acpSessionId}), the map still knows '${mapped}'`,
-        );
-        this.dropRescuedRecord(record);
-        record = undefined;
-      }
-    }
     if (!record && (rest === '' || subrouteMayAdopt)) {
       // The client remembers sessions across runs — that is where a tab for a session from
       // a previous bridge comes from — and asks for it by the id it saw. A fresh bridge
       // holds no such record, and answering 404 makes the client show "Error" and drop the
       // tab. The agent may well know that session: `session/load` is the stable method for
       // exactly this, so adopt the id and let the normal resume path do the work. If the
-      // agent does not know it either, the restore path says so loudly and starts a fresh
-      // conversation, titled `[new conversation] …` rather than pretending it is the old one.
+      // agent does not know it either, the restore path says so loudly and leaves the record
+      // UNBOUND (no new conversation is created here — the first prompt is what creates one,
+      // which is also what a native `opencode --session <unknown-id>` does).
       if (this.deletedSessions.has(sessionId)) {
         json({ error: 'session was deleted', sessionID: sessionId }, 404);
         return;
@@ -4057,7 +4029,17 @@ export class BridgeServer {
     this.promptsInFlight.add(record.session.id);
     let started: { agent: AcpClient; sessionId: string };
     try {
-      started = await this.ensureAgent(record);
+      started = await this.ensureAgent(record, { create: true });
+      // ★ THE first prompt is what creates the agent session for a record whose restore
+      // FAILED. `abandonRestore` left it remembered but unbound (`acpSessionId` cleared), so
+      // a further `ensureAgent` runs the "no acpSessionId" branch — `session/new`, the pairing
+      // written, the catalog adopted — and the turn proceeds. Two calls can be needed because
+      // this prompt may have joined the in-flight failed load (the eager `-s` startup
+      // attempt): that attempt resolves without a session by design, and only a prompt may
+      // create one. Bounded: three attempts cannot loop forever on a broken agent.
+      for (let retry = 0; retry < 2 && record.acpSessionId === undefined; retry += 1) {
+        started = await this.ensureAgent(record, { create: true });
+      }
     } catch (err) {
       this.promptsInFlight.delete(record.session.id);
       // ★ A turn that cannot BEGIN used to fail on the wire only: the request
@@ -4667,20 +4649,6 @@ export class BridgeServer {
    * the user deleted must stay gone, or deleting looks like it failed.
    */
   private readonly deletedSessions = new Set<string>();
-  /**
-   * Visible ids whose record is a failed load's STAND-IN, not the conversation asked for.
-   *
-   * `startFreshAfterLoad` writes its fresh pairing `missingOnly`, precisely so the map keeps
-   * pointing at the real session — which means the rescue also leaves the record disagreeing
-   * with the map forever. Serving that record is how the owner's restored tab stayed a
-   * `[new conversation]`: `-s <visible>` answered the rescued record from memory and the log
-   * never showed another `asking the agent to load` (measured after a service restart). The
-   * session route re-consults the map for exactly these ids (`dropRescuedRecord`).
-   *
-   * A deliberate new session is never added here: `POST /api/session` is the user saying
-   * "start over", and re-adopting there would undo it.
-   */
-  private readonly rescuedSessions = new Set<string>();
   /** Prompts accepted while a turn is running, in arrival order. */
   private readonly pendingInbox = new Map<string, InboxEntry>();
   /**
@@ -5589,22 +5557,6 @@ export class BridgeServer {
   }
 
   /**
-   * Persist a visible→agent pairing the map does not know yet.
-   *
-   * ★ Why this exists: a restore that succeeds is a FACT about the pairing, and
-   * the map is the only place it survives the process. Two cases had no entry:
-   * `-c` (the launcher synthesises a `ses_acp_…` visible id from the agent's own
-   * session list) and a resume by an agent-native id. The exit epilogue then
-   * handed the user a `-s <id>` line naming an id the map had never heard of —
-   * which now fails loudly at startup ("unknown session id") instead of silently
-   * opening a blank conversation.
-   *
-   * `missingOnly` is for the recovery path: when the map ALREADY points at the
-   * conversation the user asked for, a failed load must not move that pointer to
-   * the fresh session we started instead — the next run should try the real one
-   * again. It only fills in a pairing that did not exist at all.
-   */
-  /**
    * Record that this conversation was advanced, for `-c`'s recency ranking.
    *
    * Only a pair the map already holds can be re-stamped: without a pairing there is no
@@ -5625,11 +5577,26 @@ export class BridgeServer {
     this.sessionMap.flush();
   }
 
+  /**
+   * Persist a visible→agent pairing the map does not know yet.
+   *
+   * ★ Why this exists: a restore that succeeds is a FACT about the pairing, and
+   * the map is the only place it survives the process. Two cases had no entry:
+   * `-c` (the launcher synthesises a `ses_acp_…` visible id from the agent's own
+   * session list) and a resume by an agent-native id. The exit epilogue then
+   * handed the user a `-s <id>` line naming an id the map had never heard of —
+   * which now fails loudly at startup ("unknown session id") instead of silently
+   * opening a blank conversation.
+   *
+   * With no rescue, this is only ever called for a pairing that really was
+   * established: a successful load/resume, or the first prompt's `session/new`.
+   * A failed load leaves the map untouched on purpose, so the next run still tries
+   * the real conversation.
+   */
   private rememberPairing(
     visibleId: string,
     agentId: string,
     directory: string,
-    missingOnly: boolean,
     agent: { command: string; args: string[] } = this.agentBinding(),
     model?: { providerID: string; modelID: string; variant?: string },
   ): void {
@@ -5638,7 +5605,6 @@ export class BridgeServer {
     if (visibleId === agentId) return;
     const known = this.sessionMap.acpIdFor(visibleId);
     if (known === agentId) return;
-    if (missingOnly && known) return;
     // A fresh pairing means an agent session was just started for this client id — the
     // bridge is about to run the user's prompt on it, so this IS the conversation in use.
     this.sessionMap.rememberBoth(visibleId, agentId, directory, undefined, agent, true, undefined, model);
@@ -5692,45 +5658,6 @@ export class BridgeServer {
       this.log(`[bridge] session map: ${oldId} -> ${newId} keeps the agent pairing ${pairing}`);
     }
     this.log(`[bridge] adopted the pre-created session as ${newId} (it keeps its agent)`);
-  }
-
-  /**
-   * Whether this bridge can re-adopt the pairing the map holds for `visibleId`.
-   *
-   * The adoption path below refuses a pairing whose `agent` binding is absent (an entry
-   * written before that field existed) or belongs to another agent. Re-adopting such a
-   * pairing would drop a working rescued tab and answer the 404 the adoption path gives —
-   * measured with a map entry that had no `agent`: a 200 turned into a 404 and the client
-   * lost the tab. Trading a usable conversation for a refusal gains nothing, so the rescue
-   * stays.
-   */
-  private mapPairingAdoptable(visibleId: string): boolean {
-    const rememberedAgent = this.sessionMap.agentFor(visibleId);
-    if (rememberedAgent === undefined) return false;
-    return agentBindingKey(rememberedAgent) === agentBindingKey(this.agentBinding());
-  }
-
-  /**
-   * Drop the record a failed load's rescue left behind, keeping the map pairing.
-   *
-   * The DELETE path's teardown minus two deliberate differences:
-   *  - `sessionMap.forget` is NOT called: the pairing is the conversation we are re-adopting
-   *    from, and forgetting it would lose the only pointer to the user's history;
-   *  - the agent is unbound, not disposed. `pools` shares one connection per agent program,
-   *    so disposing it here would kill every other tab's session; `ensureAgent` finds the same
-   *    pooled client again and, because the per-session binding is gone, runs the load branch.
-   *
-   * `wiredTranslators` must go too: it is keyed by the VISIBLE id, so leaving it would make the
-   * new record reuse the old record's listener and silently drop its live updates.
-   */
-  private dropRescuedRecord(record: SessionRecord): void {
-    const sessionId = record.session.id;
-    this.agents.delete(sessionId);
-    this.translators.delete(sessionId);
-    this.wiredTranslators.delete(sessionId);
-    this.wiredTranslators.delete(`${sessionId}:child`);
-    this.rescuedSessions.delete(sessionId);
-    this.state.removeSession(sessionId);
   }
 
   /** Must match the client's mount sync: a tab switch is a mount, a prefetch is a burst. */
@@ -6004,7 +5931,20 @@ export class BridgeServer {
     return undefined;
   }
 
-  private ensureAgent(record: SessionRecord): Promise<{ agent: AcpClient; sessionId: string }> {
+  /**
+   * Bring this record's agent (and, when it has to, its ACP session) up.
+   *
+   * `options.create` is the permission to run `session/new` for a record whose restore
+   * FAILED. Such a record is deliberately left "remembered but unbound" (see
+   * `abandonRestore`), and the first prompt is the only thing allowed to materialise it —
+   * exactly what native `opencode --session <unknown-id>` does. Every other caller (a
+   * transcript read, `/api/command`'s palette warm-up, `/model`, the catalog wait) passes
+   * nothing and therefore cannot quietly bind a new conversation and hide the real one.
+   */
+  private ensureAgent(
+    record: SessionRecord,
+    options: { create?: boolean } = {},
+  ): Promise<{ agent: AcpClient; sessionId: string }> {
     // The same record's in-flight startup joins it instead of starting a second one. But
     // joining is not enough for correctness: a caller that arrives *after* `agents.set()`
     // ran inside the first attempt but *before* that attempt finished its `session/load`
@@ -6094,9 +6034,13 @@ export class BridgeServer {
         // so match on that key — works for both the launcher (which passes both
         // ids) and a direct constructor caller that passes only resumeSession.
         const resumeRecordKey = this.options.resumeVisibleSessionId ?? this.options.resumeSession;
+        // `record.loadFailed` keeps the second attempt from being a third try at the same dead
+        // id: the launcher's `resumeSession` is what the pre-created record is keyed by, so
+        // without this the first prompt would re-run the load that just failed instead of
+        // creating the conversation there.
         const wanted =
           record.acpSessionId ??
-          (resumeRecordKey !== undefined && record.session.id === resumeRecordKey
+          (!record.loadFailed && resumeRecordKey !== undefined && record.session.id === resumeRecordKey
             ? this.options.resumeSession
             : undefined);
         if (wanted) {
@@ -6121,6 +6065,35 @@ export class BridgeServer {
           // transcript was empty — and it prefixed the title with `[not resumed]`,
           // which the client then PERSISTED into its tab layout. The owner read
           // their own successfully-resumed conversation as a failed one.
+          /**
+           * Leave the tab exactly as a failed restore should: REMEMBERED BUT UNBOUND.
+           *
+           * No rescue: a failed load never creates an agent session, and the first prompt is
+           * what creates one — the same semantics native `opencode --session <unknown-id>`
+           * has (the id is kept, and the first prompt materialises it:
+           * `packages/cli-rs/crates/cli/src/commands/default.rs:63`). The old
+           * `startFreshAfterLoad` did the opposite: it bound a NEW agent session under the
+           * visible id and renamed the title, hiding the real conversation for good (four
+           * measured incidents in one day).
+           *
+           * So: clear the binding (both the internal field and the one served over HTTP),
+           * leave the map's pairing untouched (a later run can still load the real session),
+           * un-cache the agent so the next `ensureAgent` runs the "no acpSessionId" branch,
+           * and say in the transcript what failed and what typing does.
+           */
+          const abandonRestore = (notice: string): void => {
+            record.acpSessionId = undefined;
+            record.session.acpSessionId = undefined;
+            // Stops the options-level `resumeSession` from being tried again on the next
+            // call: the launcher passes it for the pre-created record, and with the binding
+            // cleared `ensureAgent` would otherwise re-run the same failed load forever.
+            record.loadFailed = true;
+            // Unbind, do NOT dispose: `pools` shares one connection per agent program, so
+            // disposing here would kill every other tab's session. The next `ensureAgent`
+            // finds the same pooled client again.
+            this.agents.delete(record.session.id);
+            this.appendNotice(record, notice);
+          };
           if (agent.capabilities.loadSession) {
             // The backend replays the transcript as `session/update`
             // notifications. Collect them into history entries rather than
@@ -6185,8 +6158,8 @@ export class BridgeServer {
             // (measured: two restored tabs came back as new conversations while the log went
             // straight from "asking the agent to load" to "new agent session", with nothing
             // naming the id or the directory). Refuse it ourselves instead of letting the
-            // agent answer something opaque — the not-resumed path below still gives the tab
-            // a working conversation.
+            // agent answer something opaque — the load failure path below leaves the tab
+            // remembered but UNBOUND, and says why in the transcript.
             //
             // Deliberately NOT applied to `/cd`'s re-load: moving a session to a new
             // directory is the whole point of that route.
@@ -6203,122 +6176,59 @@ export class BridgeServer {
             // The agent's own words. `message` is usually just "Internal error"; dsh puts the
             // sentence that explains the failure in `error.data.details`, and showing only the
             // former made this path guess "another process is holding it" for a corrupt file.
-            const loadFailureText = (err: unknown): string => {
-              const text = err instanceof Error ? err.message : String(err);
-              const details = err instanceof AcpError ? err.details : undefined;
-              return details && details !== text ? `${text} (${details})` : text;
-            };
-            /**
-             * The NOT-resumed path: start a fresh agent session under this record's visible id.
-             *
-             * Every way a load can fail to open the old conversation has to leave the tab in
-             * the same shape — a real agent session behind the id the client remembers, a
-             * title that says the old conversation was not opened, and the config/catalog a
-             * `session/new` would otherwise supply — so the recovery lives here once, in a
-             * place that cannot disagree with itself.
-             */
-            const startFreshAfterLoad = async (notice: string): Promise<void> => {
-              record.session.title = markTitle(record.session.title, wanted, '[new conversation]');
-              // ★ Say it on screen, not only in the log. This is the path a REAL dsh takes
-              // when another process still holds the session (measured: `Internal error`, then
-              // the same load succeeds after the holder exits): without a notice the user sees
-              // a blank tab named `[new conversation]` and has no way to know the AGENT refused.
-              this.appendNotice(record, notice);
-              replay.length = 0; // discard whatever half arrived
-              const fresh = await agent.newSession(directory);
-              record.acpSessionId = fresh.sessionId;
-              record.session.acpSessionId = fresh.sessionId;
-              // ★ This record is now a stand-in. `rememberPairing` below is `missingOnly`, so
-              // the map kept the REAL pairing; without this mark the bridge would serve this
-              // rescue under the visible id for the rest of its life and never ask the agent
-              // to load the conversation the user actually opened.
-              this.rescuedSessions.add(record.session.id);
-              this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-              if (agent.configOptionsFor(fresh.sessionId).length > 0) {
-                this.adoptCatalogModels();
-                this.emitModelUpdated(record);
-              }
-              await this.reconcileSessionConfig(record, agent, fresh.sessionId);
-            };
+            // (`loadFailureText` is module-level, next to `restoreFailureNotice`.)
             try {
               if (foreignDirectory !== undefined) {
                 // The load is refused BEFORE the agent is asked: a failure we already know
                 // costs no round trip, and the line names both directories so the cause needs
                 // no re-run to identify.
                 this.log(
-                  `[bridge] history: refusing to load '${wanted}' (lives in '${foreignDirectory}') into '${directory}'`,
+                  `[bridge] history: refusing to load '${wanted}' (lives in '${foreignDirectory}') into '${directory}'; ` +
+                    `no new session created — the tab stays unbound until the first prompt`,
                 );
-                await startFreshAfterLoad(
-                  `This session was recorded in ${foreignDirectory}, but this tab works in ${directory}, ` +
-                    `so loading it there was refused. A new conversation was started here — the old one is ` +
-                    `untouched in the directory it belongs to.`,
+                abandonRestore(
+                  `Cannot restore: this session was recorded in ${foreignDirectory}, but this tab works in ${directory}. ` +
+                    `Sending a message starts a new conversation here.`,
                 );
-              } else {
-                this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
-                try {
-                  await agent.loadSession(wanted, directory);
-                  this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
-                  // The response carries the session's own config options; agents that
-                  // report them only here (not as a `config_option_update` notification)
-                  // otherwise leave the record on the catalog default.
-                  const loadedOptions = agent.configOptionsFor(wanted);
-                  const loadedModel = modelFromConfigOptions(loadedOptions);
-                  this.applyLoadedModel(record, loadedModel);
-                  if (!emittedModelUpdate && loadedOptions.length > 0) {
-                    this.emitModelUpdated(record);
-                    emittedModelUpdate = true;
-                  }
-                  this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-                  await this.reconcileSessionMode(record, agent, wanted);
-                  await this.reconcileSessionVariant(record, agent, wanted);
-                } catch (firstErr) {
-                  // Measured with dsh: a load that arrives moments after the agent's
-                  // initialize — or while another process still holds the session
-                  // (backends are one-writer-per-session) — answers "Internal error",
-                  // and a moment later the same load succeeds. One delayed retry
-                  // covers both; the NOT-resumed path below stays for real failures.
-                  this.log(
-                    `[bridge] history: load of '${wanted}' failed (${loadFailureText(firstErr)}); retrying once in 2s ` +
-                      `(visible id '${record.session.id}', directory '${directory}', attempt 1/2)`,
-                  );
-                  await new Promise((resolve) => setTimeout(resolve, 2_000));
-                  try {
-                    await agent.loadSession(wanted, directory);
-                    this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);
-                    const loadedOptions = agent.configOptionsFor(wanted);
-                    const loadedModel = modelFromConfigOptions(loadedOptions);
-                    this.applyLoadedModel(record, loadedModel);
-                    if (!emittedModelUpdate && loadedOptions.length > 0) {
-                      this.emitModelUpdated(record);
-                      emittedModelUpdate = true;
-                    }
-                    this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-                    await this.reconcileSessionMode(record, agent, wanted);
-                    await this.reconcileSessionVariant(record, agent, wanted);
-                  } catch (err) {
-                    // ★ THE final failure, logged BEFORE the recovery decision below.
-                    //
-                    // This is the line the measured incident lacked: the log went straight
-                    // from "asking the agent to load '<id>'" to "new agent session …", leaving
-                    // "the agent refused", "the id was wrong" and "the workspace was locked"
-                    // indistinguishable, with no id, directory or error to tell them apart.
-                    // Both ids and the directory ride on it because any of the three can be
-                    // the one that was wrong.
-                    const reason = loadFailureText(err);
-                    const details = err instanceof AcpError ? err.details : undefined;
-                    this.log(
-                      `[bridge] history: load of '${wanted}' failed after retry: ${reason} ` +
-                        `(visible id '${record.session.id}', directory '${directory}', attempt 2/2)`,
-                    );
-                    await startFreshAfterLoad(
-                      `Agent could not load this session: ${reason}. A new conversation was started here — ` +
-                        (details
-                          ? `the conversation itself is untouched in the agent's own store.`
-                          : `the usual cause is another process still holding it (this agent allows one writer per session).`),
-                    );
-                  }
+                return;
+              }
+              this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
+              try {
+                await agent.loadSession(wanted, directory);
+                this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
+                // The response carries the session's own config options; agents that
+                // report them only here (not as a `config_option_update` notification)
+                // otherwise leave the record on the catalog default.
+                const loadedOptions = agent.configOptionsFor(wanted);
+                const loadedModel = modelFromConfigOptions(loadedOptions);
+                this.applyLoadedModel(record, loadedModel);
+                if (!emittedModelUpdate && loadedOptions.length > 0) {
+                  this.emitModelUpdated(record);
+                  emittedModelUpdate = true;
                 }
+                this.rememberPairing(record.session.id, wanted, directory, record.agent ?? this.agentBinding(), record.model);
+                await this.reconcileSessionMode(record, agent, wanted);
+                await this.reconcileSessionVariant(record, agent, wanted);
+              } catch (err) {
+                // ★ THE final failure, logged with everything needed to tell the causes apart.
+                //
+                // This is the line the measured incident lacked: the log went straight from
+                // "asking the agent to load '<id>'" to "new agent session …", leaving "the agent
+                // refused", "the id was wrong" and "the workspace was locked" indistinguishable,
+                // with no id, directory or error to tell them apart. Both ids and the directory
+                // ride on it because any of the three can be the one that was wrong.
+                //
+                // ONE attempt — no retry (owner's call: `直接失败不建`). The failure is followed
+                // by the notice and by nothing else; the tab stays unbound.
+                const reason = loadFailureText(err);
+                this.log(
+                  `[bridge] history: load of '${wanted}' failed: ${reason} ` +
+                    `(visible id '${record.session.id}', directory '${directory}'); ` +
+                    `no new session created — the tab stays unbound until the first prompt`,
+                );
+                replay.length = 0; // discard whatever half arrived
+                abandonRestore(restoreFailureNotice(reason, wanted));
+                return;
               }
             } finally {
               collecting = false;
@@ -6381,7 +6291,7 @@ export class BridgeServer {
                 `[bridge] resumed '${wanted}' without replay (session/resume carries no history); whether the ` +
                   `model still has the earlier conversation is up to the agent — measured both ways on the same profile`,
               );
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
+              this.rememberPairing(record.session.id, wanted, directory, record.agent ?? this.agentBinding(), record.model);
               await this.reconcileSessionMode(record, agent, wanted);
               await this.reconcileSessionVariant(record, agent, wanted);
               // ★ No title marker (owner's call, 2026-10-18): the notice in the transcript
@@ -6401,107 +6311,60 @@ export class BridgeServer {
                 )}" has no session/load capability`,
               );
             } catch (err) {
-              const text = err instanceof Error ? err.message : String(err);
+              const text = loadFailureText(err);
               this.log(
-                `[bridge] session/resume('${wanted}') failed: ${text}. The conversation is untouched in the agent's own ` +
-                  `store; the usual cause is another process holding it (one writer per session). Starting a NEW ` +
-                  `conversation under '${record.session.id}' so this tab is usable.`,
+                `[bridge] session/resume('${wanted}') failed: ${text} ` +
+                  `(visible id '${record.session.id}', directory '${directory}'); ` +
+                  `no new session created — the tab stays unbound until the first prompt`,
               );
-              const rememberedForFresh =
-                this.sessionMap.titleFor(record.session.id) ?? record.session.title;
-              record.session.title = markTitle(rememberedForFresh, wanted, '[new conversation]');
-              this.appendNotice(
-                record,
-                // The agent's own words are part of the notice: without them the user
-                // cannot tell a refused resume (a lock, a missing session) from a bug in
-                // this bridge. dsh answers an opaque "Internal error" when another
-                // process still holds the session — that is the agent refusing, and it
-                // should read that way.
-                `Agent resume failed: so a new conversation was started here. The agent said: ${text}`,
-              );
-              const fresh = await agent.newSession(directory);
-              record.acpSessionId = fresh.sessionId;
-              record.session.acpSessionId = fresh.sessionId;
-              this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-              if (agent.configOptionsFor(fresh.sessionId).length > 0) {
-                this.adoptCatalogModels();
-                this.emitModelUpdated(record);
-              }
-              await this.reconcileSessionConfig(record, agent, fresh.sessionId);
+              abandonRestore(restoreFailureNotice(text, wanted));
+              return { agent, sessionId: record.session.id };
             }
             void this.applyBackendTitle(record, agent);
             return { agent, sessionId: record.acpSessionId ?? wanted };
           }
           // Neither capability: this agent cannot reconnect to an existing session
           // at all, and calling either method would be a spec violation (and, for a
-          // strict agent, an error the user never sees). Say exactly that, then give
-          // them a usable conversation — the old one stays untouched in the agent's
-          // store for an agent that can open it.
+          // strict agent, an error the user never sees). Say exactly that, and leave the
+          // tab UNBOUND — the first prompt creates a conversation there, exactly as a
+          // native `opencode --session <unknown-id>` does.
           this.log(
-            `[bridge] cannot resume '${wanted}': agent advertises neither session/load nor sessionCapabilities.resume. ` +
-              `Starting a NEW conversation under '${record.session.id}'.`,
+            `[bridge] cannot resume '${wanted}': agent advertises neither session/load nor sessionCapabilities.resume ` +
+              `(visible id '${record.session.id}', directory '${directory}'); no new session created — the tab stays ` +
+              `unbound until the first prompt`,
           );
-          const rememberedForNew =
-            this.sessionMap.titleFor(record.session.id) ?? record.session.title;
-          record.session.title = markTitle(rememberedForNew, wanted, '[new conversation]');
-          this.appendNotice(
-            record,
-            'Cannot resume: this agent has no session/resume capability, so a new conversation was started here',
+          abandonRestore(
+            'Cannot restore: this agent does not support reopening an existing session. Sending a message starts a new conversation here.',
           );
-          const rescued = await agent.newSession(directory);
-          record.acpSessionId = rescued.sessionId;
-          record.session.acpSessionId = rescued.sessionId;
-          this.log(`[bridge] new agent session ${rescued.sessionId} under '${record.session.id}'`);
-          this.rememberPairing(record.session.id, rescued.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-          if (agent.configOptionsFor(rescued.sessionId).length > 0) {
-            this.adoptCatalogModels();
-            this.emitModelUpdated(record);
-          }
-          await this.reconcileSessionConfig(record, agent, rescued.sessionId);
-          return { agent, sessionId: rescued.sessionId };
+          return { agent, sessionId: record.session.id };
         }
-        const session = await agent.newSession((record.directory ?? this.options.directory));
-        record.acpSessionId = session.sessionId;
-        record.session.acpSessionId = session.sessionId;
-        const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
-        const savedSessionModel =
-          this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
-        this.sessionMap.rememberBoth(
-          record.session.id,
-          session.sessionId,
-          record.directory ?? this.options.directory,
-          // A fresh session's first prompt derives the title before this write runs, so the
-          // pairing carries it (owner's call: the restore must show the real name, not the
-          // directory). `deriveTitle` already wrote it when the pairing existed at prompt time;
-          // this is the case where it did not.
-          record.titleDerived ? record.session.title : undefined,
-          record.agent ?? this.agentBinding(),
-          false,
-          savedSessionMode,
-          savedSessionModel,
-        );
-        this.sessionMap.flush();
-        this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
-        // Attach here, not only on the first prompt: the agent announces things as it
-        // comes up — `available_commands_update` among them (dsh sends ~45 commands right
-        // after session/new) — and without a listener they were dropped, which is why
-        // GET /api/command answered an empty palette even after the agent had started.
-        // The prompt path's `?? attachTranslator` stays idempotent; the load branch above
-        // keeps its own replay collector and is deliberately not doubled.
-        this.attachTranslator(record, agent);
-        if (agent.configOptionsFor(session.sessionId).length > 0) {
-          this.adoptCatalogModels();
-          this.emitModelUpdated(record);
+        // ★ A failed restore leaves the record "remembered but unbound", and starting a
+        // session for it from any caller other than the prompt is exactly the rescue this
+        // design removed: it would bind a new conversation under the visible id and hide the
+        // real one. Only the prompt path (`create: true`) may create here.
+        if (record.loadFailed && options.create !== true) {
+          return { agent, sessionId: record.acpSessionId ?? record.session.id };
         }
-        await this.reconcileSessionConfig(record, agent, session.sessionId);
+        return { agent, sessionId: await this.createAgentSession(record, agent) };
         });
+      }
+      // ★ The agent can already be attached while the record is still unbound: a caller that
+      // was not allowed to create a session (`/api/command`'s palette warm-up, `/model`) ran
+      // `ensureAgent` after a failed restore, so `existing` is cached but no ACP session was
+      // made. The first prompt is what fills that gap — without this guard the prompt would
+      // receive the visible id as its ACP session id and fail on a session the agent never had.
+      if (existing && record.acpSessionId === undefined && options.create === true) {
+        return { agent: existing, sessionId: await this.createAgentSession(record, existing) };
       }
       return { agent: existing, sessionId: record.acpSessionId ?? record.session.id };
     })();
-    this.pendingAgents.set(record.session.id, attempt);
-    void attempt
-      .catch(() => {
+    // ★ The tracked promise clears `pendingAgents` BEFORE it settles for its callers, so a
+    // caller that awaits it and then re-enters `ensureAgent` (the prompt path does, for a
+    // failed restore that left the record unbound) starts a FRESH attempt instead of joining
+    // the one that just finished. `finally` on the derived promise is what guarantees that
+    // order: the caller's continuation runs after it.
+    const tracked = attempt
+      .catch((err: unknown) => {
         // Drop the half-built client. It was cached before `initialize()` /
         // `resumeSession()` had succeeded, and the retry path returns any cached
         // agent as if it were established - so leaving it here turned every
@@ -6509,9 +6372,57 @@ export class BridgeServer {
         // full `waitForCatalog` deadline (30s) with a single error line at the
         // start and nothing after it.
         this.agents.delete(record.session.id);
+        throw err;
       })
       .finally(() => this.pendingAgents.delete(record.session.id));
-    return attempt;
+    this.pendingAgents.set(record.session.id, tracked);
+    return tracked;
+  }
+
+  /**
+   * Create the ACP session behind a record that has none, and make it the one in use.
+   *
+   * Shared by `ensureAgent`'s "no acpSessionId" branch and by its late guard: an agent can
+   * already be attached while the record is still unbound (a non-creating caller started it
+   * after a failed restore), and the FIRST PROMPT is what creates the session — native
+   * `opencode --session <unknown-id>` semantics.
+   */
+  private async createAgentSession(record: SessionRecord, agent: AcpClient): Promise<string> {
+    const session = await agent.newSession((record.directory ?? this.options.directory));
+    record.acpSessionId = session.sessionId;
+    record.session.acpSessionId = session.sessionId;
+    const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
+    const savedSessionModel =
+      this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
+    this.sessionMap.rememberBoth(
+      record.session.id,
+      session.sessionId,
+      record.directory ?? this.options.directory,
+      // A fresh session's first prompt derives the title before this write runs, so the
+      // pairing carries it (owner's call: the restore must show the real name, not the
+      // directory). `deriveTitle` already wrote it when the pairing existed at prompt time;
+      // this is the case where it did not.
+      record.titleDerived ? record.session.title : undefined,
+      record.agent ?? this.agentBinding(),
+      false,
+      savedSessionMode,
+      savedSessionModel,
+    );
+    this.sessionMap.flush();
+    this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
+    // Attach here, not only on the first prompt: the agent announces things as it
+    // comes up — `available_commands_update` among them (dsh sends ~45 commands right
+    // after session/new) — and without a listener they were dropped, which is why
+    // GET /api/command answered an empty palette even after the agent had started.
+    // The prompt path's `?? attachTranslator` stays idempotent; the load branch above
+    // keeps its own replay collector and is deliberately not doubled.
+    this.attachTranslator(record, agent);
+    if (agent.configOptionsFor(session.sessionId).length > 0) {
+      this.adoptCatalogModels();
+      this.emitModelUpdated(record);
+    }
+    await this.reconcileSessionConfig(record, agent, session.sessionId);
+    return session.sessionId;
   }
 
   /**
@@ -6933,6 +6844,58 @@ export function stripTitleMarkers(current: string | undefined): string {
 export function markTitle(current: string | undefined, fallback: string, marker: string): string {
   const base = stripTitleMarkers(current ?? fallback);
   return `${marker} ${base || fallback}`;
+}
+
+/**
+ * The agent's own words for a failed load/resume.
+ *
+ * `message` is usually just "Internal error"; dsh puts the sentence that explains the failure
+ * in `error.data.details`, and a log or notice that shows only the former cannot tell a lock
+ * from a corrupt store.
+ */
+export function loadFailureText(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  const details = err instanceof AcpError ? err.details : undefined;
+  return details && details !== text ? `${text} (${details})` : text;
+}
+
+/**
+ * The transcript line a failed restore leaves behind.
+ *
+ * With no rescue, the record stays unbound and the first prompt is what creates a session —
+ * so the notice has to say BOTH what the agent did and what typing does. The class is decided
+ * from the agent's own words, and the two interpretations are the ones measured on a real
+ * agent: `unknown session <id>` when the id was never the agent's, and `Internal error` while
+ * another process holds the session (backends are one-writer-per-session).
+ *
+ * Deliberately ONE line and no `◈`: the client draws the `◈ Notice` row itself from the
+ * description (see `appendNotice`), so adding the glyph here would render it twice.
+ */
+export function restoreFailureNotice(reason: string, wanted: string): string {
+  const text = reason.toLowerCase();
+  if (
+    text.includes('unknown session') ||
+    text.includes('session not found') ||
+    text.includes('no such session')
+  ) {
+    return `Cannot restore: this agent has no session '${wanted}'. Sending a message starts a new conversation here.`;
+  }
+  if (
+    text.includes('internal error') ||
+    text.includes('already') ||
+    text.includes('busy') ||
+    text.includes('lock') ||
+    text.includes('another')
+  ) {
+    return (
+      `Cannot restore: the session is held by another process (the agent said: ${reason}). ` +
+      `Try again later — sending a message starts a new conversation here.`
+    );
+  }
+  return (
+    `Cannot restore: the agent refused to load this session (it said: ${reason}). ` +
+    `Sending a message starts a new conversation here.`
+  );
 }
 
 function titleFrom(body: unknown): string | undefined {

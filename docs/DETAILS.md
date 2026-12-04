@@ -31,8 +31,9 @@ It depends on which capability the agent announces — the tab title tells you w
   `session/resume` **does not replay history by spec**, so the tab is empty, but it keeps the
   real name and carries a `◈ Notice` explaining why. **Whether the context survived is not
   guaranteed by the spec.**
-- Neither → the old session cannot be reattached; the tab becomes a **new conversation** titled
-  `[new conversation] <directory name>`.
+- Neither → the old session cannot be reattached; the tab stays **remembered but unbound** (title
+  untouched, a `◈ Notice` says the agent cannot reopen a session), and the first prompt creates a
+  conversation there.
 
 ---
 

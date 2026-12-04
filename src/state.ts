@@ -20,6 +20,17 @@ export interface SessionRecord {
   /** ACP side id, once `session/new` answered. */
   acpSessionId?: string;
   /**
+   * A restore was attempted for this record and the agent refused it (unknown id, held by
+   * another process, no load/resume capability).
+   *
+   * With no rescue, the record stays "remembered but unbound": `acpSessionId` is cleared and
+   * the FIRST PROMPT creates the agent session — native `opencode --session <unknown-id>`
+   * semantics. This flag stops the next `ensureAgent` from re-running the same failed load
+   * (`resumeSession` is what the pre-created record is keyed by, so it would otherwise be
+   * picked up again), sending it straight to the "no acpSessionId" branch.
+   */
+  loadFailed?: boolean;
+  /**
    * The agent command that owns this session, when it is not the one this bridge was
    * launched with. A tab restored from a session created by `opencode acp` must be
    * reattached with THAT agent — ACP has no notion of which agent a session belongs to,

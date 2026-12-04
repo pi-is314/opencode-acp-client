@@ -243,6 +243,34 @@ async function until(what: string, check: () => boolean, ms = 8000): Promise<voi
   }
 }
 
+/**
+ * A failed restore's contract: the tab survives, it is REMEMBERED BUT UNBOUND (`acpSessionId`
+ * cleared, title untouched — no `[new conversation]`), and the transcript says why.
+ *
+ * There is no rescue any more: a failed load never creates an agent session (native
+ * `opencode --session <unknown-id>` semantics — the id is kept and the first prompt
+ * materialises it), so nothing may be bound here and nothing may be renamed.
+ */
+async function expectUnboundRestore(
+  url: string,
+  session: string,
+  expectedNotice: string | RegExp,
+): Promise<void> {
+  const info = (await (await fetch(`${url}/api/session/${session}`)).json()) as {
+    data: { id: string; title?: string; acpSessionId?: string };
+  };
+  expect(info.data.id).toBe(session);
+  expect(info.data.acpSessionId).toBeUndefined();
+  expect(info.data.title ?? '').not.toMatch(/\[new conversation\]/);
+  // A `system` notice is what the TUI renders as `◈ …`; without it the tab is a silent blank.
+  const listed = (await (
+    await fetch(`${url}/api/session/${session}/message`)
+  ).json()) as { data: Array<{ type: string; description?: string }> };
+  const notice = listed.data.find((message) => message.type === 'system');
+  if (typeof expectedNotice === 'string') expect(notice?.description).toBe(expectedNotice);
+  else expect(notice?.description ?? '').toMatch(expectedNotice);
+}
+
 describe('a tool call whose ACP id looks like a content part', () => {
   it('gets the bridge\'s own row id, so classification never depends on id shape', async () => {
     // The official suite proves the client classifies a live tool row from the *event* and not
@@ -1194,11 +1222,13 @@ describe('resuming with whichever id you copied', () => {
 });
 
 describe('resuming on an agent that advertises neither load nor resume', () => {
-  it('says exactly that, instead of calling a method the agent never advertised', async () => {
+  it('leaves the tab unbound with a notice, and the first prompt creates the session', async () => {
     // ACP forbids `session/resume` without `sessionCapabilities.resume` and
     // `session/load` without `loadSession`. We used to call resume regardless; a
     // strict agent answered method-not-found, the rejection escaped the session
     // startup, and the user got a session that did not exist with no explanation.
+    // Then a later revision rescued the tab with a NEW session — which hid the real
+    // conversation. Now: say what the agent cannot do, keep the tab, create nothing.
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -1218,42 +1248,35 @@ describe('resuming on an agent that advertises neither load nor resume', () => {
       () => logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
       20_000,
     );
-    // ★ Wait for the line that is printed AFTER the rewrite, not the "cannot resume" one.
-    //
-    // Measured: the refusal line is logged BEFORE `await agent.newSession()` and before
-    // `record.acpSessionId` is rewritten to the rescued id, so a GET right after it races the
-    // rescue and can still see the dead id. Alone the race never lost (430 ms); under the full
-    // suite's parallelism it lost twice in a row (17-65 load avg). The "new agent session" line
-    // below is emitted only once the rewrite has happened, so waiting for it is deterministic.
-    await until(
-      "the rescued session id in the bridge log",
-      () => logs.some((line) => /\[bridge\] new agent session .* under 'a-session-this-agent-never-had'/.test(line)),
-      20_000,
-    );
 
     const log = logs.join('\n');
     expect(log).toMatch(/cannot resume 'a-session-this-agent-never-had'/);
     expect(log).toMatch(/neither session\/load nor sessionCapabilities\.resume/);
+    expect(log).toMatch(/no new session created/);
     // And no forbidden call went out: the fake agent answers -32601 to both, which
     // would show up as a failed request.
     expect(log).not.toMatch(/session\/resume\('a-session-this-agent-never-had'\) failed/);
-    // The tab is honest about what it holds, and it holds something usable.
-    const info = (await (
-      await fetch(`${url}/api/session/a-session-this-agent-never-had`)
-    ).json()) as { data: { title?: string; acpSessionId?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('a-session-this-agent-never-had');
+    // No rescue: nothing was created behind the tab.
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
 
-    // And the transcript says why the old conversation is not here (a `system` notice,
-    // rendered by the TUI as `◈ …`), rather than leaving an unexplained blank tab.
-    const listed = (await (
-      await fetch(`${url}/api/session/a-session-this-agent-never-had/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toBe(
-      'Cannot resume: this agent has no session/resume capability, so a new conversation was started here',
+    await expectUnboundRestore(
+      url,
+      'a-session-this-agent-never-had',
+      'Cannot restore: this agent does not support reopening an existing session. ' +
+        'Sending a message starts a new conversation here.',
     );
+
+    // ★ The first prompt is what materialises the session, and the turn works. The title is
+    // whatever it was (the directory name here); creation does not rename it.
+    await runTurn(url, 'a-session-this-agent-never-had', 'hello after restore');
+    const after = (await (
+      await fetch(`${url}/api/session/a-session-this-agent-never-had`)
+    ).json()) as { data: { id: string; acpSessionId?: string; title?: string } };
+    expect(after.data.id).toBe('a-session-this-agent-never-had');
+    expect(after.data.acpSessionId).toBeTruthy();
+    expect(after.data.acpSessionId).not.toBe('a-session-this-agent-never-had');
+    const replies = await messages(url, 'a-session-this-agent-never-had');
+    expect(JSON.stringify(replies)).toContain('you said: hello after restore');
   });
 });
 
@@ -1831,11 +1854,11 @@ describe('the title a restored tab shows', () => {
 });
 
 describe('a restore whose load is refused', () => {
-  it('quotes the agent and names the usual cause (another writer holding it)', async () => {
-    // Measured with dsh: `session/load` answers "Internal error" while another
-    // process still holds the session, then succeeds once it exits. The tab falls
-    // back to a new conversation; the notice must make it obvious that the AGENT
-    // refused, and that a lock is the usual reason.
+  it('keeps the tab unbound, quotes the agent, and creates nothing', async () => {
+    // Measured with dsh: `session/load` answers "Internal error" while another process still
+    // holds the session, then succeeds once it exits. A failed load must NOT trade the real
+    // conversation for a fresh one: the record stays remembered but unbound, the transcript
+    // says which failure class this is, and the first prompt is what creates a session.
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -1849,21 +1872,26 @@ describe('a restore whose load is refused', () => {
     const { host, port } = await server.listen();
     const url = `http://${host}:${port}`;
     await fetch(`${url}/api/session`).catch(() => undefined);
-    // The failed load retries once after 2s; wait past that.
-    await new Promise((resolve) => setTimeout(resolve, 3200));
+    // NO fixed sleep: the old test waited 3.2 s for a 2 s retry that no longer exists.
+    await until(
+      "the failed load to be logged",
+      () => logs.some((line) => line.includes("history: load of 'held-by-another-process' failed:")),
+      20_000,
+    );
 
-    const info = (await (
-      await fetch(`${url}/api/session/held-by-another-process`)
-    ).json()) as { data: { title?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
+    const log = logs.join('\n');
+    expect(log).toMatch(/history: load of 'held-by-another-process' failed:/);
+    expect(log).toMatch(/no new session created/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
 
-    const listed = (await (
-      await fetch(`${url}/api/session/held-by-another-process/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toMatch(/^Agent could not load this session: /);
-    expect(notice?.description).toMatch(/session\/load failed/);
-    expect(notice?.description).toMatch(/one writer per session/);
+    await expectUnboundRestore(
+      url,
+      'held-by-another-process',
+      // The fixture answers `unknown session <id>` — the id was never the agent's, so the
+      // notice says exactly that instead of guessing at a lock.
+      "Cannot restore: this agent has no session 'held-by-another-process'. " +
+        'Sending a message starts a new conversation here.',
+    );
   });
 });
 
@@ -1898,10 +1926,10 @@ describe('a `-c` with nothing to continue', () => {
 });
 
 describe('a restore whose resume is refused', () => {
-  it('opens a new conversation and says so in the transcript', async () => {
+  it('does not create a conversation to cover the refusal', async () => {
     // The other failure shape: the agent advertises `resume`, the call still fails (the
-    // usual real cause is another process holding the session). The tab is usable but it
-    // is a NEW conversation, and the notice must say that instead of leaving a blank.
+    // usual real cause is another process holding the session). There is no rescue: the tab
+    // stays unbound and the notice explains the class of failure.
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -1915,24 +1943,19 @@ describe('a restore whose resume is refused', () => {
     const { host, port } = await server.listen();
     const url = `http://${host}:${port}`;
     await fetch(`${url}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await until(
+      "the refused resume to be logged",
+      () => logs.some((line) => line.includes("session/resume('held-by-another-process') failed:")),
+      20_000,
+    );
 
-    const info = (await (
-      await fetch(`${url}/api/session/held-by-another-process`)
-    ).json()) as { data: { title?: string; acpSessionId?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    // It really is a different agent session — the old one stayed untouched.
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('held-by-another-process');
-
-    const listed = (await (
-      await fetch(`${url}/api/session/held-by-another-process/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toMatch(/^Agent resume failed: so a new conversation was started here\. The agent said: /);
-    // The agent's own error must be quoted: that is what makes it read as "the agent
-    // refused" rather than "the bridge is broken".
-    expect(notice?.description).toMatch(/session\/resume failed/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    await expectUnboundRestore(
+      url,
+      'held-by-another-process',
+      "Cannot restore: this agent has no session 'held-by-another-process'. " +
+        'Sending a message starts a new conversation here.',
+    );
   });
 });
 
@@ -2031,7 +2054,7 @@ describe('a restore that succeeds teaches the session map', () => {
 });
 
 describe('an agent that promises a resume and then fails it', () => {
-  it('recovers with a working session, without pretending it was the old one', async () => {
+  it('leaves the tab unbound until the first prompt creates a working session', async () => {
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -2043,23 +2066,39 @@ describe('an agent that promises a resume and then fails it', () => {
     });
     servers.push(server);
     const { host, port } = await server.listen();
-    await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    const url = `http://${host}:${port}`;
+    await fetch(`${url}/api/session`).catch(() => undefined);
+    await until(
+      "the refused resume to be logged",
+      () => logs.some((line) => line.includes("session/resume('resume-promised-but-broken') failed:")),
+      20_000,
+    );
 
-    expect(logs.join('\n')).toMatch(/session\/resume\('resume-promised-but-broken'\) failed/);
-    const info = (await (
-      await fetch(`http://${host}:${port}/api/session/resume-promised-but-broken`)
-    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
-    expect(info.data.id).toBe('resume-promised-but-broken');
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('resume-promised-but-broken');
+    // The tab survives under the id the client asked for, but it is NOT a new conversation
+    // wearing the old name: nothing was created and the title was not rewritten.
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    await expectUnboundRestore(
+      url,
+      'resume-promised-but-broken',
+      "Cannot restore: this agent has no session 'resume-promised-but-broken'. " +
+        'Sending a message starts a new conversation here.',
+    );
+
+    // ★ The first prompt creates it — that is the whole contract — and the turn works.
+    await runTurn(url, 'resume-promised-but-broken', 'continue after a broken resume');
+    const after = (await (
+      await fetch(`${url}/api/session/resume-promised-but-broken`)
+    ).json()) as { data: { id: string; acpSessionId?: string } };
+    expect(after.data.id).toBe('resume-promised-but-broken');
+    expect(after.data.acpSessionId).toBeTruthy();
+    expect(after.data.acpSessionId).not.toBe('resume-promised-but-broken');
+    const replies = await messages(url, 'resume-promised-but-broken');
+    expect(JSON.stringify(replies)).toContain('you said: continue after a broken resume');
   });
 });
 
-
 describe('an agent that promises a load and then fails it', () => {
-  it('recovers with a working session, and says it did not resume', async () => {
+  it('leaves the tab unbound until the first prompt creates a working session', async () => {
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -2075,20 +2114,33 @@ describe('an agent that promises a load and then fails it', () => {
     // `GET /api/session` is the route that calls `ensureSession()`, and that is what
     // runs the resume path in server mode. A `POST` create does not, which is why an
     // earlier version of this test saw no `[bridge]` line at all.
-    await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const url = `http://${host}:${port}`;
+    await fetch(`${url}/api/session`).catch(() => undefined);
+    await until(
+      "the failed load to be logged",
+      () => logs.some((line) => line.includes("history: load of 'promised-but-broken' failed:")),
+      20_000,
+    );
+    expect(logs.some((line) => line.includes('failed after retry'))).toBe(false);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
 
-    expect(logs.join('\n')).toMatch(/history: load of 'promised-but-broken' failed after retry:/);
-    // And the point of catching it: the session comes up under that id, marked, with
-    // a real agent session behind it. Before the catch there was no session at all.
-    // The marker says NEW CONVERSATION — the old one was not opened, and claiming
-    // "not resumed" made the user think their context was gone when it was intact.
-    const info = (await (
-      await fetch(`http://${host}:${port}/api/session/promised-but-broken`)
-    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
-    expect(info.data.id).toBe('promised-but-broken');
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
+    await expectUnboundRestore(
+      url,
+      'promised-but-broken',
+      "Cannot restore: this agent has no session 'promised-but-broken'. " +
+        'Sending a message starts a new conversation here.',
+    );
+
+    // Before the rescue removal there was no working session at all; now there is one, and it
+    // is created by the first prompt rather than by the failed load.
+    await runTurn(url, 'promised-but-broken', 'first prompt after a failed load');
+    const after = (await (await fetch(`${url}/api/session/promised-but-broken`)).json()) as {
+      data: { id: string; acpSessionId?: string };
+    };
+    expect(after.data.id).toBe('promised-but-broken');
+    expect(after.data.acpSessionId).toBeTruthy();
+    const replies = await messages(url, 'promised-but-broken');
+    expect(JSON.stringify(replies)).toContain('you said: first prompt after a failed load');
   });
 });
 

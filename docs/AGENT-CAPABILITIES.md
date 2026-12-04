@@ -5,7 +5,7 @@
 > This page records **measured agent capabilities** and the **user-visible consequences** they
 > have in this project. The general degradation rules are in [ACP-COMPAT.md](ACP-COMPAT.md); the
 > protocol method list is in [ACP-MATRIX.md](ACP-MATRIX.md); the session machinery (two ids,
-> three resume paths) is in [SESSION-LIFECYCLE.md](SESSION-LIFECYCLE.md).
+> resume paths, and the "a failed load never creates" rule) is in [SESSION-LIFECYCLE.md](SESSION-LIFECYCLE.md).
 
 ## 0. How to read it (evidence levels)
 
