@@ -2572,38 +2572,30 @@ export class BridgeServer {
           await this.withMutedConfigUpdates(record.session.id, () =>
             this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant),
           );
-          const afterApply = record.session.model;
-          const changed =
-            afterApply?.providerID !== providerID ||
-            afterApply?.id !== modelID ||
-            normalizeVariant(afterApply?.variant) !== nextVariant;
-          this.setSessionModel(record, nextModel);
-          record.pendingVariant = undefined;
-          if (changed) this.emitModelSelected(record, nextModel, afterApply ?? previousSessionModel);
-          noContent();
-          return;
+        } else {
+          // Send back the value the agent itself advertises, rather than a format we
+          // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
+          // publishes `provider/model`, and writing the wrong one is an error from the
+          // agent — "Invalid params: model value must be a \"provider/model\" string" —
+          // which the desktop shows as "request failed / unknown error" and leaves the
+          // session on the old model (with the picker claiming the new one).
+          const sessionOptions = agent.configOptionsFor(record.acpSessionId);
+          const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
+          const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
+          await this.withMutedConfigUpdates(record.session.id, async () => {
+            await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
+            await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+          });
+          this.log(`[bridge] model -> ${providerID}/${modelID}`);
         }
-        // Send back the value the agent itself advertises, rather than a format we
-        // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
-        // publishes `provider/model`, and writing the wrong one is an error from the
-        // agent — "Invalid params: model value must be a \"provider/model\" string" —
-        // which the desktop shows as "request failed / unknown error" and leaves the
-        // session on the old model (with the picker claiming the new one).
-        const sessionOptions = agent.configOptionsFor(record.acpSessionId);
-        const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
-        const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
-        await this.withMutedConfigUpdates(record.session.id, async () => {
-          await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
-          await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
-        });
         const afterSwitch = record.session.model;
         const switchChanged =
           afterSwitch?.providerID !== providerID ||
           afterSwitch?.id !== modelID ||
           normalizeVariant(afterSwitch?.variant) !== nextVariant;
         this.setSessionModel(record, nextModel);
+        record.pendingModel = undefined;
         record.pendingVariant = undefined;
-        this.log(`[bridge] model -> ${providerID}/${modelID}`);
         if (switchChanged) this.emitModelSelected(record, nextModel, afterSwitch ?? previousSessionModel);
       } catch (err) {
         // ★ Do not answer 204 when the agent refused the switch. It used to: the TUI then
@@ -6155,9 +6147,11 @@ export class BridgeServer {
           type: 'string',
           title: 'Confirm model change',
           description: `Switching mode ${prevModeLabel} → ${nextModeLabel} also changed the model from ${prevModelLabel} to ${nextModelLabel}.`,
+          // Omit `default`: OpenCode's FormPrompt still focuses row 0 (`continue`) when
+          // `default` is undefined, while setting `default` pins a static `✓` on row 1
+          // even if mouse hover or arrow keys move active focus to row 2 (`Abort`).
           required: true,
           custom: false,
-          default: 'continue',
           options: [
             {
               value: 'continue',
@@ -6178,8 +6172,14 @@ export class BridgeServer {
       form,
       `[bridge] confirm mode+model switch -> form ${form.id} (${prevMode}/${prevModel.modelID} -> ${nextMode}/${nextModel.modelID})`,
     );
+    const decision = outcome.content?.['decision'];
+    this.log(
+      decision !== undefined
+        ? `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action}, decision=${String(decision)})`
+        : `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action})`,
+    );
 
-    return outcome.action === 'accept' && outcome.content?.['decision'] === 'continue';
+    return outcome.action === 'accept' && decision === 'continue';
   }
 
   private enqueueFormPrompt(form: FormInfo, logLine: string): Promise<ElicitationResponse> {
