@@ -64,6 +64,20 @@ macOS 上还跑过若干中间版本（v2.2.7 等），逐条记在上面的版�
 **PowerShell 7.4**（`pwsh`）的启动方式。Windows 在 `windows-latest` 上跑 typecheck
 与单测，TUI 未实测（见 [Windows](#windows) 一节）。
 
+## v2.4.1 → v2.4.4：协议面动了什么，我们怎么处理
+
+通过 diff 上游的 protocol / schema / client 三个包得出。没有任何一条破坏了我们；写下来是为了下一个人不必再推一遍。
+
+**新增 20 个 HTTP 端点，全部在 `/api/experimental/` 下**：`blob.*`（list/create/get/content/update/remove，其中 `blob.get` 的 `:id` 改名为 `:blobID`）、`push.*` 一整套（设备、按会话提醒、"暂停全部通知"）、`machine.*`（列出/添加/移除/远端自更新）、`space.*`（write/sync/subscribe/unsubscribe/reset）、`experimental.flag.get`、`skill.file`。**TUI 与客户端的 solid store 一个都没引用**（grep 为 0），它们服务于 opencode 自己的新功能（手机推送、共享空间、blob 去重、多机管理），因此**刻意不实现**。我们对未知路由回形状正确的空 envelope，误调用也不会让客户端崩。
+
+**客户端新增处理的唯一事件是 `location.shutdown`**（ephemeral、空 payload，服务优雅关闭时广播）。我们不发它：客户端会把"停止"看成流关闭并重连。这是 UX 差异而非兼容性破裂。
+
+**`session.synthetic` 是真实事件**，现在会在 `session/load` 较慢或排队时发出（store 的 `message.sync` 替换规则见 [docs/WEB-UI.zh.md](WEB-UI.zh.md)）。
+
+**`session.revert.stage` / `session.revert.commit`**（"模型回答前中断后可撤销"）在 ACP 里**没有对应方法**，所以 `/undo` 继续走既有的 unsupported-verb 路径失败，而不是假装成功。
+
+**`Form.Info.metadata.kind` 是硬要求**：web UI 的请求树只接受 `question`、`websearch.provider` 或 `mcp-elicitation`（`session-request-tree.ts`），不带 `kind: 'mcp-elicitation'` 的表单会被 store 收到却永远不显示。我们现在会带上。
+
 ## 怎么验一个版本
 
 ```bash

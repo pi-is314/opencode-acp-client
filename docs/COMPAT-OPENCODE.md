@@ -71,6 +71,36 @@ On Debian the unit suite also passes when launched from **PowerShell 7.4** (`pws
 Windows runs typecheck and the unit suite on `windows-latest`; its TUI is not
 measured (see [Windows](#windows)).
 
+## v2.4.1 → v2.4.4: what moved on the surface, and what we do about it
+
+Measured by diffing the upstream protocol/schema/client packages between the two tags. Nothing here
+broke us; the list exists so the next reader does not have to re-derive it.
+
+**Twenty new HTTP endpoints, all under `/api/experimental/`.** `blob.*` (list/create/get/content/
+update/remove — `blob.get` was also renamed from `:id` to `:blobID`), the `push.*` group (devices,
+per-session bells, "pause all notifications"), `machine.*` (list/add/remove/update — a remote
+machine's self-update), `space.*` (write/sync/subscribe/unsubscribe/reset), `experimental.flag.get`
+and `skill.file`. **The TUI and the client's solid store reference none of them** (checked by grep:
+zero hits), so they are features of opencode's own new surfaces (phone push, shared spaces, blob
+dedup, multi-machine management) and are deliberately **not implemented** here. Our unknown-route
+answer is a well-shaped empty envelope, so an accidental call cannot crash a client.
+
+**One new event the client handles: `location.shutdown`** (`packages/schema/src/location-event.ts` —
+an ephemeral event with an empty schema, broadcast when a server shuts down gracefully). We do not
+emit it: a client on our bridge notices a stop as a closed stream and reconnects. That is a UX
+difference, not a break — worth emitting if a "server stopped" state ever matters.
+
+**`session.synthetic` is real** and now emitted for a slow/queued `session/load` (see
+[docs/WEB-UI.md](WEB-UI.md) for the store's `message.sync` replacement rule).
+
+**`session.revert.stage` / `session.revert.commit`** (the "undo when interrupting before the model
+answers" gesture) have **no ACP counterpart** — ACP has no revert/undo method — so `/undo` keeps
+failing through the declared unsupported-verb path rather than pretending.
+
+**`Form.Info.metadata.kind`** is load-bearing for the web UI: its request tree only accepts
+`question`, `websearch.provider` or `mcp-elicitation` (`session-request-tree.ts`), so an elicitation
+form without `kind: 'mcp-elicitation'` is received by the store and never shown. We emit it now.
+
 ## Verifying a version
 
 ```bash
