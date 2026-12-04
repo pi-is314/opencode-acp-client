@@ -2380,8 +2380,14 @@ export class BridgeServer {
       // the slot (`loadTranscriptWithPriority` returns) and `loadTranscript` claiming it
       // awaits.
       // (the check itself lives on the class now — the loading-notice scheduler needs it too)
-      const isSessionReady = () => this.isSessionReady(record.session.id);
-      if (record.acpSessionId && !isSessionReady()) {
+      // ★ "Ready" must mean BOUND. An agent can be attached while the record has no agent session
+      // (a failed restore unbinds it and leaves the agent cached so the first prompt can create in
+      // it), and treating that as ready made `/message` serve an empty transcript forever — the
+      // retry on the next read never ran. Unbound always means "attempt the load again".
+      const isSessionReady = () => this.isSessionReady(record.session.id) && record.acpSessionId !== undefined;
+      // ★ Not `record.acpSessionId && …`: an unbound record (a failed restore) is exactly the
+      // case that must try again on the next read. `isSessionReady` already requires a binding.
+      if (!isSessionReady()) {
         // ★ Serialize transcript loads (single-flight), never answer 200 [] while
         // another tab is loading.
         //
@@ -5835,6 +5841,19 @@ export class BridgeServer {
    */
   private async loadTranscript(record: SessionRecord): Promise<void> {
     const load = (async () => {
+      // ★ "Try again later" has to mean something. A failed restore leaves the record remembered
+      // but unbound, and the map still knows which agent session it is; that a load failed a
+      // minute ago (another writer holding it, which is how dsh answers) says nothing about now.
+      // So each NEW read of the tab re-arms exactly ONE attempt from the map — never a create,
+      // and never a retry storm inside a single request (the flag still stops that).
+      if (record.acpSessionId === undefined && record.loadFailed) {
+        const remembered = this.sessionMap.acpIdFor(record.session.id);
+        if (remembered) {
+          record.loadFailed = false;
+          record.acpSessionId = remembered;
+          this.log(`[bridge] retrying the remembered session '${remembered}' for '${record.session.id}' on this request`);
+        }
+      }
       try {
         await this.ensureAgent(record);
       } catch (err) {

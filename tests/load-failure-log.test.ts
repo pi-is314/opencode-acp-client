@@ -376,3 +376,62 @@ describe('a remembered id that belongs to another directory', () => {
     expect(info.data.title).not.toMatch(/^\[new conversation\] /);
   });
 });
+
+describe('an unbound tab is retried, not abandoned', () => {
+  // ★ "Try again later" has to be true. A failed restore clears the binding, and the map still
+  // knows the conversation, so the NEXT read of that tab must attempt it again — one attempt,
+  // never a create. Without this the tab stayed unbound for the life of the process, turning a
+  // transient "held by another writer" into a permanently blank conversation.
+  it('retries the remembered id on the next read, and loads it once the holder is gone', async () => {
+    const mapPath = useTempMap();
+    const holder = join(tempDir('oac-lock-'), 'held.lock');
+    writeFileSync(holder, 'held');
+    const dir = tempDir('oac-tab-');
+    writeFileSync(
+      mapPath,
+      JSON.stringify({
+        ses_held: {
+          acpSessionId: 'agent-held',
+          directory: dir,
+          title: 'the conversation we want',
+          agent: { command: process.execPath, args: [FAKE_AGENT] },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }),
+    );
+    const server = new BridgeServer({
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      directory: dir,
+      port: 0,
+      env: {
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_LOAD_FAILS_FILE: holder,
+        FAKE_ACP_LOAD_FAILS_MESSAGE: 'Internal error',
+      },
+      onLog: (line) => logs.push(line),
+    });
+    servers.push(server);
+    const { host, port } = await server.listen();
+    const url = `http://${host}:${port}`;
+
+    await fetch(`${url}/api/session/ses_held/message?limit=5`).catch(() => undefined);
+    await waitForLine(/history: load of 'agent-held' failed:/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    const unbound = (await (await fetch(`${url}/api/session/ses_held`)).json()) as {
+      data: { acpSessionId?: string; title?: string };
+    };
+    expect(unbound.data.acpSessionId).toBeUndefined();
+    expect(unbound.data.title).toBe('the conversation we want');
+
+    // The holder goes away; the user reads the tab again.
+    rmSync(holder, { force: true });
+    await fetch(`${url}/api/session/ses_held/message?limit=5`).catch(() => undefined);
+    await waitForLine(/retrying the remembered session 'agent-held'/);
+    await waitForLine(/history: load answered/);
+    expect(logs.some((line) => line.includes('new agent session'))).toBe(false);
+    const loaded = (await (await fetch(`${url}/api/session/ses_held`)).json()) as { data: { acpSessionId?: string } };
+    expect(loaded.data.acpSessionId).toBe('agent-held');
+  });
+});
