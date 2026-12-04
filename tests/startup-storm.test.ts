@@ -276,7 +276,7 @@ describe('startup multi-tab load storm hygiene', () => {
           FAKE_ACP_MODELS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '400',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '200',
         },
         onLog: (line) => logs.push(line),
       });
@@ -342,8 +342,9 @@ describe('startup multi-tab load storm hygiene', () => {
           FAKE_ACP_MODELS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '1100',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '200',
         },
+        focusGapMs: 120,
         onLog: (line) => logs.push(line),
       });
       servers.push(server);
@@ -355,12 +356,12 @@ describe('startup multi-tab load storm hygiene', () => {
         expect((await fetch(`${base}/api/session/ses_storm_${i}`)).status).toBe(200);
       }
 
-      // Let tab 0 load (>1000ms FOCUS_GAP_MS), which also warms the model catalog so /api/model
+      // Let tab 0 load (>120ms focusGapMs), which also warms the model catalog so /api/model
       // reads won't block on ensureCatalogSession below.
       expect((await fetch(`${base}/api/session/ses_storm_0/message?limit=20&order=desc`)).status).toBe(200);
 
       // Background prefetch for tab 1 starts (holds readLoad), then tab 2 queues behind it
-      // (>1000ms after startup burst) — must NOT steal focus.
+      // (>120ms after startup burst) — must NOT steal focus.
       const p1 = fetch(`${base}/api/session/ses_storm_1/message?limit=20&order=desc`);
       await waitForLog(logs, "asking the agent to load 'agent-storm-1'");
       const p2 = fetch(`${base}/api/session/ses_storm_2/message?limit=20&order=desc`);
@@ -373,7 +374,7 @@ describe('startup multi-tab load storm hygiene', () => {
       expect((await fetch(`${base}/api/model`)).status).toBe(200);
       expect(logs.some((line) => line.includes('/api/model: focused=ses_storm_2'))).toBe(false);
 
-      // User switches to cached tab 3 within 1s of background prefetch: no GET /api/session/ses_storm_3,
+      // User switches to cached tab 3 within focusGapMs of background prefetch: no GET /api/session/ses_storm_3,
       // only /terminal + /message?limit=20 + /message?limit=200.
       expect((await fetch(`${base}/api/experimental/session/ses_storm_3/terminal`)).status).toBe(200);
       expect((await fetch(`${base}/api/model`)).status).toBe(200);
@@ -412,7 +413,7 @@ describe('startup multi-tab load storm hygiene', () => {
           FAKE_ACP_MODELS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '400',
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '200',
         },
         onLog: (line) => logs.push(line),
       });

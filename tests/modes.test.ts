@@ -888,22 +888,24 @@ describe('waitForCatalog stops when the handshake has answered', () => {
   // still be waited for, or the TUI paints its first frame against placeholders and loses the model
   // picker on every real agent that takes a moment.
   it('still waits for an empty reply that is merely slow', async () => {
-    const { server } = await start({ FAKE_ACP_DELAY_SESSION_NEW_MS: '1500' }, { warmCatalog: false });
+    const { server } = await start({ FAKE_ACP_DELAY_SESSION_NEW_MS: '500' }, { warmCatalog: false });
     const started = Date.now();
     await server.waitForCatalog();
     const elapsed = Date.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(1_400); // waited for the reply
-    expect(elapsed).toBeLessThan(5_000); // and did not sit out the deadline
+    expect(elapsed).toBeGreaterThanOrEqual(450); // waited for the reply
+    expect(elapsed).toBeLessThan(3_000); // and did not sit out the deadline
   });
 
   it('still waits for a slow reply that carries models', async () => {
     const { server } = await start(
-      { FAKE_ACP_MODELS: '1', FAKE_ACP_DELAY_SESSION_NEW_MS: '2500' },
+      { FAKE_ACP_MODELS: '1', FAKE_ACP_DELAY_SESSION_NEW_MS: '500' },
       { warmCatalog: false },
     );
     const started = Date.now();
     await server.waitForCatalog();
-    expect(Date.now() - started).toBeGreaterThanOrEqual(2_400);
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(450);
+    expect(elapsed).toBeLessThan(3_000);
   });
 });
 

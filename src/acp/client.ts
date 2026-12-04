@@ -928,26 +928,44 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     } catch {
       /* already gone */
     }
+    // A failed spawn (`pid === undefined`) never emits `exit`, and an already-exited
+    // child can expose `exitCode`/`signalCode` before `exit` is delivered; waiting on
+    // `exit` in either case hangs for the full 3s SIGKILL fallback.
+    if (
+      this.child.pid === undefined ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    ) {
+      if (this.child.pid !== undefined) this.killGroup('SIGKILL');
+      return;
+    }
     await new Promise<void>((resolve) => {
+      const settle = () => {
+        clearTimeout(t);
+        this.child.off('exit', onExit);
+        this.child.off('error', onError);
+        resolve();
+      };
       const t = setTimeout(() => {
         try {
           this.killGroup('SIGKILL');
         } catch {
           /* ignore */
         }
-        resolve();
+        settle();
       }, 3000);
-      this.child.once('exit', () => {
-        clearTimeout(t);
+      const onExit = () => {
         // The leader is gone; helpers that ignored SIGTERM would linger as orphans.
         this.killGroup('SIGKILL');
-        resolve();
-      });
+        settle();
+      };
+      const onError = () => settle();
+      this.child.once('exit', onExit);
+      this.child.once('error', onError);
       try {
         this.killGroup('SIGTERM');
       } catch {
-        clearTimeout(t);
-        resolve();
+        settle();
       }
     });
   }
