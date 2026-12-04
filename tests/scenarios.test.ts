@@ -2078,7 +2078,7 @@ describe('an agent that promises a load and then fails it', () => {
     await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 2500));
 
-    expect(logs.join('\n')).toMatch(/could not load 'promised-but-broken'/);
+    expect(logs.join('\n')).toMatch(/history: load of 'promised-but-broken' failed after retry:/);
     // And the point of catching it: the session comes up under that id, marked, with
     // a real agent session behind it. Before the catch there was no session at all.
     // The marker says NEW CONVERSATION — the old one was not opened, and claiming

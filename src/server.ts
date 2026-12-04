@@ -6090,89 +6090,148 @@ export class BridgeServer {
             };
             agent.on('update', onReplayUpdate);
             this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
-            this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
-            try {
-              await agent.loadSession(wanted, (record.directory ?? this.options.directory));
-              this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
-              // The response carries the session's own config options; agents that
-              // report them only here (not as a `config_option_update` notification)
-              // otherwise leave the record on the catalog default.
-              const loadedOptions = agent.configOptionsFor(wanted);
-              const loadedModel = modelFromConfigOptions(loadedOptions);
-              this.applyLoadedModel(record, loadedModel);
-              if (!emittedModelUpdate && loadedOptions.length > 0) {
+            // ★ A cross-directory invariant, and the only one this bridge can honestly state.
+            //
+            // An agent-side session id belongs to a WORKSPACE: dsh keeps each one under
+            // `~/.dsh/sessions/<slug of its directory>/<id>`, so an id recorded in one place
+            // is not loadable from another. The bridge cannot check that store itself — the
+            // layout is the agent's private business (ACP has no "where does this id live"
+            // query, and every agent may place sessions anywhere), so hardcoding dsh's path
+            // here would be claiming knowledge we do not have. What we DO have is the
+            // directory WE recorded when the pairing was written. A load whose cwd disagrees
+            // with it is exactly the cross-wiring that hands one workspace's id to another
+            // (measured: two restored tabs came back as new conversations while the log went
+            // straight from "asking the agent to load" to "new agent session", with nothing
+            // naming the id or the directory). Refuse it ourselves instead of letting the
+            // agent answer something opaque — the not-resumed path below still gives the tab
+            // a working conversation.
+            //
+            // Deliberately NOT applied to `/cd`'s re-load: moving a session to a new
+            // directory is the whole point of that route.
+            const ownerDirectory = this.sessionMap.directoryFor(record.session.id);
+            // `canonicalPath` (symlinks resolved), never a string compare: the map stores
+            // whatever spelling the client sent while the bridge may have been launched with
+            // the other spelling of the same place (`/var/...` vs `/private/var/...` on macOS,
+            // a trailing `/.`, a symlinked workspace). Refusing one directory because it is
+            // spelled two ways would be worse than the bug this guards.
+            const foreignDirectory =
+              ownerDirectory !== undefined && canonicalPath(ownerDirectory) !== canonicalPath(directory)
+                ? ownerDirectory
+                : undefined;
+            // The agent's own words. `message` is usually just "Internal error"; dsh puts the
+            // sentence that explains the failure in `error.data.details`, and showing only the
+            // former made this path guess "another process is holding it" for a corrupt file.
+            const loadFailureText = (err: unknown): string => {
+              const text = err instanceof Error ? err.message : String(err);
+              const details = err instanceof AcpError ? err.details : undefined;
+              return details && details !== text ? `${text} (${details})` : text;
+            };
+            /**
+             * The NOT-resumed path: start a fresh agent session under this record's visible id.
+             *
+             * Every way a load can fail to open the old conversation has to leave the tab in
+             * the same shape — a real agent session behind the id the client remembers, a
+             * title that says the old conversation was not opened, and the config/catalog a
+             * `session/new` would otherwise supply — so the recovery lives here once, in a
+             * place that cannot disagree with itself.
+             */
+            const startFreshAfterLoad = async (notice: string): Promise<void> => {
+              record.session.title = markTitle(record.session.title, wanted, '[new conversation]');
+              // ★ Say it on screen, not only in the log. This is the path a REAL dsh takes
+              // when another process still holds the session (measured: `Internal error`, then
+              // the same load succeeds after the holder exits): without a notice the user sees
+              // a blank tab named `[new conversation]` and has no way to know the AGENT refused.
+              this.appendNotice(record, notice);
+              replay.length = 0; // discard whatever half arrived
+              const fresh = await agent.newSession(directory);
+              record.acpSessionId = fresh.sessionId;
+              record.session.acpSessionId = fresh.sessionId;
+              this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
+              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
+              if (agent.configOptionsFor(fresh.sessionId).length > 0) {
+                this.adoptCatalogModels();
                 this.emitModelUpdated(record);
-                emittedModelUpdate = true;
               }
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-              await this.reconcileSessionMode(record, agent, wanted);
-              await this.reconcileSessionVariant(record, agent, wanted);
-            } catch (firstErr) {
-              // Measured with dsh: a load that arrives moments after the agent's
-              // initialize — or while another process still holds the session
-              // (backends are one-writer-per-session) — answers "Internal error",
-              // and a moment later the same load succeeds. One delayed retry
-              // covers both; the NOT-resumed path below stays for real failures.
-              this.log(
-                `[bridge] history: load of '${wanted}' failed (${String(firstErr)}); retrying once in 2s`,
-              );
-              await new Promise((resolve) => setTimeout(resolve, 2_000));
-              try {
-                await agent.loadSession(wanted, (record.directory ?? this.options.directory));
-                this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);
-                const loadedOptions = agent.configOptionsFor(wanted);
-                const loadedModel = modelFromConfigOptions(loadedOptions);
-                this.applyLoadedModel(record, loadedModel);
-                if (!emittedModelUpdate && loadedOptions.length > 0) {
-                  this.emitModelUpdated(record);
-                  emittedModelUpdate = true;
-                }
-                this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-                await this.reconcileSessionMode(record, agent, wanted);
-                await this.reconcileSessionVariant(record, agent, wanted);
-              } catch (err) {
-                // Measured, twice: an agent that advertises loadSession and then
-                // declines made this throw with nothing to catch it, so the rejection
-                // escaped ensureAgent — the session was never registered, /api/model
-                // stayed on the placeholder, and not one line was logged. The user saw
-                // a session that did not exist. Recovering is not enough on its own:
-                // say what happened, mark the session, and get them a working one.
-                const text = err instanceof Error ? err.message : String(err);
-                // The agent's own words, when it gave any: `message` is usually just
-                // "Internal error", while `error.data.details` is where dsh puts "stored log is
-                // corrupt: ... first frame is not exactly one header line (raw log: ...)". Showing
-                // only the former made this notice guess "another process is holding it" for a
-                // corrupt file, and that guess cost an evening of chasing the wrong cause.
-                const details = err instanceof AcpError ? err.details : undefined;
-                const reason = details ?? text;
+              await this.reconcileSessionConfig(record, agent, fresh.sessionId);
+            };
+            try {
+              if (foreignDirectory !== undefined) {
+                // The load is refused BEFORE the agent is asked: a failure we already know
+                // costs no round trip, and the line names both directories so the cause needs
+                // no re-run to identify.
                 this.log(
-                  `[bridge] could not load '${wanted}': ${reason}. The conversation is untouched in the agent's own store. ` +
-                    `Starting a NEW conversation under '${record.session.id}' so this tab is usable.`,
+                  `[bridge] history: refusing to load '${wanted}' (lives in '${foreignDirectory}') into '${directory}'`,
                 );
-                record.session.title = markTitle(record.session.title, wanted, '[new conversation]');
-                // ★ Say it on screen, not only in the log. This is the path a REAL
-                // dsh takes when another process still holds the session (measured:
-                // `Internal error`, then the same load succeeds after the holder
-                // exits): without a notice the user sees a blank tab named
-                // `[new conversation]` and has no way to know the AGENT refused.
-                this.appendNotice(
-                  record,
-                  `Agent could not load this session: ${reason}. A new conversation was started here — ` +
-                    (details
-                      ? `the conversation itself is untouched in the agent's own store.`
-                      : `the usual cause is another process still holding it (this agent allows one writer per session).`),
+                await startFreshAfterLoad(
+                  `This session was recorded in ${foreignDirectory}, but this tab works in ${directory}, ` +
+                    `so loading it there was refused. A new conversation was started here — the old one is ` +
+                    `untouched in the directory it belongs to.`,
                 );
-                replay.length = 0; // discard whatever half arrived
-                const fresh = await agent.newSession(directory);
-                record.acpSessionId = fresh.sessionId;
-                record.session.acpSessionId = fresh.sessionId;
-                this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-                this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-                if (agent.configOptionsFor(fresh.sessionId).length > 0) {
-                  this.adoptCatalogModels();
-                  this.emitModelUpdated(record);
+              } else {
+                this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
+                try {
+                  await agent.loadSession(wanted, directory);
+                  this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
+                  // The response carries the session's own config options; agents that
+                  // report them only here (not as a `config_option_update` notification)
+                  // otherwise leave the record on the catalog default.
+                  const loadedOptions = agent.configOptionsFor(wanted);
+                  const loadedModel = modelFromConfigOptions(loadedOptions);
+                  this.applyLoadedModel(record, loadedModel);
+                  if (!emittedModelUpdate && loadedOptions.length > 0) {
+                    this.emitModelUpdated(record);
+                    emittedModelUpdate = true;
+                  }
+                  this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
+                  await this.reconcileSessionMode(record, agent, wanted);
+                  await this.reconcileSessionVariant(record, agent, wanted);
+                } catch (firstErr) {
+                  // Measured with dsh: a load that arrives moments after the agent's
+                  // initialize — or while another process still holds the session
+                  // (backends are one-writer-per-session) — answers "Internal error",
+                  // and a moment later the same load succeeds. One delayed retry
+                  // covers both; the NOT-resumed path below stays for real failures.
+                  this.log(
+                    `[bridge] history: load of '${wanted}' failed (${loadFailureText(firstErr)}); retrying once in 2s ` +
+                      `(visible id '${record.session.id}', directory '${directory}', attempt 1/2)`,
+                  );
+                  await new Promise((resolve) => setTimeout(resolve, 2_000));
+                  try {
+                    await agent.loadSession(wanted, directory);
+                    this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);
+                    const loadedOptions = agent.configOptionsFor(wanted);
+                    const loadedModel = modelFromConfigOptions(loadedOptions);
+                    this.applyLoadedModel(record, loadedModel);
+                    if (!emittedModelUpdate && loadedOptions.length > 0) {
+                      this.emitModelUpdated(record);
+                      emittedModelUpdate = true;
+                    }
+                    this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
+                    await this.reconcileSessionMode(record, agent, wanted);
+                    await this.reconcileSessionVariant(record, agent, wanted);
+                  } catch (err) {
+                    // ★ THE final failure, logged BEFORE the recovery decision below.
+                    //
+                    // This is the line the measured incident lacked: the log went straight
+                    // from "asking the agent to load '<id>'" to "new agent session …", leaving
+                    // "the agent refused", "the id was wrong" and "the workspace was locked"
+                    // indistinguishable, with no id, directory or error to tell them apart.
+                    // Both ids and the directory ride on it because any of the three can be
+                    // the one that was wrong.
+                    const reason = loadFailureText(err);
+                    const details = err instanceof AcpError ? err.details : undefined;
+                    this.log(
+                      `[bridge] history: load of '${wanted}' failed after retry: ${reason} ` +
+                        `(visible id '${record.session.id}', directory '${directory}', attempt 2/2)`,
+                    );
+                    await startFreshAfterLoad(
+                      `Agent could not load this session: ${reason}. A new conversation was started here — ` +
+                        (details
+                          ? `the conversation itself is untouched in the agent's own store.`
+                          : `the usual cause is another process still holding it (this agent allows one writer per session).`),
+                    );
+                  }
                 }
-                await this.reconcileSessionConfig(record, agent, fresh.sessionId);
               }
             } finally {
               collecting = false;

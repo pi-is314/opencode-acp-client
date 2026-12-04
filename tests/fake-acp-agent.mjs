@@ -5,6 +5,9 @@
  * Configuration comes from env so a test can describe the agent it wants:
  *
  *   FAKE_ACP_CAPS_LOAD_SESSION=0     do not advertise session/load
+ *   FAKE_ACP_LOAD_FAILS=1            advertise session/load, then reject it (`-32000`)
+ *   FAKE_ACP_LOAD_FAILS_DETAILS="…"  …with this sentence in `error.data.details`, the way
+ *                                    dsh explains a failure its `message` cannot (`Internal error`)
  *   FAKE_ACP_CAPS_LIST_SESSIONS=1    advertise session/list and return a titled old session
  *   FAKE_ACP_CAPS_RESUME=1           advertise session/resume and accept it (reconnect
  *                                    WITHOUT replaying history — the backend's plain ACP
@@ -205,6 +208,14 @@ function respond(id, result) {
 
 function respondError(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } })
+}
+
+/**
+ * The same, with `error.data` attached — how a real agent explains a failure it could not put
+ * in `message` (`{details: "…"}`, which is what dsh sends while `message` stays "Internal error").
+ */
+function respondErrorWithData(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, data } })
 }
 
 function notify(method, params) {
@@ -1582,6 +1593,17 @@ async function onMessage(msg) {
         // fixture only turned the capability ON, and the handler below then
         // *succeeded*, which is how a test can look like it exercises a failure and
         // exercise nothing.
+        //
+        // FAKE_ACP_LOAD_FAILS_DETAILS adds `error.data.details`, the second half of a real
+        // failure: dsh answers `message: "Internal error"` and puts the sentence that
+        // explains it in `data.details`. A client that logs only `message` loses it.
+        const details = process.env.FAKE_ACP_LOAD_FAILS_DETAILS
+        if (details) {
+          respondErrorWithData(msg.id, -32000, `session/load failed: unknown session ${sessionId}`, {
+            details,
+          })
+          return
+        }
         respondError(msg.id, -32000, `session/load failed: unknown session ${sessionId}`)
         return
       }
