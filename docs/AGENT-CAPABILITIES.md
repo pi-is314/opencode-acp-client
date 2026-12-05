@@ -444,3 +444,61 @@ bash scripts/e2e-agent-matrix.sh     # eight agents, one full turn each; an agen
 ★ The `[acp] initialized: {…}` line in the bridge log is **the ground truth for the capability
 matrix** — when "some feature does nothing", read it before guessing, and before grepping another
 project's source.
+
+## 5. Private installs and BYOK: running the matrix without touching the machine
+
+The matrix is normally run against whatever is installed globally. That is fine for a one-off look,
+but two things become hard to separate: **is the bridge failing, or is the machine missing
+something?** and **did a test just change the operator's setup?** Both are answered by keeping every
+agent out of the global namespace and pointing the matrix at private wrappers.
+
+```bash
+mkdir -p ~/oc-private/{bin,hermes}                       # one dir per agent that needs one
+npm i --prefix ~/oc-private/hermes hermes-agent          # not `-g`: nothing lands in the global prefix
+printf '#!/bin/sh\nexec "%s/oc-private/hermes/node_modules/.bin/hermes" "$@"\n' "$HOME" > ~/oc-private/bin/hermes
+chmod +x ~/oc-private/bin/hermes
+# ... one wrapper per agent, named exactly as the matrix expects (`hermes`, `kimi`, `kiro-cli`, ...)
+
+PATH="$HOME/oc-private/bin:$PATH" \
+OAC_VERIFY_BIN="$HOME/oc-private/bin" OAC_VERIFY_ALLOW_GLOBAL=1 \
+node scripts/e2e-matrix-real.mjs --tui <version>
+```
+
+`OAC_VERIFY_BIN` is the run's wrapper directory: an agent found there counts as privately installed.
+`OAC_VERIFY_ALLOW_GLOBAL=1` keeps the agents that are already on PATH (the TUI itself, and anything
+you deliberately installed) in the run. Drop it to get a run that *only* exercises private wrappers.
+
+### 5.1 Per-agent prerequisites, measured (2026-12-06)
+
+Each row is something that reads as "the bridge is broken" and is not.
+
+| Agent | Prerequisite | Symptom when it is missing |
+|---|---|---|
+| `copilot` | **GitHub CLI, logged in**: its ACP credential source runs `gh auth token` | `Authentication required` — **even right after `copilot login`**. On Windows: `winget install --id GitHub.cli -e`, then `gh auth login`; the spawned bridge must also see it on PATH |
+| `kiro` (Windows) | **VC++ 2015-2022 x64 runtime** | the binary exits with `0xC0000135` (`STATUS_DLL_NOT_FOUND`) and prints **nothing at all** — `--version`, `acp` and `login` all look silent, which is easy to misread as "login produced no output" |
+| `kiro` (any host) | its **own** login, or its API-key environment variable | `Authentication required. Not logged in.` |
+| `hermes` | config in `~/.hermes` (POSIX) or `%LOCALAPPDATA%\hermes` (Windows), and a provider base URL **reachable from that host** | `Internal error` on the first turn, while the same binary starts fine by hand |
+| `kimi` | installed to `~/.kimi-code/bin`, which its installer adds to a shell rc but **not to the PATH a spawned bridge sees**; its config names the key variable instead of storing it | `agent not found: kimi acp (ENOENT) — is it installed and on PATH?` |
+| `agy`, `gemini`, `copilot` | **BYOK**: `ACP_E2E_GATEWAY` + `ACP_E2E_KEY` exported for the run | those cells come back `BLOCKED` with the agent's own credential error — the correct shape, but it hides whether the *bridge* works |
+
+★ **BYOK is what the matrix is for.** With `ACP_E2E_GATEWAY` and `ACP_E2E_KEY` set, the matrix
+injects the provider environment itself (`GOOGLE_GEMINI_*` for the Gemini family,
+`COPILOT_PROVIDER_*` for Copilot), so those agents exercise the bridge without a browser login. With
+them unset the matrix defaults nothing and the cells go BLOCKED — that is intentional, and it is the
+honest answer to "does a user who follows the docs get this working?".
+
+★★ **Never copy an agent's login store between machines.** Measured the hard way: copying one
+provider's identity directory to a second host made that provider flag the sign-in as unusual
+activity and **temporarily suspend the user id** there, while the original host kept working. Log in
+on each machine (`<agent> login --use-device-flow`), or use the agent's API-key variable.
+
+### 5.2 What a green matrix looks like
+
+| Platform | TUI | Result |
+|---|---|---|
+| Linux | 2.4.2 | **13 / 13 PASS** |
+| Windows | 2.1.4 | **13 / 13 PASS** (after the prerequisites above) |
+| macOS | 2.4.1 | **12 / 13** — the missing cell was the provider-side suspension, not the bridge |
+
+Every PASS means the cell drove **three real turns** with history intact and a non-placeholder model;
+the agent list is the matrix's own, not a hard-coded subset.

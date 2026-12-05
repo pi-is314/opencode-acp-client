@@ -411,3 +411,48 @@ bash scripts/e2e-agent-matrix.sh     # 八个 agent 的完整回合矩阵，agen
 
 ★ 本桥的日志里 `[acp] initialized: {…}` 那行是**能力矩阵的 ground truth**——排查"某个功能没反应"先看它，
 不要靠猜，也不要靠 grep 别的项目的源码。
+
+## 5. 私有安装 + BYOK：不碰机器上的全局环境跑矩阵
+
+平时矩阵直接用机器上已装的 agent。做一次性检查没问题，但两件事会混在一起：**是桥坏了，还是这台机器缺东西？** 以及 **这次测试有没有改动操作者的环境？** 把 agent 全部挡在全局命名空间之外、让矩阵指向私有 wrapper，这两个问题就都消失了。
+
+```bash
+mkdir -p ~/oc-private/{bin,hermes}                       # 每个需要的 agent 一个目录
+npm i --prefix ~/oc-private/hermes hermes-agent          # 不是 `-g`：全局前缀里什么都不装
+printf '#!/bin/sh\nexec "%s/oc-private/hermes/node_modules/.bin/hermes" "$@"\n' "$HOME" > ~/oc-private/bin/hermes
+chmod +x ~/oc-private/bin/hermes
+# ……每个 agent 一个 wrapper，名字与矩阵期望的完全一致（`hermes`、`kimi`、`kiro-cli` …）
+
+PATH="$HOME/oc-private/bin:$PATH" \
+OAC_VERIFY_BIN="$HOME/oc-private/bin" OAC_VERIFY_ALLOW_GLOBAL=1 \
+node scripts/e2e-matrix-real.mjs --tui <version>
+```
+
+`OAC_VERIFY_BIN` 是本次运行的 wrapper 目录：在那里找到的 agent 视为"已私有安装"。`OAC_VERIFY_ALLOW_GLOBAL=1` 让已在 PATH 上的 agent（TUI 本身，以及你**有意**装的）也参与；去掉它，这次运行就**只**跑私有 wrapper。
+
+### 5.1 每个 agent 的前置条件（2026-12-06 实测）
+
+下表每一行都曾被误读成"桥坏了"，其实都不是。
+
+| agent | 前置条件 | 缺失时的现象 |
+|---|---|---|
+| `copilot` | **GitHub CLI 且已登录**：它的 ACP 凭据来源是 `gh auth token` | `Authentication required` —— **哪怕刚 `copilot login` 过**。Windows：`winget install --id GitHub.cli -e` 再 `gh auth login`；被拉起的桥也要能在 PATH 上看到它 |
+| `kiro`（Windows）| **VC++ 2015-2022 x64 运行库** | 二进制以 `0xC0000135`（`STATUS_DLL_NOT_FOUND`）退出，且**一个字都不输出** —— `--version`、`acp`、`login` 全都"静默"，极易误判成"登录没反应" |
+| `kiro`（任何平台）| 该机**自己的**登录，或它的 API key 环境变量 | `Authentication required. Not logged in.` |
+| `hermes` | 配置在 `~/.hermes`（POSIX）或 `%LOCALAPPDATA%\hermes`（Windows），且 provider 的 base URL **从该机可达** | 第一轮 `Internal error`，而同一条命令手工跑却正常 |
+| `kimi` | 装在 `~/.kimi-code/bin`，安装器只写进 shell rc，**被拉起的桥看不到**；它的配置只写 key 变量名 | `agent not found: kimi acp (ENOENT) — is it installed and on PATH?` |
+| `agy`、`gemini`、`copilot` | **BYOK**：运行前导出 `ACP_E2E_GATEWAY` + `ACP_E2E_KEY` | 这些 cell 会带着 agent 自己的凭据错误报 `BLOCKED` —— 形状正确，但掩盖了**桥**是否可用 |
+
+★ **BYOK 才是矩阵的意义**：设了 `ACP_E2E_GATEWAY` 与 `ACP_E2E_KEY`，矩阵会自己注入 provider 环境（Gemini 家族用 `GOOGLE_GEMINI_*`，Copilot 用 `COPILOT_PROVIDER_*`），这些 agent 就能不经浏览器登录地验证桥。**不设时矩阵不给任何默认值**，cell 就该 BLOCKED —— 这恰恰是"照文档装完的用户能不能用"的诚实回答。
+
+★★ **绝不要把某个 agent 的登录态在机器之间复制。** 血的教训：把某 provider 的身份目录拷到第二台机器后，它把这判定为异常活动并**临时封禁了该用户 ID**，而原机器仍然正常。每台机器各自登录（`<agent> login --use-device-flow`），或改用该 agent 的 API key 变量。
+
+### 5.2 绿了的矩阵长什么样
+
+| 平台 | TUI | 结果 |
+|---|---|---|
+| Linux | 2.4.2 | **13 / 13 PASS** |
+| Windows | 2.1.4 | **13 / 13 PASS**（补齐上面的前置条件之后）|
+| macOS | 2.4.1 | **12 / 13** —— 差的那格是上面那条 provider 侧封禁，不是桥 |
+
+每个 PASS 都表示该 cell 跑了**三轮真实对话**、历史完整、模型不是占位；agent 列表由矩阵自己发现，不是硬编码子集。
