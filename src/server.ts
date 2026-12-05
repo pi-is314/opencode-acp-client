@@ -62,7 +62,7 @@ import {
   parseModelValue,
   resolveAdvertisedModelValue,
 } from './acp/client.js';
-import { authCookieHeader, forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
+import { AUTH_COOKIE, authCookieHeader, forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
 import type {
@@ -540,7 +540,19 @@ export class BridgeServer {
       })
     ) {
       if (!passwordAccepted(req, this.options.webPassword!)) {
-        this.log(`[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'})`);
+        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
+        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
+        // — and that difference is the whole question when a token link 401s.
+        const said = {
+          cookie: req.headers.cookie ? 'yes' : 'no',
+          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
+          basic: req.headers.authorization ? 'yes' : 'no',
+          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
+        };
+        this.log(
+          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
+            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
+        );
         // ★ No `WWW-Authenticate`. A browser turns a `401` that carries a Basic challenge into a
         // native account/password dialog, and the token link then looks broken even though it is
         // valid — measured twice on the owner's page: the navigation with `?auth_token=` answered
@@ -548,7 +560,16 @@ export class BridgeServer {
         // the dialog appeared. Without the challenge the browser shows the body instead, and the
         // page's own error state is what the user sees. `Authorization: Basic` is still ACCEPTED
         // (scripts use it); it is simply not advertised.
-        res.writeHead(401, { 'content-type': 'application/json' });
+        // ★ A cookie can be STALE: it was minted for a password this bridge no longer has (the
+        // password rotated on an earlier restart), and because the page came from the service
+        // worker's cache it never received the fresh `Set-Cookie`. Measured: `cookie=yes` on a 401,
+        // with the link's token valid — the browser was presenting an old value. Clearing it here
+        // makes the next click on the pairing link self-heal instead of 401ing until the user finds
+        // the site data by hand.
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'set-cookie': `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`,
+        });
         res.end(JSON.stringify({ error: 'authentication required' }));
         return;
       }
@@ -1796,7 +1817,19 @@ export class BridgeServer {
     const isPage = path === '/' || path === '/index.html';
     if (password && !isLoopback(req)) {
       if (!passwordAccepted(req, password)) {
-        this.log(`[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'})`);
+        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
+        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
+        // — and that difference is the whole question when a token link 401s.
+        const said = {
+          cookie: req.headers.cookie ? 'yes' : 'no',
+          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
+          basic: req.headers.authorization ? 'yes' : 'no',
+          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
+        };
+        this.log(
+          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
+            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
+        );
         // Same reasoning as the `/api/*` gate above: no Basic challenge, so a browser cannot raise
         // the native login dialog. The page's own text is the whole answer.
         res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
