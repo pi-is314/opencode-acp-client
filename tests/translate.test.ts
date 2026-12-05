@@ -1817,4 +1817,267 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
         .map((e) => (e.data as { ordinal?: number }).ordinal),
     ).toEqual([0, 0, 0]);
   });
+
+  it('gates verb-prefixed delegation tools on childSessionUpdates or child session metadata and keeps management tools generic', () => {
+    const toolNameFor = (
+      update: Record<string, unknown>,
+      opts?: { childSessionUpdates?: boolean },
+    ): { name?: string; input?: unknown } => {
+      const { translator, record, events } = harness();
+      if (opts?.childSessionUpdates !== undefined) {
+        (translator as unknown as { setChildSessionUpdates: (v: boolean) => void }).setChildSessionUpdates(
+          opts.childSessionUpdates,
+        );
+      }
+      translator.beginTurn(record);
+      translator.apply(record, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'c-del',
+        status: 'in_progress',
+        ...update,
+      } as never);
+      const started = events.find((e) => e.type === 'session.tool.input.started');
+      const called = events.find((e) => e.type === 'session.tool.called');
+      return {
+        name: (started?.data as { name?: string } | undefined)?.name,
+        input: (called?.data as { input?: unknown } | undefined)?.input,
+      };
+    };
+
+    for (const verb of [
+      'invoke_subagent',
+      'spawn_subagent',
+      'run_subagent',
+      'launch_subagent',
+      'start_subagent',
+      'delegate_task',
+    ]) {
+      expect(toolNameFor({ name: verb, kind: 'other', rawInput: { Role: 'Scout', Prompt: 'ls' } }).name).toBe(verb);
+      const promoted = toolNameFor(
+        { name: verb, kind: 'other', rawInput: { Role: 'Scout', TypeName: 'research', Prompt: 'ls' } },
+        { childSessionUpdates: true },
+      );
+      expect(promoted.name).toBe('task');
+      expect(promoted.input).toMatchObject({
+        Role: 'Scout',
+        TypeName: 'research',
+        Prompt: 'ls',
+        description: 'Scout',
+        agent: 'research',
+      });
+    }
+
+    // Presence of child session metadata promotes verb-prefixed delegation even without capability flag.
+    expect(
+      toolNameFor({
+        name: 'invoke_subagent',
+        kind: 'other',
+        rawInput: { role: 'Finder', subagent_type: 'explore' },
+        rawOutput: { metadata: { sessionID: 'ses_child_meta' } },
+      }),
+    ).toMatchObject({
+      name: 'task',
+      input: {
+        role: 'Finder',
+        subagent_type: 'explore',
+        description: 'Finder',
+        agent: 'explore',
+      },
+    });
+
+    // Management tools stay generic even when childSessionUpdates is active.
+    for (const mgmt of ['manage_subagents', 'list_agents', 'kill_subagent', 'send_message', 'job_list', 'subagent_manager']) {
+      expect(toolNameFor({ name: mgmt, kind: 'other' }, { childSessionUpdates: true }).name).toBe(mgmt);
+    }
+
+    // Additive input normalization never overwrites existing description or agent keys.
+    expect(
+      withClientInputKey(
+        { description: 'Keep me', role: 'Ignored', agent: 'planner', typename: 'other', Prompt: 'go' },
+        'other',
+        'invoke_subagent',
+        'task',
+      ),
+    ).toEqual({
+      description: 'Keep me',
+      role: 'Ignored',
+      agent: 'planner',
+      typename: 'other',
+      Prompt: 'go',
+    });
+  });
+
+  it('writes metadata.sessionID + subagent on applyChildUpdate and pairs concurrent fan-out children deterministically', () => {
+    const { translator, record, state, events } = harness();
+    (translator as unknown as { setChildSessionUpdates: (v: boolean) => void }).setChildSessionUpdates(true);
+    const msgId = translator.beginTurn(record);
+
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-fan-1',
+      name: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Role: 'Codebase Researcher', TypeName: 'research', Prompt: 'Inspect auth routes' },
+    });
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-fan-2',
+      name: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Role: 'Codebase Researcher', TypeName: 'research', Prompt: 'Inspect billing routes' },
+    });
+
+    // Pair second child first via prompt match (even though Role is identical), then first child via prompt/title.
+    (
+      translator as unknown as {
+        applyChildUpdate: (rec: unknown, ev: unknown, visibleId?: string) => void;
+      }
+    ).applyChildUpdate(
+      record,
+      {
+        childSessionId: 'acp-child-2',
+        type: 'status',
+        status: 'running',
+        prompt: 'Inspect billing routes',
+      },
+      'ses_visible_2',
+    );
+    (
+      translator as unknown as {
+        applyChildUpdate: (rec: unknown, ev: unknown, visibleId?: string) => void;
+      }
+    ).applyChildUpdate(
+      record,
+      {
+        childSessionId: 'acp-child-1',
+        title: 'Codebase Researcher',
+        type: 'update',
+        prompt: 'Inspect auth routes',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'ct-1', name: 'read', title: 'read', kind: 'read' },
+      },
+      'ses_visible_1',
+    );
+
+    const parts = state.partsOf(record, msgId).filter((p): p is ToolPart => p.type === 'tool');
+    const card1 = parts.find((p) => p.callID === 'call-fan-1');
+    const card2 = parts.find((p) => p.callID === 'call-fan-2');
+    expect(card1?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_visible_1',
+      subagent: 'acp-child-1',
+    });
+    expect(card2?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_visible_2',
+      subagent: 'acp-child-2',
+    });
+
+    const progress1 = events.filter((e) => e.type === 'session.tool.progress' && (e.data as { id?: string }).id === card1?.id);
+    expect(progress1[progress1.length - 1]?.data).toMatchObject({
+      metadata: {
+        status: 'running',
+        sessionID: 'ses_visible_1',
+        subagent: 'acp-child-1',
+      },
+    });
+    const called1 = events
+      .filter((e) => e.type === 'session.tool.called' && (e.data as { id?: string }).id === card1?.id)
+      .pop();
+    expect((called1?.data as { input?: Record<string, unknown> })?.input).toMatchObject({
+      agent: 'research',
+      description: 'Codebase Researcher (1 call, read)',
+    });
+
+    // Parent card returns completed while background child keeps running, then child completes after endTurn().
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-fan-1',
+      status: 'completed',
+      rawOutput: 'dispatched',
+    });
+    translator.endTurn(record);
+    (
+      translator as unknown as {
+        applyChildUpdate: (rec: unknown, ev: unknown, visibleId?: string) => void;
+      }
+    ).applyChildUpdate(
+      record,
+      {
+        childSessionId: 'acp-child-1',
+        type: 'status',
+        status: 'completed',
+      },
+      'ses_visible_1',
+    );
+    const updatedCard1 = state.partsOf(record, msgId).find((p): p is ToolPart => p.type === 'tool' && p.callID === 'call-fan-1');
+    expect(updatedCard1?.state.metadata).toMatchObject({
+      status: 'completed',
+      sessionID: 'ses_visible_1',
+      subagent: 'acp-child-1',
+    });
+    expect(events[events.length - 1]?.type).toBe('session.tool.success');
+  });
+
+  it('prevents contradicting single-card steal and flushes queued child progress with visibleChildSessionId when the matching task card arrives', () => {
+    const { translator, state, record, events } = harness();
+    (translator as unknown as { setChildSessionUpdates: (v: boolean) => void }).setChildSessionUpdates(true);
+    const msgId = translator.beginTurn(record);
+
+    // Only one open task card exists, for Task A.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-a',
+      name: 'invoke_subagent',
+      title: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Role: 'Worker A', TypeName: 'research', Prompt: 'Inspect auth' },
+    });
+
+    // Child B's update arrives BEFORE call-b's tool_call frame: it must NOT steal call-a.
+    const matchedEarly = (
+      translator as unknown as {
+        applyChildUpdate: (rec: unknown, ev: unknown, visibleId?: string) => string | undefined;
+      }
+    ).applyChildUpdate(
+      record,
+      {
+        childSessionId: 'acp-child-b',
+        type: 'update',
+        prompt: 'Inspect billing',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'cb-1', name: 'read', title: 'read', kind: 'read' },
+      },
+      'ses_visible_b',
+    );
+    expect(matchedEarly).toBeUndefined();
+
+    const cardA = state.partsOf(record, msgId).find((p): p is ToolPart => p.type === 'tool' && p.callID === 'call-a');
+    expect(cardA?.state.metadata?.['subagent']).toBeUndefined();
+
+    // Now call-b arrives: translator flushes Child B's accumulated progress using ses_visible_b.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-b',
+      name: 'invoke_subagent',
+      title: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { Role: 'Worker B', TypeName: 'general', Prompt: 'Inspect billing' },
+    });
+
+    const cardB = state.partsOf(record, msgId).find((p): p is ToolPart => p.type === 'tool' && p.callID === 'call-b');
+    expect(cardB?.state.metadata).toMatchObject({
+      status: 'running',
+      sessionID: 'ses_visible_b',
+      subagent: 'acp-child-b',
+    });
+    const calledB = events
+      .filter((e) => e.type === 'session.tool.called' && (e.data as { id?: string }).id === cardB?.id)
+      .pop();
+    expect((calledB?.data as { input?: Record<string, unknown> })?.input).toMatchObject({
+      description: 'Worker B (1 call, read)',
+    });
+  });
 });

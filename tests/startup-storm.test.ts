@@ -166,8 +166,8 @@ describe('startup multi-tab load storm hygiene', () => {
         const pools = (server as unknown as { pools: Map<string, AcpClient> }).pools;
         expect(pools.size).toBe(1);
         const pooledAgent = [...pools.values()][0]!;
-        expect(pooledAgent.listenerCount('update')).toBe(sessionCount);
-        expect(pooledAgent.listenerCount('child')).toBe(sessionCount);
+        expect(pooledAgent.listenerCount('update')).toBe(1);
+        expect(pooledAgent.listenerCount('child')).toBe(1);
         expect(pooledAgent.listenerCount('log')).toBe(1);
         expect(pooledAgent.listenerCount('exit')).toBe(1);
 

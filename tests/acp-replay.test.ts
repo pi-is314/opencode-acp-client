@@ -573,4 +573,42 @@ describe('historyFromReplay tool normalization and diff parity', () => {
     const toolPart = assistant.parts!.find((part) => part.kind === 'tool') as { name?: string };
     expect(toolPart.name).toBe('patch');
   });
+
+  it('gates verb-prefixed delegation tools in replay on childSessionUpdates or sessionID metadata and normalizes inputs', () => {
+    const replayUpdates = [
+      u('user_message_chunk', { content: { type: 'text', text: 'delegate' } }),
+      u('tool_call', {
+        toolCallId: 'c-inv',
+        name: 'invoke_subagent',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { Role: 'Codebase Scout', TypeName: 'research', Prompt: 'scan' },
+      }),
+      u('tool_call', {
+        toolCallId: 'c-mgmt',
+        name: 'manage_subagents',
+        kind: 'other',
+        status: 'completed',
+        rawInput: { Action: 'list' },
+      }),
+    ];
+
+    const withoutCap = historyFromReplay(replayUpdates);
+    expect(withoutCap[1]!.tools![0]).toMatchObject({ callId: 'c-inv', name: 'invoke_subagent' });
+    expect(withoutCap[1]!.tools![1]).toMatchObject({ callId: 'c-mgmt', name: 'manage_subagents' });
+
+    const withCap = historyFromReplay(replayUpdates, { childSessionUpdates: true } as never);
+    expect(withCap[1]!.tools![0]).toMatchObject({
+      callId: 'c-inv',
+      name: 'task',
+      input: {
+        Role: 'Codebase Scout',
+        TypeName: 'research',
+        Prompt: 'scan',
+        description: 'Codebase Scout',
+        agent: 'research',
+      },
+    });
+    expect(withCap[1]!.tools![1]).toMatchObject({ callId: 'c-mgmt', name: 'manage_subagents' });
+  });
 });

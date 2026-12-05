@@ -33,6 +33,7 @@ export interface ChildSessionEvent {
   parentSessionId?: string;
   depth?: number;
   title?: string;
+  prompt?: string;
   type?: string;
   status?: ChildStatus;
   error?: { type?: string; message?: string };
@@ -43,6 +44,7 @@ export interface ChildSessionEvent {
 export interface ChildProgress {
   childSessionId: string;
   title?: string;
+  prompt?: string;
   status: ChildStatus;
   /** How many tool calls the child has made. */
   toolCalls: number;
@@ -65,9 +67,11 @@ export function applyChildEvent(
   if (!childSessionId) return undefined;
   const next: ChildProgress = known ?? { childSessionId, status: 'running', toolCalls: 0 };
   if (typeof event.title === 'string' && event.title) next.title = event.title;
+  if (typeof event.prompt === 'string' && event.prompt.trim()) next.prompt = event.prompt.trim();
 
   if (event.type === 'status') {
-    if (!event.status || event.status === next.status) return undefined;
+    if (!event.status) return known ? undefined : next;
+    if (known && event.status === next.status) return undefined;
     next.status = event.status;
     if (event.error?.message) next.error = event.error.message;
     return next;
@@ -119,5 +123,5 @@ export function childCaption(progress: ChildProgress): string | undefined {
 
 /** Whether the client should show its `Background` badge for this child. */
 export function isStillRunning(progress: ChildProgress): boolean {
-  return progress.status === 'running';
+  return progress.status === 'created' || progress.status === 'running';
 }

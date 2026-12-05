@@ -89,6 +89,12 @@ export interface SessionRecord {
   /** True while a prompt is in flight (drives `turn.wait`/`turn.idle`). */
   busy: boolean;
   /**
+   * True for passively-tapped child sessions (read-only transcript mirror):
+   * `/message` serves directly from `BridgeState` and `/prompt`, `/command`, `/shell`
+   * are refused locally without touching the ACP agent.
+   */
+  readOnlyTap?: boolean;
+  /**
    * Set when we ask the agent to stop (`/interrupt`, `/abort`), cleared when the
    * next turn begins. The turn's *outcome* is reported from this rather than from
    * the agent's stop reason alone: an agent that is cancelled mid-permission may

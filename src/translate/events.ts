@@ -145,6 +145,8 @@ export class AcpTranslator {
   private readonly children = new Map<string, Map<string, ChildProgress>>();
   /** The `task` card each child belongs to, and the description the agent gave it. */
   private readonly childCards = new Map<string, { callId: string; original: string }>();
+  /** Bridge-visible `ses_...` target id per `${rootId}:${childAcpId}` when child sessions exist. */
+  private readonly visibleChildIds = new Map<string, string>();
   /**
    * The metadata a `task` card must keep. `session.tool.success` rewrites a row's metadata
    * from `toolMetadata(update)` — which is `{}` for an ACP frame with no `rawOutput.metadata`
@@ -152,6 +154,8 @@ export class AcpTranslator {
    * client's `Background` badge with it. Merged back in at that point.
    */
   private readonly childMeta = new Map<string, Record<string, unknown>>();
+  /** Whether the connected agent supports live child-session updates (promotes verb-prefixed delegation tools). */
+  private childSessionUpdates = false;
   /** Provisional assistant message id per session for the current turn. */
   private readonly activeMessage = new Map<string, string>();
   /** Last completed assistant message id per session (used only for quiet post-turn thought/tool updates). */
@@ -201,26 +205,45 @@ export class AcpTranslator {
    * or — when only one task is open — by that one. An unmatched child keeps accumulating
    * progress and is applied as soon as a card appears.
    */
-  applyChildUpdate(record: SessionRecord, event: ChildSessionEvent): void {
+  applyChildUpdate(record: SessionRecord, event: ChildSessionEvent, visibleChildSessionId?: string): string | undefined {
     const rootId = record.session.id;
     const byChild = this.children.get(rootId) ?? new Map<string, ChildProgress>();
     this.children.set(rootId, byChild);
     const known = typeof event.childSessionId === 'string' ? byChild.get(event.childSessionId) : undefined;
     const progress = applyChildEvent(known, event);
-    if (!progress) return;
+    if (!progress) return undefined;
     byChild.set(progress.childSessionId, progress);
-
-    const card = this.childCard(rootId, progress);
-    if (!card) return;
-
-    const caption = childCaption(progress);
-    const text = caption ? `${card.original} (${caption})` : card.original;
-    const input = this.toolInputs.get(card.callId);
-    if (input && typeof input === 'object' && !Array.isArray(input)) {
-      (input as Record<string, unknown>)['description'] = text;
+    if (visibleChildSessionId) {
+      this.visibleChildIds.set(`${rootId}:${progress.childSessionId}`, visibleChildSessionId);
     }
+
+    const card = this.childCard(rootId, progress, event);
+    if (!card) return undefined;
+
+    const childTargetId = this.visibleChildTarget(rootId, progress.childSessionId, visibleChildSessionId);
+    this.emitChildCardUpdate(record, progress, card, childTargetId);
+    return card.original || undefined;
+  }
+
+  private visibleChildTarget(rootId: string, childSessionId: string, override?: string): string {
+    return override ?? this.visibleChildIds.get(`${rootId}:${childSessionId}`) ?? childSessionId;
+  }
+
+  private emitChildCardUpdate(
+    record: SessionRecord,
+    progress: ChildProgress,
+    card: { callId: string; original: string },
+    childTargetId: string,
+  ): void {
+    const normalizedInput = this.decorateChildCardInput(
+      card.original,
+      progress,
+      this.toolInputs.get(card.callId),
+      true,
+    );
     const partId = this.toolParts.get(this.toolPartKey(record.session.id, card.callId));
-    const messageId = this.activeMessage.get(record.session.id);
+    const existingPart = partId ? this.state.findPart(record, partId) : undefined;
+    const messageId = this.activeMessage.get(record.session.id) ?? existingPart?.messageID;
     if (!partId || !messageId) return;
     this.sink.emit({
       type: EVENT.toolCalled,
@@ -228,7 +251,7 @@ export class AcpTranslator {
         sessionID: record.session.id,
         assistantMessageID: messageId,
         id: partId,
-        input: input ?? {},
+        input: normalizedInput ?? {},
         executed: true,
         state: undefined,
       },
@@ -239,65 +262,160 @@ export class AcpTranslator {
     const nextMeta = {
       ...(this.childMeta.get(card.callId) ?? {}),
       status: isStillRunning(progress) ? 'running' : 'completed',
+      sessionID: childTargetId,
       subagent: progress.childSessionId,
     };
     this.childMeta.set(card.callId, nextMeta);
     // The projection reads the STORED part, not the event stream: updating only the sink
     // would leave `/api/session/:id/message` (and a reloaded transcript) without it.
-    this.updateToolMetadata(record, card.callId, partId, messageId, nextMeta);
+    this.updateToolMetadata(record, partId, messageId, nextMeta, normalizedInput);
     this.sink.emit({
       type: EVENT.toolProgress,
       data: {
         sessionID: record.session.id,
         assistantMessageID: messageId,
         id: partId,
-        metadata: { status: isStillRunning(progress) ? 'running' : 'completed', subagent: progress.childSessionId },
+        metadata: {
+          status: isStillRunning(progress) ? 'running' : 'completed',
+          sessionID: childTargetId,
+          subagent: progress.childSessionId,
+        },
       },
       location: this.location,
     });
+    // `session.tool.called` resets `tool.state.status` to "running" in OpenCode's client store
+    // (`data.ts`). When the parent card already settled (`completed`/`error`), re-emit its
+    // terminal tool event so the card updates caption & metadata without getting stuck spinning.
+    if (existingPart?.type === 'tool' && existingPart.state.status === 'completed') {
+      this.emitToolSuccessEvent(
+        record,
+        messageId,
+        partId,
+        nextMeta,
+        displayText(existingPart.state.output) ?? '',
+      );
+    } else if (existingPart?.type === 'tool' && existingPart.state.status === 'error') {
+      this.sink.emit({
+        type: EVENT.toolFailed,
+        data: {
+          sessionID: record.session.id,
+          assistantMessageID: messageId,
+          id: partId,
+          executed: true,
+          error: {
+            type: 'tool',
+            message: existingPart.state.error ?? displayText(existingPart.state.output) ?? 'tool failed',
+          },
+          metadata: nextMeta,
+          ...toolFailedContent(existingPart.state.error),
+        },
+        location: this.location,
+      });
+    }
   }
 
-  /** Replace the metadata of a stored tool part, keeping everything else. */
+  /** Replace the metadata (and optionally normalized input) of a stored tool part, keeping everything else. */
   private updateToolMetadata(
     record: SessionRecord,
-    callId: string,
     partId: string,
     messageId: string,
     metadata: Record<string, unknown>,
+    input?: unknown,
   ): void {
     const part = this.state.partsOf(record, messageId).find((candidate) => candidate.id === partId);
     if (!part || part.type !== 'tool') return;
-    const updated: Part = { ...part, state: { ...part.state, metadata } };
+    const updated: Part = {
+      ...part,
+      state: {
+        ...part.state,
+        ...(input !== undefined ? { input } : {}),
+        metadata,
+      },
+    };
     this.state.upsertPart(record, messageId, updated);
     this.emitPartUpdated(record, messageId, updated);
-    void callId;
   }
 
   /** Which `task` card reports this child. */
-  private childCard(rootId: string, progress: ChildProgress): { callId: string; original: string } | undefined {
-    const mapped = this.childCards.get(`${rootId}:${progress.childSessionId}`);
+  private childCard(
+    rootId: string,
+    progress: ChildProgress,
+    event?: ChildSessionEvent,
+  ): { callId: string; original: string } | undefined {
+    const key = `${rootId}:${progress.childSessionId}`;
+    const mapped = this.childCards.get(key);
     if (mapped) return mapped;
-    const open: Array<{ callId: string; original: string }> = [];
+
+    const claimed = new Set<string>();
+    const rootPrefix = `${rootId}:`;
+    for (const [entryKey, entry] of this.childCards) {
+      if (entryKey.startsWith(rootPrefix)) claimed.add(entry.callId);
+    }
+
+    const targetPrompt = (typeof event?.prompt === 'string' && event.prompt.trim()) || progress.prompt;
+    const open: Array<{ callId: string; original: string; prompt?: string }> = [];
+    let promptMatch: { callId: string; original: string } | undefined;
+    let titleMatch: { callId: string; original: string } | undefined;
+
     for (const [callId, name] of this.toolNames) {
       if (name !== 'task') continue;
-      const input = this.toolInputs.get(callId) as { description?: unknown; agent?: unknown } | undefined;
-      const original = typeof input?.description === 'string' ? input.description : '';
-      // A title the agent put on both the card and the child is the strongest link.
-      if (progress.title && original.toLowerCase().includes(progress.title.toLowerCase())) {
-        const entry = { callId, original };
-        this.childCards.set(`${rootId}:${progress.childSessionId}`, entry);
-        return entry;
+      if (!this.toolParts.has(this.toolPartKey(rootId, callId))) continue;
+      if (claimed.has(callId)) continue;
+      const input = this.toolInputs.get(callId);
+      const recordInput = input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : undefined;
+      const rawDesc = recordInput ? valueByKeyName(recordInput, ['description', 'role', 'title']) : undefined;
+      const original = typeof rawDesc === 'string' ? rawDesc : '';
+      const rawPrompt = recordInput ? valueByKeyName(recordInput, ['prompt']) : undefined;
+      const cardPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : undefined;
+
+      if (!promptMatch && targetPrompt && cardPrompt) {
+        const a = cardPrompt.toLowerCase();
+        const b = targetPrompt.toLowerCase();
+        if (a === b || a.includes(b) || b.includes(a)) {
+          promptMatch = { callId, original };
+        }
       }
-      open.push({ callId, original });
+      if (!titleMatch && progress.title && original) {
+        const a = original.toLowerCase();
+        const b = progress.title.toLowerCase();
+        if (a.includes(b) || b.includes(a)) {
+          titleMatch = { callId, original };
+        }
+      }
+      open.push({ callId, original, prompt: cardPrompt });
     }
-    // Exactly one open task: it has to be the one. More than one and we would be guessing,
-    // so the progress waits for a title match instead of landing on the wrong card.
-    if (open.length === 1) {
-      const entry = open[0]!;
-      this.childCards.set(`${rootId}:${progress.childSessionId}`, entry);
-      return entry;
+
+    const fallbackSingle =
+      open.length === 1 && !(targetPrompt && open[0]!.prompt)
+        ? { callId: open[0]!.callId, original: open[0]!.original }
+        : undefined;
+    const chosen = promptMatch ?? titleMatch ?? fallbackSingle;
+    if (chosen) {
+      this.childCards.set(key, chosen);
+      return chosen;
     }
     return undefined;
+  }
+
+  private decorateChildCardInput(
+    original: string,
+    progress: ChildProgress | undefined,
+    rawInput: unknown,
+    normalize = false,
+  ): unknown {
+    const caption = progress ? childCaption(progress) : undefined;
+    const text = caption ? (original ? `${original} (${caption})` : caption) : original;
+    const base =
+      rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+        ? { ...(rawInput as Record<string, unknown>), ...(text ? { description: text } : {}) }
+        : text
+          ? { description: text }
+          : rawInput;
+    return normalize ? withClientInputKey(base, 'other', undefined, 'task') : base;
+  }
+
+  setChildSessionUpdates(enabled: boolean): void {
+    this.childSessionUpdates = enabled;
   }
 
   setAgentName(name: string | undefined): void {
@@ -1107,19 +1225,13 @@ export class AcpTranslator {
     // The title is checked on its own, not only when `name` is missing: `codex-acp`
     // sends `name: "exec_command"` WITH a subagent title, so a name-first chain would
     // never look at it. Gated on the agent name so no other adapter's prose is read.
-    const title = typeof update['title'] === 'string' ? update['title'] : '';
-    const looksLikeSubagent =
-      SUBAGENT_NAME.test(reportedName) || (isCodex && SUBAGENT_VERB_TITLE.test(title));
-
-    // Merge the input instead of replacing it. opencode's pending frame often carries
-    // only `{cwd}` and the command/query arrives with `in_progress`; publishing the
-    // pending snapshot made the TUI show "Writing command…" / "Searching web…" even
-    // after the tool finished (its row is only "complete" once input.command/query
-    // exists).
     const raw = update['rawInput'];
     const previous = this.toolInputs.get(callId);
     const merged = mergeToolInput(previous, raw);
     if (merged !== undefined) this.toolInputs.set(callId, merged);
+
+    const title = typeof update['title'] === 'string' ? update['title'] : '';
+    const isCodexSubagent = isCodex && SUBAGENT_VERB_TITLE.test(title);
 
     const toolKey = this.toolPartKey(record.session.id, callId);
     const partId = this.toolParts.get(toolKey);
@@ -1158,7 +1270,16 @@ export class AcpTranslator {
     // from it would read our own synthesised field as if the agent had sent it.
     const resolvedName =
       knownName ??
-      (looksLikeSubagent ? 'task' : inferToolName(reportedName, update['kind'], merged, update['content']));
+      (isCodexSubagent
+        ? 'task'
+        : resolveSubagentOrInferToolName(
+            reportedName,
+            update['kind'],
+            merged,
+            update['content'],
+            update,
+            this.childSessionUpdates,
+          ));
     const presentation = resolveToolPresentation({
       name: resolvedName,
       rawInput: merged,
@@ -1170,7 +1291,25 @@ export class AcpTranslator {
       directory: record.session.directory,
     });
     this.toolFileSources.set(callId, presentation.fileSource);
-    const { name, normalizedInput: normalized } = presentation;
+    const childSubagentId = this.childMeta.get(callId)?.['subagent'];
+    const childProgress =
+      typeof childSubagentId === 'string'
+        ? this.children.get(record.session.id)?.get(childSubagentId)
+        : undefined;
+    const { name } = presentation;
+    let normalized = presentation.normalizedInput;
+    if (childProgress) {
+      const cardEntry = this.childCards.get(`${record.session.id}:${childProgress.childSessionId}`);
+      const baseDesc =
+        cardEntry?.original ??
+        (normalized &&
+        typeof normalized === 'object' &&
+        !Array.isArray(normalized) &&
+        typeof (normalized as Record<string, unknown>)['description'] === 'string'
+          ? String((normalized as Record<string, unknown>)['description'])
+          : '');
+      normalized = this.decorateChildCardInput(baseDesc, childProgress, normalized);
+    }
     if (knownName === undefined || knownName !== name) this.toolNames.set(callId, name);
 
     let id = partId;
@@ -1295,6 +1434,19 @@ export class AcpTranslator {
         },
         location: this.location,
       });
+    }
+
+    if (name === 'task') {
+      const byChild = this.children.get(record.session.id);
+      if (byChild) {
+        for (const pending of byChild.values()) {
+          if (this.childCards.has(`${record.session.id}:${pending.childSessionId}`)) continue;
+          const card = this.childCard(record.session.id, pending);
+          if (!card) continue;
+          const childTargetId = this.visibleChildTarget(record.session.id, pending.childSessionId);
+          this.emitChildCardUpdate(record, pending, card, childTargetId);
+        }
+      }
     }
   }
 
@@ -1558,6 +1710,9 @@ export const URL_KEYS = ['url', 'uri'] as const;
 /** `<Shell>` renders `cd <workdir> && <command>` from `input.workdir`. */
 const WORKDIR_KEYS = ['workdir', 'working_directory', 'workingdirectory', 'cwd'] as const;
 const WORKDIR_KEY_SET = new Set<string>(WORKDIR_KEYS);
+/** `<Subagent>` reads `input.description` and `input.agent` (`TypeName` / `subagent_type`). */
+const SUBAGENT_DESCRIPTION_KEYS = ['description', 'role', 'title'] as const;
+const SUBAGENT_AGENT_KEYS = ['agent', 'subagent_type', 'subagenttype', 'typename'] as const;
 
 function addClientStringKey(
   record: Record<string, unknown>,
@@ -1645,10 +1800,15 @@ export function withClientInputKey(input: unknown, kind: unknown, title: unknown
   const isWebsearch = normalizedTool === 'websearch';
   const isWebfetch = normalizedTool === 'webfetch' || (normalizedTool === undefined && k === 'fetch');
   const isShell = normalizedTool === 'shell' || normalizedTool === 'bash' || (normalizedTool === undefined && isExecuteLike);
+  const isSubagent = normalizedTool === 'task' || normalizedTool === 'subagent';
   if (isCodeSearchTool) addClientStringKey(record, added, 'pattern', PATTERN_KEYS);
   if (isWebsearch) addClientStringKey(record, added, 'query', QUERY_KEYS);
   if (isWebfetch) addClientStringKey(record, added, 'url', URL_KEYS);
   if (isShell) addClientStringKey(record, added, 'workdir', WORKDIR_KEYS);
+  if (isSubagent) {
+    addClientStringKey(record, added, 'description', SUBAGENT_DESCRIPTION_KEYS);
+    addClientStringKey(record, added, 'agent', SUBAGENT_AGENT_KEYS);
+  }
   return Object.keys(added).length === 0 ? input : { ...record, ...added };
 }
 
@@ -2030,11 +2190,50 @@ function toolNameFromInput(input: unknown, kind: unknown): string | undefined {
 }
 
 const SUBAGENT_NAME = /^(subagents?|task|agent)$/i;
+const VERB_SUBAGENT_NAME = /^(?:(?:invoke|spawn|run|launch|start|delegate)_?)?(?:subagents?|task|agent)$/i;
 /** `codex-acp` verb-prefixes its subagent activity instead of naming the tool. */
 const SUBAGENT_VERB_TITLE = /^(start|interact with|interrupt|complete) subagent\b/i;
 
-export function isSubagentToolName(reported: string): boolean {
-  return SUBAGENT_NAME.test(reported);
+function hasSessionIdField(obj: unknown): boolean {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const val = valueByKeyName(obj as Record<string, unknown>, ['sessionid', 'childsessionid', 'subagent']);
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+export function hasChildSessionReference(update: SessionUpdate | undefined, input?: unknown): boolean {
+  if (hasSessionIdField(input)) return true;
+  if (!update) return false;
+  const raw = update['rawOutput'];
+  const rawMeta =
+    raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as { metadata?: unknown }).metadata : undefined;
+  return (
+    hasSessionIdField(rawMeta) ||
+    hasSessionIdField(update['metadata']) ||
+    hasSessionIdField(update['_meta'])
+  );
+}
+
+export function isSubagentToolName(
+  reported: string,
+  options?: { allowVerbPrefixed?: boolean },
+): boolean {
+  if (SUBAGENT_NAME.test(reported)) return true;
+  return Boolean(options?.allowVerbPrefixed) && VERB_SUBAGENT_NAME.test(reported);
+}
+
+/** Shared live/replay tool-name resolution including gated verb-prefixed delegation tools. */
+export function resolveSubagentOrInferToolName(
+  reportedName: string,
+  kind: unknown,
+  input: unknown,
+  content?: unknown,
+  update?: SessionUpdate,
+  childSessionUpdates?: boolean,
+): string {
+  const allowVerbPrefixed = Boolean(childSessionUpdates) || hasChildSessionReference(update, input);
+  return isSubagentToolName(reportedName, { allowVerbPrefixed })
+    ? 'task'
+    : inferToolName(reportedName, kind, input, content);
 }
 
 /** Merge an incoming ACP `rawInput` update with the prior snapshot for the same call. */

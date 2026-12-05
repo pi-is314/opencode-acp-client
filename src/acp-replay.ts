@@ -14,11 +14,10 @@ import type { SessionUpdate } from './acp/types.js';
 import type { MetadataFileSource } from './translate/diffs.js';
 import {
   hasDiffContent,
-  inferToolName,
   isPartialToolInput,
-  isSubagentToolName,
   mergeToolInput,
   normalizePlanEntries,
+  resolveSubagentOrInferToolName,
   resolveToolPresentation,
   toolError,
   toolOutput as extractToolOutput,
@@ -56,6 +55,7 @@ export type HistoryPart =
 
 export interface HistoryReplayOptions {
   directory?: string;
+  childSessionUpdates?: boolean;
 }
 
 /**
@@ -117,10 +117,6 @@ interface ReplayToolTracker {
   reportedName: string;
   hasSubstantialInput: boolean;
   fileSource: MetadataFileSource;
-}
-
-function resolveReplayToolName(reportedName: string, kind: unknown, input: unknown, content: unknown): string {
-  return isSubagentToolName(reportedName) ? 'task' : inferToolName(reportedName, kind, input, content);
 }
 
 export function historyFromReplay(
@@ -238,7 +234,14 @@ export function historyFromReplay(
 
         const mergedInput = mergeToolInput(undefined, update['rawInput']);
         const substantial = (mergedInput !== undefined && !isPartialToolInput(mergedInput)) || hasDiffContent(update['content']);
-        const name = resolveReplayToolName(reportedName, kind, mergedInput, update['content']);
+        const name = resolveSubagentOrInferToolName(
+          reportedName,
+          kind,
+          mergedInput,
+          update['content'],
+          update,
+          options?.childSessionUpdates,
+        );
         const status = update['status'];
         const failed = isFailedStatus(status);
         const completed = failed || isCompletedStatus(status);
@@ -304,7 +307,14 @@ export function historyFromReplay(
             (gotDiff && tool.name !== 'write'))
         ) {
           tracker.hasSubstantialInput = true;
-          tool.name = resolveReplayToolName(tracker.reportedName, tracker.kind, tracker.rawInput, update['content']);
+          tool.name = resolveSubagentOrInferToolName(
+            tracker.reportedName,
+            tracker.kind,
+            tracker.rawInput,
+            update['content'],
+            update,
+            options?.childSessionUpdates,
+          );
         }
         const presentation = resolveToolPresentation({
           name: tool.name,
