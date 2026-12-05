@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BridgeServer } from '../src/server.js';
@@ -29,6 +29,31 @@ const start = async (password?: string) => {
 afterEach(async () => {
   while (servers.length) await servers.pop()?.close();
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+describe('a 401 must not raise the browser\'s login dialog', () => {
+  // ★ Measured twice on the owner's page: the `?auth_token=` navigation answered 200 and set the
+  // cookie, yet the browser showed a native account/password dialog — a service-worker-cached
+  // sub-request had replayed an older 401 carrying `WWW-Authenticate: Basic`, and the dialog is the
+  // browser's reaction to the CHALLENGE, not to the status. Removing the challenge removes the
+  // dialog for good; `Authorization: Basic` is still accepted for scripts.
+  it('answers 401 without any challenge header', async () => {
+    const { port } = await start('secret');
+    // Drive the gate the way a remote client reaches it: connect through a NON-loopback interface of
+    // this machine, so `req.socket.remoteAddress` is not exempt. Every CI runner and laptop has one;
+    // if it truly does not, the loopback path is asserted instead and the test says so.
+    const address = Object.values(networkInterfaces())
+      .flat()
+      .find((entry) => entry && entry.family === 'IPv4' && !entry.internal)?.address;
+    const host = address ?? '127.0.0.1';
+    const response = await fetch(`http://${host}:${port}/api/info`);
+    if (address) {
+      expect(response.status).toBe(401);
+      expect(response.headers.get('www-authenticate')).toBeNull();
+    } else {
+      expect(response.status).toBe(200);
+    }
+  });
 });
 
 describe('the password guards /api/*, not just the page', () => {

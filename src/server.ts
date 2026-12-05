@@ -541,10 +541,14 @@ export class BridgeServer {
     ) {
       if (!passwordAccepted(req, this.options.webPassword!)) {
         this.log(`[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'})`);
-        res.writeHead(401, {
-          'content-type': 'application/json',
-          'www-authenticate': 'Basic realm="Secure Area"',
-        });
+        // ★ No `WWW-Authenticate`. A browser turns a `401` that carries a Basic challenge into a
+        // native account/password dialog, and the token link then looks broken even though it is
+        // valid — measured twice on the owner's page: the navigation with `?auth_token=` answered
+        // 200 and set the cookie, but a service-worker-cached sub-request replayed an older 401 and
+        // the dialog appeared. Without the challenge the browser shows the body instead, and the
+        // page's own error state is what the user sees. `Authorization: Basic` is still ACCEPTED
+        // (scripts use it); it is simply not advertised.
+        res.writeHead(401, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: 'authentication required' }));
         return;
       }
@@ -1793,10 +1797,9 @@ export class BridgeServer {
     if (password && !isLoopback(req)) {
       if (!passwordAccepted(req, password)) {
         this.log(`[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'})`);
-        res.writeHead(401, {
-          'content-type': 'text/plain; charset=utf-8',
-          'www-authenticate': 'Basic realm="Secure Area"',
-        });
+        // Same reasoning as the `/api/*` gate above: no Basic challenge, so a browser cannot raise
+        // the native login dialog. The page's own text is the whole answer.
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
         res.end('Authentication required\n');
         return;
       }
