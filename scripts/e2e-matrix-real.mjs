@@ -55,7 +55,7 @@
  * The distinction matters: a BLOCKED cell is somebody's missing key, a FAIL cell is a lead.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -353,10 +353,19 @@ async function runCell(tui, agent) {
   const hermesHome = agent.id === 'hermes' ? join(work, 'hermes-home') : undefined;
   if (hermesHome) {
     mkdirSync(hermesHome, { recursive: true });
-    const source = join(homedir(), '.hermes');
-    for (const name of ['config.yaml', '.env']) {
-      const from = join(source, name);
-      if (existsSync(from)) symlinkSync(from, join(hermesHome, name));
+    // ★ COPY the operator's config in, and look for it where each platform keeps it.
+    //
+    // This used to `symlinkSync` from `~/.hermes` only. On Windows `%LOCALAPPDATA%\\hermes` is the
+    // real home (measured: `No .env found at C:\\Users\\…\\AppData\\Local\\hermes\\.env`), and a
+    // symlink there needs Developer Mode — so the throwaway home stayed EMPTY and every hermes cell
+    // died with `Internal error` while the very same binary started fine by hand. A copy works on
+    // all three platforms and still keeps the operator's real state untouched.
+    const local = process.env['LOCALAPPDATA'];
+    const candidates = [join(homedir(), '.hermes'), ...(local ? [join(local, 'hermes')] : [])];
+    const source = candidates.find((dir) => existsSync(dir));
+    for (const name of ['config.yaml', '.env', 'gateway_state.json']) {
+      const from = source ? join(source, name) : '';
+      if (from && existsSync(from)) copyFileSync(from, join(hermesHome, name));
     }
   }
   const kiroHome = agent.id === 'kiro' ? join(work, 'kiro-home') : undefined;
