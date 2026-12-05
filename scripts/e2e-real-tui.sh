@@ -44,6 +44,18 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# ★ Resolve the client from PATH when the home-relative default is absent.
+#
+# `$HOME/.opencode/bin/opencode` is where the official installer puts it, but this script's
+# `$HOME` is not always the owner's: the gate now gives every parallel slot its own HOME (so two
+# modes cannot fight over `tabs.json`/the db), and then this default points at a path that cannot
+# exist — measured: `pnpm verify` killed 20 of 21 real-TUI modes in ~1s each with
+# `no opencode TUI at <run-dir>/home-<port>/.opencode/bin/opencode (set OC=)`. Its sibling
+# `e2e-epilogue.sh` already falls back like this, which is why it was the one mode that survived.
+OC="${OC:-}"
+if [ -z "$OC" ] || [ ! -x "$OC" ]; then
+  OC="$(command -v opencode 2>/dev/null || true)"
+fi
 OC="${OC:-$HOME/.opencode/bin/opencode}"
 # ★ Pick a FREE port instead of a fixed 4811. A stale bridge from an earlier run that was
 # killed before its cleanup (or a crashed run) keeps 4811 listening; the new bridge then dies
