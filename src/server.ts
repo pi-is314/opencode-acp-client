@@ -5903,6 +5903,12 @@ export class BridgeServer {
                     `the usual cause is another process still holding it (this agent allows one writer per session).`,
                 );
                 replay.length = 0; // discard whatever half arrived
+                // Stop replay capture and unmute before opening the fallback session so
+                // early announcements and live updates on `fresh.sessionId` are not dropped
+                // or captured into `replay`.
+                collecting = false;
+                agent.off('update', onReplayUpdate);
+                loadTranslator?.unmute();
                 const fresh = await this.openNewAgentSession(record, agent, directory);
                 this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
                 this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);

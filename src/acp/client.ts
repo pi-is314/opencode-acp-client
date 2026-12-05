@@ -425,16 +425,10 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     this.pendingNewSessionCount += 1;
     try {
       const result = await this.request<SessionNewResponse>('session/new', { cwd, mcpServers: [] });
-      this.knownSessionIds.add(result.sessionId);
-      const state = this.catalog(result.sessionId);
-      const prevOptions = state.configOptions;
-      if (Array.isArray(result.configOptions)) {
-        state.configOptions = result.configOptions;
-        if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
-      }
-      this.syncDefaultEffort(state, prevOptions, state.configOptions);
-      this.noteStandardModels(result.sessionId, result);
-      this.noteStandardModes(result.sessionId, result);
+      // Keep buffering updates for this id until BridgeServer binds `record.acpSessionId`
+      // and calls `takeEarlyUpdates(result.sessionId)` on the resumption microtask.
+      this.claimedNewSessionIds.add(result.sessionId);
+      this.applySessionResponseCatalog(result.sessionId, result);
       if (process.env.OPENCODE_ACP_CLIENT_DUMP) {
         try {
           writeFileSync(process.env.OPENCODE_ACP_CLIENT_DUMP, JSON.stringify(result, null, 2));
@@ -447,17 +441,35 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       this.pendingNewSessionCount -= 1;
       if (this.pendingNewSessionCount === 0) {
         for (const id of this.earlyUpdates.keys()) {
-          if (!this.knownSessionIds.has(id)) this.earlyUpdates.delete(id);
+          if (!this.knownSessionIds.has(id) && !this.claimedNewSessionIds.has(id)) {
+            this.earlyUpdates.delete(id);
+          }
         }
       }
     }
   }
 
+  /** Apply authoritative `configOptions`/`models`/`modes` from a `session/new` or `session/load` reply. */
+  private applySessionResponseCatalog(sessionId: string, result: SessionNewResponse): void {
+    const state = this.catalog(sessionId);
+    const prevOptions = state.configOptions;
+    if (Array.isArray(result.configOptions)) {
+      state.configOptions = result.configOptions;
+      if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
+    }
+    this.syncDefaultEffort(state, prevOptions, state.configOptions);
+    this.noteStandardModels(sessionId, result);
+    this.noteStandardModes(sessionId, result);
+  }
+
   /**
    * Drain and return `session/update` frames that arrived for `sessionId` before its
-   * `session/new` response resolved (for example `available_commands_update`).
+   * `session/new` response resolved (for example `available_commands_update`), marking
+   * `sessionId` as bound so subsequent updates dispatch directly.
    */
   takeEarlyUpdates(sessionId: string): SessionUpdate[] {
+    this.claimedNewSessionIds.delete(sessionId);
+    this.knownSessionIds.add(sessionId);
     const queued = this.earlyUpdates.get(sessionId);
     if (!queued) return [];
     this.earlyUpdates.delete(sessionId);
@@ -465,6 +477,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   }
 
   private readonly knownSessionIds = new Set<string>();
+  private readonly claimedNewSessionIds = new Set<string>();
   private pendingNewSessionCount = 0;
   private readonly earlyUpdates = new Map<string, SessionUpdate[]>();
 
@@ -688,15 +701,9 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     // placeholder forever after a restart, the client showed `model-1 (unavailable)`
     // and refused to submit. The response wins when it carries options; when it does
     // not, whatever the notifications already applied stands.
-    if (Array.isArray(result.configOptions)) {
-      const state = this.catalog(sessionId);
-      const prevOptions = state.configOptions;
-      state.configOptions = result.configOptions;
-      if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
-      this.syncDefaultEffort(state, prevOptions, state.configOptions);
-    }
-    this.noteStandardModels(sessionId, result);
-    this.noteStandardModes(sessionId, result);
+    // The response wins when it carries options; when it does not, whatever the
+    // notifications already applied stands.
+    this.applySessionResponseCatalog(sessionId, result);
   }
 
   /**
@@ -953,6 +960,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   async dispose(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.claimedNewSessionIds.clear();
     this.earlyUpdates.clear();
     try {
       this.child.stdin.end();
@@ -1233,7 +1241,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     // replaying an early `config_option_update` afterward would clobber `standardModes` or
     // response-only fields. Buffer only non-config announcements (e.g. `available_commands_update`).
     if (
-      this.pendingNewSessionCount > 0 &&
+      (this.pendingNewSessionCount > 0 || this.claimedNewSessionIds.has(sessionId)) &&
       !this.knownSessionIds.has(sessionId) &&
       update.sessionUpdate !== 'config_option_update'
     ) {

@@ -1390,6 +1390,20 @@ describe('sharing one agent process between sessions', () => {
 });
 
 describe('concurrent turns on one connection', () => {
+  const activeSessions = async (url: string): Promise<Record<string, unknown>> =>
+    ((await (await fetch(`${url}/api/session/active`)).json()) as {
+      data: Record<string, unknown>;
+    }).data;
+
+  const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return false;
+  };
+
   it('holds one session without disturbing the other', async () => {
     // One connection now serves every session, so the property that matters is
     // isolation: a held turn must not block or leak into another session's turn.
@@ -1403,18 +1417,6 @@ describe('concurrent turns on one connection', () => {
         FAKE_ACP_HOLD_ON: 'HOLD_ME',
         FAKE_ACP_HOLD_RELEASE: release,
       });
-      const active = async (): Promise<Record<string, unknown>> =>
-        ((await (await fetch(`${url}/api/session/active`)).json()) as {
-          data: Record<string, unknown>;
-        }).data;
-      const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
-        const deadline = Date.now() + ms;
-        while (Date.now() < deadline) {
-          if (await predicate()) return true;
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        return false;
-      };
 
       const held = await createSession(url);
       const free = await createSession(url);
@@ -1425,12 +1427,12 @@ describe('concurrent turns on one connection', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ text: 'HOLD_ME' }),
       });
-      expect(await waitUntil(async () => (await active())[held] !== undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] !== undefined)).toBe(true);
 
       // B completes while A is still held — same connection, its own turn.
       await runTurn(url, free, 'second question');
 
-      const midflight = await active();
+      const midflight = await activeSessions(url);
       expect(midflight[held]).toBeDefined();
       expect(midflight[free]).toBeUndefined();
 
@@ -1440,7 +1442,7 @@ describe('concurrent turns on one connection', () => {
 
       // Release A; it finishes normally and B's transcript is byte-for-byte untouched.
       writeFileSync(release, 'go');
-      expect(await waitUntil(async () => (await active())[held] === undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] === undefined)).toBe(true);
       await heldTurn;
 
       const heldText = JSON.stringify(await messages(url, held));
@@ -1465,18 +1467,6 @@ describe('concurrent turns on one connection', () => {
         FAKE_ACP_HOLD_UPDATES: '1',
         FAKE_ACP_DELAY_SESSION_NEW_MS: '250',
       });
-      const active = async (): Promise<Record<string, unknown>> =>
-        ((await (await fetch(`${url}/api/session/active`)).json()) as {
-          data: Record<string, unknown>;
-        }).data;
-      const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
-        const deadline = Date.now() + ms;
-        while (Date.now() < deadline) {
-          if (await predicate()) return true;
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-        return false;
-      };
 
       const held = await createSession(url);
       const heldTurn = fetch(`${url}/api/session/${held}/prompt`, {
@@ -1484,7 +1474,7 @@ describe('concurrent turns on one connection', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ text: 'HOLD_ME' }),
       });
-      expect(await waitUntil(async () => (await active())[held] !== undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] !== undefined)).toBe(true);
 
       // Create a brand-new session on the same pooled connection while `held` is actively streaming.
       const createdRes = await fetch(`${url}/api/session`, {
@@ -1499,7 +1489,7 @@ describe('concurrent turns on one connection', () => {
       const fresh = ((await createdRes.json()) as { data: Info }).data.id;
 
       // The brand-new session must be idle with an empty transcript (no leaked tools or stuck busy).
-      expect((await active())[fresh]).toBeUndefined();
+      expect((await activeSessions(url))[fresh]).toBeUndefined();
       expect(await messages(url, fresh)).toEqual([]);
       expect(logs.some((line) => line.includes('deferring mode'))).toBe(false);
 
@@ -1512,7 +1502,7 @@ describe('concurrent turns on one connection', () => {
       expect(freshText).not.toContain('held-stream-');
 
       writeFileSync(release, 'go');
-      expect(await waitUntil(async () => (await active())[held] === undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] === undefined)).toBe(true);
       await heldTurn;
     } finally {
       deferredRemovals.push(dir);
@@ -1562,10 +1552,17 @@ describe('concurrent turns on one connection', () => {
         expect(names).toContain('status');
       }
 
-      const activeBody = (await (await fetch(`${url}/api/session/active`)).json()) as {
-        data: Record<string, unknown>;
-      };
-      expect(activeBody.data).toEqual({});
+      const modelRes = await fetch(`${url}/api/model`);
+      expect(modelRes.status).toBe(200);
+      const modelBody = (await modelRes.json()) as { data: Array<{ providerID?: string; id?: string }> };
+      expect(modelBody.data.map((m) => `${m.providerID}/${m.id}`)).toContain('fake/model-1');
+
+      const agentRes = await fetch(`${url}/api/agent`);
+      expect(agentRes.status).toBe(200);
+      const agentBody = (await agentRes.json()) as { data: Array<{ id?: string }> };
+      expect(agentBody.data.map((a) => a.id)).toContain('auto');
+
+      expect(await activeSessions(url)).toEqual({});
     } finally {
       deferredRemovals.push(dir);
     }
