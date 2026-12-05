@@ -265,30 +265,40 @@ is_pid_finished() {
 
 spawn_case() {
   local slug="$1" port="$2" art_dir="$3" log_file="$4"
+  # ★ One state root PER SLOT. #29 parallelised these modes while every slot shared the gate's single
+  # `OPENCODE_ACP_CLIENT_STATE`, and that root also holds the agent-endpoint registry
+  # (`agents/<slug>.json`). Every real-TUI mode starts a bridge for the same agent command
+  # (`node tests/fake-acp-agent.mjs`), so the second slot's `serve` was refused by the one-writer
+  # guard — measured: 17 of 21 modes died at "the adapter never came up" with a 0-byte bridge log,
+  # deterministically, in two independent runs. A per-slot state root keeps the isolation property
+  # ("never touch the owner's state") and removes the collision.
+  local slot_state="${VERIFY_OWN_STATE:-$(dirname "$art_dir")}/slot-${port:-0}"
+  mkdir -p "$slot_state"
+  local slot_env=(OPENCODE_ACP_CLIENT_STATE="$slot_state" OPENCODE_ACP_CLIENT_SESSION_MAP="$slot_state/sessions.json" OPENCODE_ACP_CLIENT_DAEMONS="$slot_state/daemons")
   case "$slug" in
     rendering)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     patrol)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=patrol \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=patrol \
         PROMPT_TEXT="patrol anchor line" REPLY_TEXT="PONG_FROM_AGENT" FAKE_ACP_REPLY="PONG_FROM_AGENT" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     entry-shell)
-      ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
+      env "${slot_env[@]}" ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     cancel)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=cancel \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=cancel \
         FAKE_ENV="FAKE_ACP_HANG=1 FAKE_ACP_HANG_TOOL=1 FAKE_ACP_MODELS=1" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     epilogue)
-      ARTIFACTS_DIR="$art_dir" OC="${OC:-}" \
+      env "${slot_env[@]}" ARTIFACTS_DIR="$art_dir" OC="${OC:-}" \
         bash scripts/e2e-epilogue.sh >"$log_file" 2>&1 &
       ;;
     *)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE="$slug" \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE="$slug" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
   esac
