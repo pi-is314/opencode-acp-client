@@ -70,6 +70,30 @@ On Debian the unit suite also passes when launched from **PowerShell 7.4** (`pws
 Windows runs typecheck and the unit suite on `windows-latest`; its TUI is not
 measured (see [Windows](#windows)).
 
+## v2.4.1 → v2.4.4: what moved on the surface, and what we do about it
+
+Measured by diffing the upstream protocol/schema/client packages between the two tags. Nothing here
+broke this bridge; the list exists so the next reader does not have to re-derive it.
+
+**Twenty new HTTP endpoints, all under `/api/experimental/`**: `blob.*` (list/create/get/content/
+update/remove — `blob.get` was also renamed from `:id` to `:blobID`), the `push.*` group (devices,
+per-session bells, "pause all notifications"), `machine.*` (list/add/remove/update — a remote
+machine's self-update), `space.*` (write/sync/subscribe/unsubscribe/reset), `experimental.flag.get`
+and `skill.file`. **The TUI and the client's solid store reference none of them** (grep: zero hits).
+They serve opencode's own new surfaces (phone push, shared spaces, blob dedup, multi-machine
+management) and are deliberately **not implemented**; an unknown route answers a well-shaped empty
+envelope, so an accidental call cannot crash a client.
+
+**One new event the client handles: `location.shutdown`** — ephemeral, empty schema, broadcast when
+a server shuts down gracefully. This bridge does not emit it: a client sees a stop as a closed
+stream and reconnects. A UX difference, not a break.
+
+**`session.synthetic` is real** (a loading notice during a slow `session/load`).
+
+**`session.revert.stage` / `session.revert.commit`** (the "undo when interrupting before the model
+answers" gesture) have **no ACP counterpart**, so `/undo` keeps failing through the declared
+unsupported-verb path rather than pretending.
+
 ## Verifying a version
 
 ```bash

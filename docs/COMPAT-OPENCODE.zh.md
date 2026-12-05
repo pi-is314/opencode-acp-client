@@ -64,6 +64,18 @@ macOS 上还跑过若干中间版本（v2.2.7 等），逐条记在上面的版�
 **PowerShell 7.4**（`pwsh`）的启动方式。Windows 在 `windows-latest` 上跑 typecheck
 与单测，TUI 未实测（见 [Windows](#windows) 一节）。
 
+## v2.4.1 → v2.4.4：协议面动了什么，我们怎么处理
+
+通过 diff 上游 protocol / schema / client 三个包得出。没有任何一条破坏了这个桥；写下来是为了下一个人不必再推一遍。
+
+**新增 20 个 HTTP 端点，全部在 `/api/experimental/` 下**：`blob.*`（含 `blob.get` 的 `:id` → `:blobID` 改名）、`push.*`（设备、按会话提醒、暂停全部通知）、`machine.*`（列出/添加/移除/远端自更新）、`space.*`、`experimental.flag.get`、`skill.file`。**TUI 与客户端的 solid store 一个都没引用**（grep 为 0）；它们服务于 opencode 自己的新功能，因此**刻意不实现**。未知路由仍回形状正确的空 envelope，误调用不会让客户端崩。
+
+**客户端新增处理的唯一事件是 `location.shutdown`**（ephemeral、空 payload，服务优雅关闭时广播）。本桥不发它：客户端把"停止"看成流关闭并重连，属 UX 差异。
+
+**`session.synthetic` 是真实事件**（慢速 `session/load` 时的加载提示）。
+
+**`session.revert.stage` / `session.revert.commit`**（模型回答前中断后可撤销）在 ACP 里没有对应方法，所以 `/undo` 继续按声明的 unsupported-verb 失败。
+
 ## 怎么验一个版本
 
 ```bash

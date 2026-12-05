@@ -238,31 +238,44 @@ is_pid_finished() {
 }
 
 spawn_case() {
+  # ★ Every real-TUI mode gets its OWN home and XDG roots inside the gate's temp run dir.
+  #
+  # #29 parallelised these modes, and without this they all write into the OWNER's state: the TUI
+  # child's per-agent tabs/db live under `~/.opencode-acp-client`, the session map under the same
+  # home, and the agent's own config under `~/.config`. Measured on this branch's gate as
+  # deterministic collisions; on main the effect is state pollution plus cross-mode races (two
+  # modes renaming tabs.json at once), which is exactly the class of flake that costs a whole run.
+  # A per-slot HOME is enough and needs no source change: everything the client roots by default
+  # follows it.
+  local slot_home="$TUI_RUN_DIR/home-$port"
+  mkdir -p "$slot_home"
+  local slot_env=(HOME="$slot_home" XDG_CONFIG_HOME="$slot_home/.config" XDG_STATE_HOME="$slot_home/.local/state" XDG_DATA_HOME="$slot_home/.local/share" XDG_CACHE_HOME="$slot_home/.cache")
+
   local slug="$1" port="$2" art_dir="$3" log_file="$4"
   case "$slug" in
     rendering)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     patrol)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=patrol \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=patrol \
         PROMPT_TEXT="patrol anchor line" REPLY_TEXT="PONG_FROM_AGENT" FAKE_ACP_REPLY="PONG_FROM_AGENT" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     entry-shell)
-      ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
+      env "${slot_env[@]}" ARTIFACTS_DIR="$art_dir" ENTRY=1 MODE=shell \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     cancel)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=cancel \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE=cancel \
         FAKE_ENV="FAKE_ACP_HANG=1 FAKE_ACP_HANG_TOOL=1 FAKE_ACP_MODELS=1" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
     epilogue)
-      ARTIFACTS_DIR="$art_dir" OC="${OC:-}" \
+      env "${slot_env[@]}" ARTIFACTS_DIR="$art_dir" OC="${OC:-}" \
         bash scripts/e2e-epilogue.sh >"$log_file" 2>&1 &
       ;;
     *)
-      PORT="$port" ARTIFACTS_DIR="$art_dir" MODE="$slug" \
+      env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" MODE="$slug" \
         bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
       ;;
   esac

@@ -1111,7 +1111,11 @@ describe('attachments', () => {
       text: 'what is this',
       files: [{ data: PNG, mime: 'image/png', name: 'dot.png' }],
     });
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    // ★ Wait for the CONDITION (its own log line), not for 600 ms: a loaded gate failed this and an
+    // idle machine passed it, which is the worst kind of red.
+    await until('the drop to be logged', () =>
+      logs.some((line) => line.includes('dropped unsupported prompt blocks: image')),
+    );
     expect(logs.join('\n')).toMatch(/dropped unsupported prompt blocks: image/);
     // And the user is told WHY, naming the agent's capability (not "something failed").
     const listed = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
@@ -1924,11 +1928,15 @@ describe('the title a restored tab shows', () => {
       const secondUrl = `http://${await second.listen().then((r) => `${r.host}:${r.port}`)}`;
       // GET /api/session runs the pre-created resume path.
       await fetch(`${secondUrl}/api/session`).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 600));
 
-      const restored = (await (await fetch(`${secondUrl}/api/session/${visible}`)).json()) as {
-        data: { title?: string; acpSessionId?: string };
-      };
+      // ★ The resume is asynchronous: poll the record's own pairing instead of sleeping 600 ms.
+      let restored!: { data: { title?: string; acpSessionId?: string } };
+      const deadline = Date.now() + 8000;
+      for (;;) {
+        restored = (await (await fetch(`${secondUrl}/api/session/${visible}`)).json()) as typeof restored;
+        if (restored.data.acpSessionId === acpId || Date.now() > deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
       expect(restored.data.acpSessionId).toBe(acpId);
       // The REAL name — no marker (the notice in the transcript explains the empty
       // history), and not the directory.
