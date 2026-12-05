@@ -568,6 +568,12 @@ export class BridgeServer {
         'set-cookie',
         authCookieHeader(req, cookieValue(this.cookieSecret())),
       );
+      // ★ Say it out loud. In the owner's report — "typing the token URL works, a hard reload does
+      // not" — the decisive question is whether the answer to the token navigation actually carried
+      // `Set-Cookie`; with the service worker in play the navigation can be served from cache and
+      // never reach us at all. A line here separates "we did not mint it" from "the browser dropped
+      // it", which no amount of guessing at the client can.
+      this.log(`[web] minted the session cookie for ${req.socket.remoteAddress ?? '?'} (${method} ${path})`);
     }
 
     // ★★ The password guards `/api/*`, not just the page.
@@ -590,8 +596,12 @@ export class BridgeServer {
         // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
         // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
         // — and that difference is the whole question when a token link 401s.
+        const presented = req.headers.cookie ?? '';
+        const hasOurs = presented.split(';').some((part) => part.trim().startsWith(`${AUTH_COOKIE}=`));
         const said = {
-          cookie: req.headers.cookie ? 'yes' : 'no',
+          // `stale` = a cookie we recognise by name but cannot verify with the current secret, which
+          // is what "minted before the secret existed / for another secret" looks like.
+          cookie: !presented ? 'no' : cookieMatches(req, this.cookieSecret()) ? 'ok' : hasOurs ? 'stale' : 'other',
           referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
           basic: req.headers.authorization ? 'yes' : 'no',
           query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
