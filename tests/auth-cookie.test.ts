@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AUTH_COOKIE, authCookieHeader, cookieToken, passwordAccepted, passwordRequiredFor } from '../src/web-proxy.js';
+import { AUTH_COOKIE, authCookieHeader, cookieMatches, cookieToken, cookieValue, passwordAccepted, passwordRequiredFor } from '../src/web-proxy.js';
 
 const request = (headers: Record<string, string> = {}, url = '/api/info') =>
   ({ url, headers, socket: { remoteAddress: '10.1.2.3' } }) as never;
@@ -46,6 +46,21 @@ describe('a pairing link signs a browser in past the first request', () => {
     expect(https).toContain('HttpOnly');
     expect(https).toContain('SameSite=Strict');
     expect(authCookieHeader(request(), 'abc')).not.toContain('; Secure');
+  });
+
+  it('mints a cookie from the secret, so it outlives a password rotation', () => {
+    // ★ Reported: "Command+R and every request 401s", with `cookie=yes` in the log — the browser held
+    // a cookie minted for an older password and the cached page never refreshed it. A cookie derived
+    // from a stable secret cannot go stale that way: same request, rotpated password, still accepted.
+    const secret = 'a'.repeat(64);
+    const minted = cookieValue(secret);
+    const header = `cookie: ${AUTH_COOKIE}=${minted}`;
+    expect(cookieMatches(request({ cookie: header.slice('cookie: '.length) }), secret)).toBe(true);
+    expect(cookieMatches(request({ cookie: header.slice('cookie: '.length) }), 'b'.repeat(64))).toBe(false);
+    expect(cookieMatches(request({ cookie: `${AUTH_COOKIE}=not-the-hmac` }), secret)).toBe(false);
+    expect(cookieMatches(request(), secret)).toBe(false);
+    // And it is NOT the password token: the two credentials are independent by construction.
+    expect(minted).not.toBe(token('s3cret'));
   });
 
   it('still demands a credential from a non-loopback caller without any of the three', () => {

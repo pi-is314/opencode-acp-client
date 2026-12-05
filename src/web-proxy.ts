@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -191,6 +192,37 @@ export function cookieToken(request: http.IncomingMessage): string | undefined {
     return decoded.slice(decoded.indexOf(':') + 1);
   }
   return undefined;
+}
+
+
+/**
+ * The value the session cookie carries: an HMAC of a fixed label under a secret that lives in the
+ * bridge's state directory. ★ It is deliberately NOT derived from the password.
+ *
+ * Measured on the owner's host: the browser kept presenting a cookie minted for an older password,
+ * the page (served from the service worker's cache) never received the fresh `Set-Cookie`, and a
+ * hard reload then answered `401 … cookie=yes` for every API call while the pairing token itself was
+ * valid. Clearing the cookie on 401 helped only after the page happened to reach the server. A
+ * password-independent cookie cannot go stale that way: it survives password rotation, browser
+ * reloads and a cached shell, and it is still revocable (delete the secret file, or rotate the
+ * password and the cookie stays valid — remove the file to invalidate everything).
+ */
+export function cookieValue(secret: string): string {
+  return createHmac('sha256', secret).update('oc_acp_auth:v1').digest('base64url');
+}
+
+/** Does this request carry a cookie minted from `secret`? Constant-time, length-guarded. */
+export function cookieMatches(request: http.IncomingMessage, secret: string): boolean {
+  const header = request.headers.cookie ?? '';
+  const expected = Buffer.from(cookieValue(secret));
+  for (const part of header.split(';')) {
+    const at = part.indexOf('=');
+    if (at < 0) continue;
+    if (part.slice(0, at).trim() !== AUTH_COOKIE) continue;
+    const value = Buffer.from(part.slice(at + 1).trim());
+    if (value.length === expected.length && timingSafeEqual(value, expected)) return true;
+  }
+  return false;
 }
 
 /** `Set-Cookie` for a request that just proved it holds the token. */

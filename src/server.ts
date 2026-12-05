@@ -47,11 +47,11 @@ export function modelValueParts(value: string): { providerID?: string; modelID: 
 
 import http from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import {
   AcpClient,
@@ -62,7 +62,16 @@ import {
   parseModelValue,
   resolveAdvertisedModelValue,
 } from './acp/client.js';
-import { AUTH_COOKIE, authCookieHeader, forwardStatic, isLoopback, passwordAccepted, passwordRequiredFor } from './web-proxy.js';
+import {
+  AUTH_COOKIE,
+  authCookieHeader,
+  cookieMatches,
+  cookieValue,
+  forwardStatic,
+  isLoopback,
+  passwordAccepted,
+  passwordRequiredFor,
+} from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { UPDATE } from './acp/types.js';
 import type {
@@ -89,6 +98,7 @@ import {
   type PromptBody,
   type ShellRecord,
 } from './contract.js';
+import { serviceDir } from './service.js';
 import { historyFromReplay } from './acp-replay.js';
 import type { HistoryEntry } from './acp-replay.js';
 import { projectMessage, specMessageId } from './project.js';
@@ -244,8 +254,16 @@ export interface BridgeServerOptions {
    * person bookmarks, and everything reachable through it can drive the agent.
    */
   webPassword?: string;
+  /**
+   * Secret behind the session cookie (default: created once in the state directory). Kept separate
+   * from `webPassword` on purpose: the cookie must survive a password rotation, or a cached page
+   * keeps presenting a stale one and every request it makes answers 401 — measured on the owner's
+   * host as `401 … cookie=yes` on a hard reload with a perfectly valid pairing token.
+   */
+  webCookieSecret?: string;
   /** `serve --cors`: allowed origins; empty means `*`. */
-  corsOrigins?: string[];  /** Override the stale active prompt retry delay (default `1_500` ms) for tests. */
+  corsOrigins?: string[];
+  /** Override the stale active prompt retry delay (default `1_500` ms) for tests. */
   stalePromptRetryDelayMs?: number;
   /** Override the startup prefetch focus-gap window (default `1_000` ms) for tests. */
   focusGapMs?: number;  onLog?: (line: string) => void;
@@ -498,6 +516,30 @@ export class BridgeServer {
 
   // ---------------------------------------------------------------- routing
 
+  /**
+   * The secret behind the session cookie. Created once in the bridge's state directory, so the cookie
+   * OUTLIVES a password rotation — which is the difference between "reload works" and the measured
+   * `401 … cookie=yes` after a hard reload with a stale cookie.
+   */
+  private cookieSecret(): string {
+    if (this.options.webCookieSecret) return this.options.webCookieSecret;
+    try {
+      const path = join(serviceDir(), 'web-secret');
+      const existing = readFileSync(path, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+      const fresh = randomBytes(32).toString('hex');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, fresh, { mode: 0o600 });
+      return fresh;
+    } catch {
+      // A read-only state dir must not take the page down: a per-process secret still works for the
+      // life of this bridge, it simply does not survive a restart.
+      this.fallbackCookieSecret ??= randomBytes(32).toString('hex');
+      return this.fallbackCookieSecret;
+    }
+  }
+  private fallbackCookieSecret?: string;
+
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const path = url.pathname;
@@ -519,7 +561,7 @@ export class BridgeServer {
     if (this.options.webPassword && url.searchParams.has('auth_token') && passwordAccepted(req, this.options.webPassword)) {
       res.setHeader(
         'set-cookie',
-        authCookieHeader(req, url.searchParams.get('auth_token') ?? ''),
+        authCookieHeader(req, cookieValue(this.cookieSecret())),
       );
     }
 
@@ -539,7 +581,7 @@ export class BridgeServer {
         ...(req.socket.remoteAddress ? { remoteAddress: req.socket.remoteAddress } : {}),
       })
     ) {
-      if (!passwordAccepted(req, this.options.webPassword!)) {
+      if (!passwordAccepted(req, this.options.webPassword!) && !cookieMatches(req, this.cookieSecret())) {
         // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
         // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
         // — and that difference is the whole question when a token link 401s.
@@ -1816,7 +1858,7 @@ export class BridgeServer {
     const password = this.options.webPassword;
     const isPage = path === '/' || path === '/index.html';
     if (password && !isLoopback(req)) {
-      if (!passwordAccepted(req, password)) {
+      if (!passwordAccepted(req, password) && !cookieMatches(req, this.cookieSecret())) {
         // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
         // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
         // — and that difference is the whole question when a token link 401s.
