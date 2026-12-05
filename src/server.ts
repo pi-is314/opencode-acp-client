@@ -525,8 +525,13 @@ export class BridgeServer {
     if (this.options.webCookieSecret) return this.options.webCookieSecret;
     try {
       const path = join(serviceDir(), 'web-secret');
-      const existing = readFileSync(path, 'utf8').trim();
-      if (existing.length >= 32) return existing;
+      // ★ `existsSync` first: reading a file that is not there throws ENOENT, and the old `try`
+      // swallowed that into the per-process fallback — so the secret was never written and every
+      // restart invalidated every cookie, which is the very bug this change exists to remove.
+      if (existsSync(path)) {
+        const existing = readFileSync(path, 'utf8').trim();
+        if (existing.length >= 32) return existing;
+      }
       const fresh = randomBytes(32).toString('hex');
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, fresh, { mode: 0o600 });
