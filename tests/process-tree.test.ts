@@ -88,6 +88,27 @@ describe('process tree', () => {
     expect(elapsed).toBeLessThan(200);
   });
 
+  it('names the missing command instead of calling it a crash', async () => {
+    // ★ Measured on the Windows VM: `qwen --acp` and `dsh --profile acp` were not installed, and
+    // every cell reported `agent exited: ACP connection closed` in about a second — which reads as
+    // a broken agent, not a missing one. On Windows a bare command goes through `cmd /d /s /c`, so
+    // there is no ENOENT to catch: cmd answers exit 1 and says "not recognized" on stderr.
+    const client = new AcpClient({
+      command: 'oc-acp-client-no-such-agent-binary',
+      args: ['--acp'],
+      onLog: () => {},
+    });
+    clients.push(client);
+    const failure = await client.initialize().then(
+      () => undefined,
+      (err: unknown) => err as Error & { code?: string },
+    );
+    expect(failure).toBeDefined();
+    expect(failure?.message).toContain('agent not found: oc-acp-client-no-such-agent-binary --acp');
+    expect(failure?.message).toContain('is it installed and on PATH?');
+    expect(failure?.code).toBe('agent-not-found');
+  });
+
   it('resolves dispose() promptly when the agent has already exited', async () => {
     const client = new AcpClient({
       command: process.execPath,

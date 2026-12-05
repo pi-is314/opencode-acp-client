@@ -254,6 +254,12 @@ export class AcpMethodNotFound extends AcpError {
 const UNKNOWN_UPDATES_SEEN = new Set<string>();
 
 export class AcpClient extends EventEmitter<AcpEvents> {
+  /** Why the agent never started, when we can tell (a missing command, not a crash). */
+  private spawnFailure?: AcpError;
+  /** Head of the agent's stderr, kept only to recognise a launch failure. */
+  private stderrTail = '';
+
+
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly timeoutMs: number;
   private readonly promptTimeoutMs: number;
@@ -367,16 +373,37 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       for (const line of chunk.split('\n')) {
         if (line.trim()) this.emit('log', `[agent] ${line}`);
       }
+      // Bounded: only the head of the stream can carry a launch failure.
+      if (this.stderrTail.length < 4096) this.stderrTail += chunk;
     });
 
     this.child.on('error', (err) => {
       this.emit('log', `[acp] failed to start the agent: ${err.message}`);
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') this.spawnFailure = this.notFoundError();
     });
     this.child.on('exit', (code, signal) => {
       this.closed = true;
-
+      // ★ A command that is not on PATH must not read as "the agent crashed".
+      //
+      // Measured on the Windows VM: `qwen --acp` and `dsh --profile acp` were not installed, so
+      // every cell came back `agent exited: ACP connection closed` in about a second — which reads
+      // as a broken agent rather than a missing one. On Windows a bare command goes through
+      // `cmd /d /s /c`, so there is no ENOENT to catch: cmd answers exit 1 and says
+      // "is not recognized as an internal or external command" on stderr.
+      if (code !== 0 && !this.spawnFailure && /not recognized as an internal or external command|command not found|No such file or directory/i.test(this.stderrTail)) {
+        this.spawnFailure = this.notFoundError();
+      }
       this.emit('exit', { code, signal });
     });
+  }
+
+  /** The sentence for "the command is not there", naming it so the user can install it. */
+  private notFoundError(): AcpError {
+    const typed = [this.options.command, ...(this.options.args ?? [])].join(' ').trim();
+    return new AcpError(
+      `agent not found: ${typed} (ENOENT) — is it installed and on PATH?`,
+      'agent-not-found',
+    );
   }
 
   get capabilities(): EffectiveCapabilities {
@@ -1298,7 +1325,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     timeoutMs: number | null = this.timeoutMs,
   ): Promise<T> {
     const conn = this.conn;
-    if (!conn) return Promise.reject(new AcpError('agent is not running', 'agent-exited'));
+    if (!conn) return Promise.reject(this.spawnFailure ?? new AcpError('agent is not running', 'agent-exited'));
 
     const send = (signal?: AbortSignal): Promise<T> =>
       (async () =>
@@ -1307,7 +1334,9 @@ export class AcpClient extends EventEmitter<AcpEvents> {
         })) as T)().catch((err: unknown) => {
         // A timeout aborts with our own error; that is the answer, not the SDK's.
         const reason = signal?.aborted ? signal.reason : undefined;
-        throw reason instanceof AcpError ? reason : translateSdkError(method, err);
+        // ★ A launch failure outranks the SDK's "connection closed": the transport went away
+        // BECAUSE the command was not there.
+        throw reason instanceof AcpError ? reason : (this.spawnFailure ?? translateSdkError(method, err));
       });
 
     if (timeoutMs === null || timeoutMs <= 0) return send();
