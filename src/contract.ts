@@ -292,6 +292,22 @@ export interface FormField {
   custom?: boolean;
 }
 
+/**
+ * `Form.Info.metadata.kind` — which dock the opencode web UI may mount for a pending form.
+ *
+ * Measured against `packages/app/src/session/requests/session-request-tree.ts`: its
+ * `sessionTreeRequest` keeps a request ONLY when `metadata.kind` is one of `question`,
+ * `websearch.provider` or `mcp-elicitation`; anything else is dropped after the store has already
+ * accepted the `form.created` frame, so the form exists server-side and is never shown. The tab then
+ * waits on an answer nobody can give.
+ *
+ * `mcp-elicitation` (not `question`) because the question dock renders only `string`/`multiselect`
+ * fields — a form carrying a `number`/`boolean` field would come up without that field and submit a
+ * schema-violating answer — while the elicitation dock renders the whole `Form.Field` union. The
+ * Rust TUI reads no `kind` at all, so this is inert there.
+ */
+export const FORM_KIND_ELICITATION = 'mcp-elicitation';
+
 export interface FormInfo {
   id: string;
   sessionID: string;

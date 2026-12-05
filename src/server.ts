@@ -86,6 +86,7 @@ import {
   type PermissionRequestInfo,
   type PromptBody,
   type ShellRecord,
+  FORM_KIND_ELICITATION,
 } from './contract.js';
 import { historyFromReplay } from './acp-replay.js';
 import type { HistoryEntry } from './acp-replay.js';
@@ -6163,6 +6164,9 @@ export class BridgeServer {
       id: formId,
       sessionID: record.session.id,
       title: 'Confirm model change',
+      // ★ Without this the web UI receives `form.created` and never mounts a dock, so the turn waits
+      // on an answer nobody can give. See FORM_KIND_ELICITATION.
+      metadata: { kind: FORM_KIND_ELICITATION },
       fields: [
         {
           key: 'decision',
@@ -6689,7 +6693,7 @@ export function formFromElicitation(sessionId: string, formId: string, request: 
     // only human-readable thing we have, so it becomes the form's heading.
     title: message || 'Input requested',
     fields: rendered,
-    ...(request.toolCallId ? { metadata: { toolCallId: request.toolCallId } } : {}),
+    metadata: { kind: FORM_KIND_ELICITATION, ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}) },
   };
 }
 

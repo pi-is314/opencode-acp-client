@@ -233,7 +233,9 @@ describe('formFromElicitation', () => {
       'frm_1',
       form({ a: { type: 'string' } }, { toolCallId: 'call-7' }),
     );
-    expect(mapped.metadata).toEqual({ toolCallId: 'call-7' });
+    // `kind` rides along: without it the web UI's request tree drops the form (see
+    // FORM_KIND_ELICITATION), so the tool call and the kind are both part of the contract.
+    expect(mapped.metadata).toEqual({ kind: 'mcp-elicitation', toolCallId: 'call-7' });
   });
 
   it('refuses a schema it cannot render completely, rather than showing part of it', () => {
