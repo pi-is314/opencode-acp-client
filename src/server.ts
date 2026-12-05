@@ -1808,6 +1808,14 @@ export class BridgeServer {
     //   resolver that will ask the service for one on first use. Checking only the URL made a
     //   daemon answer `404` for the page while its resolver sat unused (measured).
     if (!path.startsWith('/api/') && (this.options.webProxy || this.options.webProxyResolver)) {
+      if (path === '/sw.js') {
+        // ★ Not gated and not cached. See SELF_DESTRUCT_SW: this is how a stale worker gets replaced
+        // by one that unregisters itself, which is the only way a cached shell stops shadowing the
+        // bridge (the owner's HAR: 55 requests, zero cookies, zero Set-Cookie, mixed 200/401).
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(BridgeServer.SELF_DESTRUCT_SW);
+        return;
+      }
       await this.serveWebUi(req, res, method, path);
       return;
     }
@@ -1831,6 +1839,40 @@ export class BridgeServer {
    * ★ Assets stay public even when the password is required, exactly as on a real `opencode serve`:
    * the page has to paint before it can ask for one, and nothing in an asset is a secret.
    */
+  /**
+   * A service worker that deletes itself.
+   *
+   * ★ Measured from the owner's HAR (55 entries): **no request carried a cookie, no response carried
+   * `Set-Cookie`, and no request carried `?auth_token=`** — yet some `/api/*` calls answered 200.
+   * The only way that happens is the service worker serving a cached shell and cached API answers;
+   * the token navigation never reached the bridge, so the session cookie was never minted, and the
+   * 401s were the requests the worker does not cache. Re-typing the link cannot fix that, and the
+   * worker's own script is behind the same password, so it cannot even update.
+   *
+   * So the bridge answers `/sw.js` itself, WITHOUT auth and WITHOUT caching, with a worker whose
+   * whole job is `unregister()` + `caches.delete()`: the browser's update check fetches it, installs
+   * it, it unregisters the registration and clears the caches, and the next navigation goes to the
+   * network — where the pairing link works and mints the cookie. Nothing here serves the TUI; the
+   * client has no use for a worker of ours.
+   */
+  private static readonly SELF_DESTRUCT_SW = [
+    "self.addEventListener('install', () => { self.skipWaiting() })",
+    "self.addEventListener('activate', (event) => {",
+    '  event.waitUntil((async () => {',
+    '    try { await self.registration.unregister() } catch (error) {}',
+    '    try {',
+    '      const keys = await caches.keys()',
+    '      await Promise.all(keys.map((key) => caches.delete(key)))',
+    '    } catch (error) {}',
+    '    try {',
+    '      const clients = await self.clients.matchAll({ type: "window" })',
+    '      await Promise.all(clients.map((client) => client.navigate(client.url)))',
+    '    } catch (error) {}',
+    '  })())',
+    '})',
+    '',
+  ].join('\n');
+
   private async serveWebUi(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -1872,7 +1914,9 @@ export class BridgeServer {
 
     const password = this.options.webPassword;
     const isPage = path === '/' || path === '/index.html';
-    if (password && !isLoopback(req)) {
+    // The worker script is how a stale client gets UNSTUCK, so it must never need a credential.
+    const isWorker = path === '/sw.js';
+    if (password && !isLoopback(req) && !isWorker) {
       if (!passwordAccepted(req, password) && !cookieMatches(req, this.cookieSecret())) {
         // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
         // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
