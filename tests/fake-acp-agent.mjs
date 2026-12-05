@@ -1759,10 +1759,34 @@ async function onMessage(msg) {
           const release = process.env.FAKE_ACP_HOLD_RELEASE
           let done = false
           let timer
+          let streamTimer
+          let streamSeq = 0
+          const clearHoldTimers = () => {
+            if (timer) clearInterval(timer)
+            if (streamTimer) clearInterval(streamTimer)
+          }
+          if (process.env.FAKE_ACP_HOLD_UPDATES === '1') {
+            streamTimer = setInterval(() => {
+              if (done) return
+              streamSeq += 1
+              update(sessionId, {
+                sessionUpdate: 'tool_call',
+                toolCallId: `hold-read-${streamSeq}`,
+                title: 'read',
+                kind: 'read',
+                status: 'completed',
+                rawInput: { filePath: `src/held-${streamSeq}.ts` },
+              })
+              update(sessionId, {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `held-stream-${streamSeq} ` },
+              })
+            }, 25)
+          }
           const settle = (stopReason) => {
             if (done) return
             done = true
-            if (timer) clearInterval(timer)
+            clearHoldTimers()
             hangingPrompts.delete(sessionId)
             respond(msg.id, { stopReason })
           }
@@ -1771,7 +1795,7 @@ async function onMessage(msg) {
             timer = setInterval(() => {
               if (done || !existsSync(release)) return
               done = true
-              clearInterval(timer)
+              clearHoldTimers()
               hangingPrompts.delete(sessionId)
               void runPrompt(sessionId, msg.params?.prompt ?? []).then((result) => respond(msg.id, result))
             }, 50)

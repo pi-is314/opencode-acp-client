@@ -1451,6 +1451,125 @@ describe('concurrent turns on one connection', () => {
       deferredRemovals.push(dir);
     }
   });
+
+  it('does not leak streaming sibling updates into a new session created while session/new is in flight', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-concurrent-new-'));
+    const release = join(dir, 'release');
+    try {
+      const url = await start('rich-turn', {
+        FAKE_ACP_REPLY: 'concurrent-ok',
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_HOLD_ON: 'HOLD_ME',
+        FAKE_ACP_HOLD_RELEASE: release,
+        FAKE_ACP_HOLD_UPDATES: '1',
+        FAKE_ACP_DELAY_SESSION_NEW_MS: '250',
+      });
+      const active = async (): Promise<Record<string, unknown>> =>
+        ((await (await fetch(`${url}/api/session/active`)).json()) as {
+          data: Record<string, unknown>;
+        }).data;
+      const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          if (await predicate()) return true;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return false;
+      };
+
+      const held = await createSession(url);
+      const heldTurn = fetch(`${url}/api/session/${held}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'HOLD_ME' }),
+      });
+      expect(await waitUntil(async () => (await active())[held] !== undefined)).toBe(true);
+
+      // Create a brand-new session on the same pooled connection while `held` is actively streaming.
+      const createdRes = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent: 'auto',
+          model: { providerID: 'acp', id: 'model-1' },
+        }),
+      });
+      expect(createdRes.status).toBe(200);
+      const fresh = ((await createdRes.json()) as { data: Info }).data.id;
+
+      // The brand-new session must be idle with an empty transcript (no leaked tools or stuck busy).
+      expect((await active())[fresh]).toBeUndefined();
+      expect(await messages(url, fresh)).toEqual([]);
+      expect(logs.some((line) => line.includes('deferring mode'))).toBe(false);
+
+      // Its first prompt must run immediately (not queue) while `held` is still active.
+      await runTurn(url, fresh, 'fresh question');
+      expect(logs.some((line) => line.includes('queued prompt'))).toBe(false);
+      const freshText = JSON.stringify(await messages(url, fresh));
+      expect(freshText).toContain('fresh question');
+      expect(freshText).toContain('concurrent-ok');
+      expect(freshText).not.toContain('held-stream-');
+
+      writeFileSync(release, 'go');
+      expect(await waitUntil(async () => (await active())[held] === undefined)).toBe(true);
+      await heldTurn;
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
+
+  it('delivers pre-response available_commands_update and config_option_update on pooled concurrent session/new', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-pooled-cmds-'));
+    const dirA = join(dir, 'ws-a');
+    const dirB = join(dir, 'ws-b');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    try {
+      const url = await start('rich-turn', {
+        FAKE_ACP_COMMANDS: '1',
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_DELAY_SESSION_NEW_MS: '150',
+      });
+
+      // Warm the pooled connection first.
+      await createSession(url);
+
+      // Start two concurrent pooled `POST /api/session` calls in distinct directories.
+      const createInDir = (directory: string) =>
+        fetch(`${url}/api/session`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            location: { directory },
+            agent: 'auto',
+            model: { providerID: 'acp', id: 'model-1' },
+          }),
+        });
+      const [resA, resB] = await Promise.all([createInDir(dirA), createInDir(dirB)]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+
+      for (const workspaceDir of [dirA, dirB]) {
+        const cmdRes = await fetch(
+          `${url}/api/command?location[directory]=${encodeURIComponent(workspaceDir)}`,
+        );
+        expect(cmdRes.status).toBe(200);
+        const cmdBody = (await cmdRes.json()) as { data: Array<{ name: string }> };
+        const names = cmdBody.data.map((c) => c.name);
+        expect(names).toContain('greet');
+        expect(names).toContain('status');
+      }
+
+      const activeBody = (await (await fetch(`${url}/api/session/active`)).json()) as {
+        data: Record<string, unknown>;
+      };
+      expect(activeBody.data).toEqual({});
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
 });
 
 describe('a follow-up sent while a turn runs (the TUI sends delivery: steer)', () => {

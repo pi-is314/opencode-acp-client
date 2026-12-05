@@ -422,23 +422,51 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   }
 
   async newSession(cwd: string): Promise<SessionNewResponse> {
-    const result = await this.request<SessionNewResponse>('session/new', { cwd, mcpServers: [] });
-    const state = this.catalog(result.sessionId);
-    const prevOptions = state.configOptions;
-    state.configOptions = result.configOptions ?? [];
-    state.standardModels = undefined;
-    this.syncDefaultEffort(state, prevOptions, state.configOptions);
-    this.noteStandardModels(result.sessionId, result);
-    this.noteStandardModes(result.sessionId, result);
-    if (process.env.OPENCODE_ACP_CLIENT_DUMP) {
-      try {
-        writeFileSync(process.env.OPENCODE_ACP_CLIENT_DUMP, JSON.stringify(result, null, 2));
-      } catch {
-        /* diagnostics only */
+    this.pendingNewSessionCount += 1;
+    try {
+      const result = await this.request<SessionNewResponse>('session/new', { cwd, mcpServers: [] });
+      this.knownSessionIds.add(result.sessionId);
+      const state = this.catalog(result.sessionId);
+      const prevOptions = state.configOptions;
+      if (Array.isArray(result.configOptions)) {
+        state.configOptions = result.configOptions;
+        if (modelOptionValues(result.configOptions).length > 0) state.standardModels = undefined;
+      }
+      this.syncDefaultEffort(state, prevOptions, state.configOptions);
+      this.noteStandardModels(result.sessionId, result);
+      this.noteStandardModes(result.sessionId, result);
+      if (process.env.OPENCODE_ACP_CLIENT_DUMP) {
+        try {
+          writeFileSync(process.env.OPENCODE_ACP_CLIENT_DUMP, JSON.stringify(result, null, 2));
+        } catch {
+          /* diagnostics only */
+        }
+      }
+      return result;
+    } finally {
+      this.pendingNewSessionCount -= 1;
+      if (this.pendingNewSessionCount === 0) {
+        for (const id of this.earlyUpdates.keys()) {
+          if (!this.knownSessionIds.has(id)) this.earlyUpdates.delete(id);
+        }
       }
     }
-    return result;
   }
+
+  /**
+   * Drain and return `session/update` frames that arrived for `sessionId` before its
+   * `session/new` response resolved (for example `available_commands_update`).
+   */
+  takeEarlyUpdates(sessionId: string): SessionUpdate[] {
+    const queued = this.earlyUpdates.get(sessionId);
+    if (!queued) return [];
+    this.earlyUpdates.delete(sessionId);
+    return queued;
+  }
+
+  private readonly knownSessionIds = new Set<string>();
+  private pendingNewSessionCount = 0;
+  private readonly earlyUpdates = new Map<string, SessionUpdate[]>();
 
   /**
    * Per-SESSION catalogs: the config options, standard `models`, and legacy `modes` lists
@@ -645,6 +673,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     if (!this.capabilities.loadSession) {
       throw new AcpMethodNotFound('session/load');
     }
+    this.knownSessionIds.add(sessionId);
     const result = await this.request<SessionNewResponse>('session/load', {
       sessionId,
       cwd,
@@ -691,6 +720,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     if (!this.capabilities.resumeSessions) {
       throw new AcpMethodNotFound('session/resume');
     }
+    this.knownSessionIds.add(sessionId);
     const result = await this.request<SessionNewResponse>('session/resume', { sessionId, cwd });
     const state = this.catalog(sessionId);
     const prevOptions = state.configOptions;
@@ -923,6 +953,7 @@ export class AcpClient extends EventEmitter<AcpEvents> {
   async dispose(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.earlyUpdates.clear();
     try {
       this.child.stdin.end();
     } catch {
@@ -1196,7 +1227,28 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       ...(paramsMeta && typeof paramsMeta === 'object' ? (paramsMeta as Record<string, unknown>) : {}),
       ...(updateMeta && typeof updateMeta === 'object' ? (updateMeta as Record<string, unknown>) : {}),
     };
-    this.emit('update', sessionId, Object.keys(meta).length > 0 ? { ...update, _meta: meta } : update);
+    const normalized = Object.keys(meta).length > 0 ? { ...update, _meta: meta } : update;
+    // `config_option_update` is already applied directly to `this.catalog(sessionId)` above
+    // (and `session/new`'s response is authoritative for `configOptions`/`models`/`modes`), so
+    // replaying an early `config_option_update` afterward would clobber `standardModes` or
+    // response-only fields. Buffer only non-config announcements (e.g. `available_commands_update`).
+    if (
+      this.pendingNewSessionCount > 0 &&
+      !this.knownSessionIds.has(sessionId) &&
+      update.sessionUpdate !== 'config_option_update'
+    ) {
+      let buffered = this.earlyUpdates.get(sessionId);
+      if (!buffered) {
+        if (this.earlyUpdates.size >= 32) {
+          const oldest = this.earlyUpdates.keys().next().value;
+          if (oldest !== undefined) this.earlyUpdates.delete(oldest);
+        }
+        buffered = [];
+        this.earlyUpdates.set(sessionId, buffered);
+      }
+      buffered.push(normalized);
+    }
+    this.emit('update', sessionId, normalized);
   }
 
   /**
