@@ -73,6 +73,7 @@ import type {
   SessionConfigOption,
   SessionConfigSelectGroup,
   SessionConfigSelectOption,
+  SessionNewResponse,
   SessionUpdate,
 } from './acp/types.js';
 import {
@@ -4779,72 +4780,98 @@ export class BridgeServer {
     if (this.wiredTranslators.get(`${record.session.id}:child`) !== agent) {
       this.wiredTranslators.set(`${record.session.id}:child`, agent);
       agent.on('child', (rootSessionId, event) => {
-        if (record.acpSessionId && rootSessionId !== record.acpSessionId) return;
+        if (!record.acpSessionId || rootSessionId !== record.acpSessionId) return;
         this.translators.get(record.session.id)?.applyChildUpdate(record, event);
       });
     }
     agent.on('update', (sessionId, update) => {
-      // Filter by the agent's own session id only once the pair is known. Each record
-      // owns exactly one agent process, so before the pairing lands (during
-      // session/new, whose notifications arrive before the response resolves) every
-      // update already belongs to this record — and requiring a match here dropped
-      // the agent's start-up announcements (available_commands_update among them):
-      // the notification names the fresh agent id while record.acpSessionId is still
-      // unset, so the guard returned and the commands never landed.
-      if (record.acpSessionId && sessionId !== record.acpSessionId) return;
-      // The agent changed its own configuration. That is session state, not
-      // transcript, so it must not reach the translator (which would log it as
-      // an unknown update and drop it).
-      if (update.sessionUpdate === UPDATE.configOptionUpdate) {
-        this.applyConfigOptionUpdate(record, agent, update);
-        return;
-      }
-      if (update.sessionUpdate === UPDATE.currentModeUpdate) {
-        const nextMode = typeof update['currentModeId'] === 'string' ? update['currentModeId'] : undefined;
-        if (nextMode) {
-          agent.applyCurrentMode(record.acpSessionId ?? sessionId, nextMode);
-          this.applyAgentModeUpdate(record, nextMode);
-        }
-        return;
-      }
-      // The agent's slash commands (dsh advertises ~45, most of them skill runners).
-      // Store them per session and tell the client to re-read `GET /api/command`: its
-      // store has a dedicated `command.updated` case that invalidates and re-syncs
-      // exactly that route, which is how these reach the palette — previously they were
-      // logged and dropped, so the agent's own commands (its skill runners) could never be triggered from
-      // this TUI while the same agent's own web UI runs them fine.
-      if (update.sessionUpdate === UPDATE.availableCommandsUpdate) {
-        const raw = update['availableCommands'] as
-          | Array<{ name?: unknown; description?: unknown; input?: { hint?: unknown } }>
-          | undefined;
-        const commands = (raw ?? [])
-          .filter((cmd): cmd is { name: string; description?: string; input?: { hint?: string } } =>
-            typeof cmd?.name === 'string' && cmd.name.length > 0)
-          .map((cmd) => ({
-            name: cmd.name,
-            ...(typeof cmd.description === 'string' ? { description: cmd.description } : {}),
-            ...(typeof cmd.input?.hint === 'string' ? { input: { hint: cmd.input.hint } } : {}),
-          }));
-        record.commands = commands;
-        const directory = record.directory ?? this.options.directory;
-        const fingerprint = JSON.stringify(this.commandListForDirectory(directory));
-        if (
-          this.emitIfFingerprintChanged(
-            this.lastCommandFingerprints,
-            directory,
-            fingerprint,
-            EVENT.commandUpdated,
-            this.location,
-          )
-        ) {
-          this.log(`[bridge] agent offers ${commands.length} slash command(s)`);
-        }
-        return;
-      }
-      translator.apply(record, update);
+      // Pooled connections multiplex multiple ACP sessions on one process, so an
+      // unbound record (waiting on session/new) must never accept updates before its
+      // own ACP session id is known — pre-response updates for that id are buffered
+      // by AcpClient and drained once session/new resolves.
+      if (!record.acpSessionId || sessionId !== record.acpSessionId) return;
+      this.applyAgentUpdate(record, agent, translator, update);
     });
     this.wireAgentLogging(agent);
     return translator;
+  }
+
+  /** Apply one `session/update` routed to `record` (live or drained from pre-bind buffer). */
+  private applyAgentUpdate(
+    record: SessionRecord,
+    agent: AcpClient,
+    translator: AcpTranslator,
+    update: SessionUpdate,
+  ): void {
+    // The agent changed its own configuration. That is session state, not
+    // transcript, so it must not reach the translator (which would log it as
+    // an unknown update and drop it).
+    if (update.sessionUpdate === UPDATE.configOptionUpdate) {
+      this.applyConfigOptionUpdate(record, agent, update);
+      return;
+    }
+    if (update.sessionUpdate === UPDATE.currentModeUpdate) {
+      const nextMode = typeof update['currentModeId'] === 'string' ? update['currentModeId'] : undefined;
+      if (nextMode && record.acpSessionId) {
+        agent.applyCurrentMode(record.acpSessionId, nextMode);
+        this.applyAgentModeUpdate(record, nextMode);
+      }
+      return;
+    }
+    // The agent's slash commands (dsh advertises ~45, most of them skill runners).
+    // Store them per session and tell the client to re-read `GET /api/command`: its
+    // store has a dedicated `command.updated` case that invalidates and re-syncs
+    // exactly that route, which is how these reach the palette — previously they were
+    // logged and dropped, so the agent's own commands (its skill runners) could never be triggered from
+    // this TUI while the same agent's own web UI runs them fine.
+    if (update.sessionUpdate === UPDATE.availableCommandsUpdate) {
+      const raw = update['availableCommands'] as
+        | Array<{ name?: unknown; description?: unknown; input?: { hint?: unknown } }>
+        | undefined;
+      const commands = (raw ?? [])
+        .filter((cmd): cmd is { name: string; description?: string; input?: { hint?: string } } =>
+          typeof cmd?.name === 'string' && cmd.name.length > 0)
+        .map((cmd) => ({
+          name: cmd.name,
+          ...(typeof cmd.description === 'string' ? { description: cmd.description } : {}),
+          ...(typeof cmd.input?.hint === 'string' ? { input: { hint: cmd.input.hint } } : {}),
+        }));
+      record.commands = commands;
+      const directory = record.directory ?? this.options.directory;
+      const fingerprint = JSON.stringify(this.commandListForDirectory(directory));
+      if (
+        this.emitIfFingerprintChanged(
+          this.lastCommandFingerprints,
+          directory,
+          fingerprint,
+          EVENT.commandUpdated,
+          this.location,
+        )
+      ) {
+        this.log(`[bridge] agent offers ${commands.length} slash command(s)`);
+      }
+      return;
+    }
+    translator.apply(record, update);
+  }
+
+  /**
+   * Open a fresh ACP session, bind `record.acpSessionId`, ensure the translator is
+   * wired, and replay any pre-response `session/update` notifications for that id.
+   */
+  private async openNewAgentSession(
+    record: SessionRecord,
+    agent: AcpClient,
+    directory: string,
+  ): Promise<SessionNewResponse> {
+    const session = await agent.newSession(directory);
+    record.acpSessionId = session.sessionId;
+    record.session.acpSessionId = session.sessionId;
+    const translator = this.attachTranslator(record, agent);
+    for (const update of agent.takeEarlyUpdates(session.sessionId)) {
+      this.applyAgentUpdate(record, agent, translator, update);
+    }
+    return session;
   }
 
   /**
@@ -5878,9 +5905,13 @@ export class BridgeServer {
                     `the usual cause is another process still holding it (this agent allows one writer per session).`,
                 );
                 replay.length = 0; // discard whatever half arrived
-                const fresh = await agent.newSession(directory);
-                record.acpSessionId = fresh.sessionId;
-                record.session.acpSessionId = fresh.sessionId;
+                // Stop replay capture and unmute before opening the fallback session so
+                // early announcements and live updates on `fresh.sessionId` are not dropped
+                // or captured into `replay`.
+                collecting = false;
+                agent.off('update', onReplayUpdate);
+                loadTranslator?.unmute();
+                const fresh = await this.openNewAgentSession(record, agent, directory);
                 this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
                 this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
                 if (agent.configOptionsFor(fresh.sessionId).length > 0) {
@@ -5988,9 +6019,7 @@ export class BridgeServer {
                 // should read that way.
                 `Agent resume failed: so a new conversation was started here. The agent said: ${text}`,
               );
-              const fresh = await agent.newSession(directory);
-              record.acpSessionId = fresh.sessionId;
-              record.session.acpSessionId = fresh.sessionId;
+              const fresh = await this.openNewAgentSession(record, agent, directory);
               this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
               this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
               if (agent.configOptionsFor(fresh.sessionId).length > 0) {
@@ -6018,9 +6047,7 @@ export class BridgeServer {
             record,
             'Cannot resume: this agent has no session/resume capability, so a new conversation was started here',
           );
-          const rescued = await agent.newSession(directory);
-          record.acpSessionId = rescued.sessionId;
-          record.session.acpSessionId = rescued.sessionId;
+          const rescued = await this.openNewAgentSession(record, agent, directory);
           this.log(`[bridge] new agent session ${rescued.sessionId} under '${record.session.id}'`);
           this.rememberPairing(record.session.id, rescued.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
           if (agent.configOptionsFor(rescued.sessionId).length > 0) {
@@ -6030,9 +6057,11 @@ export class BridgeServer {
           await this.reconcileSessionConfig(record, agent, rescued.sessionId);
           return { agent, sessionId: rescued.sessionId };
         }
-        const session = await agent.newSession((record.directory ?? this.options.directory));
-        record.acpSessionId = session.sessionId;
-        record.session.acpSessionId = session.sessionId;
+        const session = await this.openNewAgentSession(
+          record,
+          agent,
+          record.directory ?? this.options.directory,
+        );
         const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
         const savedSessionModel =
           this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
@@ -6052,13 +6081,6 @@ export class BridgeServer {
         );
         this.sessionMap.flush();
         this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
-        // Attach here, not only on the first prompt: the agent announces things as it
-        // comes up — `available_commands_update` among them (dsh sends ~45 commands right
-        // after session/new) — and without a listener they were dropped, which is why
-        // GET /api/command answered an empty palette even after the agent had started.
-        // The prompt path's `?? attachTranslator` stays idempotent; the load branch above
-        // keeps its own replay collector and is deliberately not doubled.
-        this.attachTranslator(record, agent);
         if (agent.configOptionsFor(session.sessionId).length > 0) {
           this.adoptCatalogModels();
           this.emitModelUpdated(record);
