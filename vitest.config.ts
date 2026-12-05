@@ -21,7 +21,11 @@ export default defineConfig({
     // never reached. It never failed when that file ran alone.
     //
     // Same reasoning as the line above: this is headroom for a real socket, not a licence to hang.
-    hookTimeout: 20_000,
+    //
+    // ★ Raised past the production timeouts on purpose: a teardown is not a behaviour, and a test
+    // must never fail because the machine was busy while it closed sockets. `BridgeServer.close()`
+    // now force-closes its connections, so this is the belt to that fix, not the only remedy.
+    hookTimeout: 60_000,
     // The bridge writes its session-id map from inside the test process; this points it at a
     // scratch file so the suite can never touch the user's real state directory.
     setupFiles: ['tests/setup-env.ts'],

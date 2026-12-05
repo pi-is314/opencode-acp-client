@@ -515,7 +515,16 @@ export class BridgeServer {
     this.agents.clear();
     await new Promise<void>((resolve) => {
       if (!this.server) return resolve();
-      this.server.close(() => resolve());
+      const server = this.server;
+      server.close(() => resolve());
+      // ★ Do not wait for connections that will never end on their own.
+      //
+      // `close()` only calls back once every socket is gone, and a client can hold a keep-alive
+      // connection — or an SSE stream it never closed — for as long as it likes. Measured as a
+      // teardown that blew a 20 s hook timeout in `tests/server.test.ts` under the full suite's
+      // load, on a test whose body had run in 0.4 s. Closing the sockets makes teardown a function
+      // of what the bridge owns, not of what its clients do.
+      server.closeAllConnections?.();
     });
   }
 
