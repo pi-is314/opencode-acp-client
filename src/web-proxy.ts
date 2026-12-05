@@ -135,6 +135,16 @@ export function passwordAccepted(request: http.IncomingMessage, password: string
   if (token) {
     const decoded = decodeBase64(token);
     if (decoded !== undefined) presented = decoded.slice(decoded.indexOf(':') + 1);
+  } else if (refererToken(request) !== undefined) {
+    // ★ A page served from the service worker's cache never reaches the bridge, so the
+    // `?auth_token=` navigation that sets the cookie never happens — and every `/api/*` call from
+    // that cached page then arrives with no credential. Measured on the owner's host: the log
+    // showed repeated `401 GET /api/event` with NO preceding `GET /?auth_token=…`, i.e. the page
+    // came from cache. The browser still sends the initiating page's full URL as `Referer` for
+    // same-origin requests, token included, so accepting that token closes the gap without asking
+    // the user to unregister anything. It is not a weaker secret: whoever can set a Referer holding
+    // a valid token already has the token.
+    presented = refererToken(request);
   } else if (cookieToken(request) !== undefined) {
     // ★ The `?auth_token=` link signs a browser in, but only for the ONE request that carries it:
     // the page then fetches `/api/*` without the query, and the browser answered a `401` +
@@ -252,4 +262,20 @@ export function isLoopbackHost(address: string): boolean {
 
 export function isLoopback(request: http.IncomingMessage): boolean {
   return isLoopbackHost(request.socket.remoteAddress ?? '');
+}
+
+/** The `?auth_token=` of a same-origin `Referer` (a cached page's sub-requests carry it). */
+export function refererToken(request: http.IncomingMessage): string | undefined {
+  const referer = request.headers.referer;
+  if (typeof referer !== 'string' || referer.length === 0) return undefined;
+  let url: URL;
+  try {
+    url = new URL(referer);
+  } catch {
+    return undefined;
+  }
+  const token = url.searchParams.get('auth_token');
+  if (!token) return undefined;
+  const decoded = decodeBase64(token);
+  return decoded === undefined ? undefined : decoded.slice(decoded.indexOf(':') + 1);
 }

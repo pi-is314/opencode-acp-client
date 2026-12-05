@@ -22,6 +22,20 @@ describe('a pairing link signs a browser in past the first request', () => {
     expect(passwordAccepted(request(), 's3cret')).toBe(false);
   });
 
+  it('accepts the token a cached page carries in its Referer', () => {
+    // ★ A page served from the service worker cache never hits the bridge, so the `?auth_token=`
+    // navigation that would set the cookie never happens; the sub-requests then arrive bare, which
+    // is exactly the "every /api/event is 401" report. The same-origin Referer still carries the
+    // token, so it counts as a credential — it is the same secret, presented differently.
+    expect(
+      passwordAccepted(request({ referer: `https://host:12305/?auth_token=${token('s3cret')}` }), 's3cret'),
+    ).toBe(true);
+    expect(
+      passwordAccepted(request({ referer: `https://host:12305/?auth_token=${token('wrong')}` }), 's3cret'),
+    ).toBe(false);
+    expect(passwordAccepted(request({ referer: 'https://host:12305/api/info' }), 's3cret')).toBe(false);
+  });
+
   it('reads the token out of a cookie header with several entries', () => {
     expect(cookieToken(request({ cookie: `a=1; ${AUTH_COOKIE}=${token('s3cret')}; b=2` }))).toBe('s3cret');
   });
