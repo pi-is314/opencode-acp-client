@@ -71,7 +71,7 @@ test process, an explicit route table, and a hard failure on an unmatched reques
 | Official concept | Our equivalent | Where |
 |---|---|---|
 | `createEventStream()` — fake SSE server | a real `node:http` SSE client against the real hub, with `Last-Event-ID` support | `tests/server.test.ts` (`subscribe`/`openStream`) |
-| `createFetch()` — fake HTTP server | the real bridge on a real ephemeral port, plus the real ACP fake agent over stdio | `tests/scenarios.test.ts` (`start()`) |
+| `createFetch()` — fake HTTP server | the real bridge on a real ephemeral port, plus the real ACP fake agent over stdio | `tests/helpers/scenario-harness.ts` (`start()`) |
 | fake ACP **backend** | `tests/fake-acp-agent.mjs` — a real ACP child process with `FAKE_ACP_*` switches | `tests/fake-acp-agent.mjs` |
 | `testRender` component assertions | real `opencode` TUI inside `tmux`, asserted **by screen contents** | `scripts/e2e-real-tui.sh` |
 | `unexpected request:` hard failure | unknown route → `[bridge] unhandled route:` log + well-formed empty envelope; the OpenAPI probe fails on a wrong shape | `src/server.ts`, `scripts/check-openapi.py` |
@@ -107,7 +107,7 @@ Run this when a new opencode v2 release appears. Replace `<tag>` with the new ta
 
 3. **Translate each candidate into one of two shapes.**
    - *Bridge contract* → a Vitest case in `tests/server.test.ts` (SSE/HTTP lifecycle) or
-     `tests/scenarios.test.ts` (a scenario through the fake agent).
+     `tests/scenarios-*.test.ts` (a scenario through the fake agent).
    - *Screen behaviour* → a `MODE=` branch in `scripts/e2e-real-tui.sh`, asserted against the
      captured pane, with the pane saved under `.artifacts/`.
 
@@ -152,30 +152,30 @@ Column meaning:
 | `context/session-tabs.test.tsx:498` *refreshes server session times after terminal events* | after a terminal event, a subsequent `GET /api/session/:id` already carries the new `outcome`/`idle` | same case | ✓ |
 | `context/session-tabs.test.tsx:469` and `:517` *acknowledges viewed sessions even when tabs are disabled / only while focused* | `POST /api/session/:id/view {idle}` is accepted independently of any tab state | same case | ✓ |
 | `context/session-tabs.test.tsx:561` *retries a failed view acknowledgement* | a repeated `POST /view` with the same watermark is idempotent and safe | same case (stale/duplicate acknowledgement asserted harmless) | ✓ |
-| `context/session-tabs.test.tsx:454` *marks unread failed sessions with error styling* | `outcome: "failed"` reaches the session object | `tests/scenarios.test.ts` (error-turn) + `tests/server.test.ts` (view case asserts outcome) | ~ (outcome asserted; styling is the TUI's) |
+| `context/session-tabs.test.tsx:454` *marks unread failed sessions with error styling* | `outcome: "failed"` reaches the session object | `tests/scenarios-turns.test.ts` (error-turn) + `tests/server.test.ts` (view case asserts outcome) | ~ (outcome asserted; styling is the TUI's) |
 | `context/session-tabs.test.tsx:609` *distinguishes family questions and permissions…* | permission and form lifecycle events (`permission.asked/replied`, `form.created/cancelled`) must be correct for the *right* session | `tests/server.test.ts` — permission + form reconnect cases; `scripts/e2e-real-tui.sh MODE=permission / MODE=form` | ~ (background-*tab marker* itself is TUI-only) |
 
 ### 6.3 Prompts and transcript
 
 | Upstream (tag v2.0.28) | Contract for this bridge | Ours | Status |
 |---|---|---|---|
-| `cli/tui/data.test.tsx:3332` *admits prompts optimistically and reconciles with the durable echo* | the echo carries the client's id (`session.inbox.enqueued`), and the stored user row keeps that id | `tests/server.test.ts` — *does not leave an optimistic user row after a rejected prompt*; `tests/scenarios.test.ts` — prompt retry | ✓ |
-| `cli/tui/data.test.tsx:3434` *hydrates durable pending prompts into the visible transcript* | a retried prompt with the same id resolves to the existing row instead of duplicating | `tests/scenarios.test.ts` — *keeps one user row and one agent turn after a durable retry* | ✓ |
+| `cli/tui/data.test.tsx:3332` *admits prompts optimistically and reconciles with the durable echo* | the echo carries the client's id (`session.inbox.enqueued`), and the stored user row keeps that id | `tests/server.test.ts` — *does not leave an optimistic user row after a rejected prompt*; `tests/scenarios-turns.test.ts` — prompt retry | ✓ |
+| `cli/tui/data.test.tsx:3434` *hydrates durable pending prompts into the visible transcript* | a retried prompt with the same id resolves to the existing row instead of duplicating | `tests/scenarios-turns.test.ts` — *keeps one user row and one agent turn after a durable retry* | ✓ |
 | `cli/tui/data.test.tsx:3548` *rolls back an optimistic prompt the server rejected* | a rejected prompt returns 4xx and stores **no** user row | `tests/server.test.ts` — rejected prompt case | ✓ |
 | `cli/tui/data.test.tsx:855` *completes exploration and keeps live rows when a queued prompt is promoted* | `session.step.started` precedes text/tool parts; queued delivery is announced (`inbox.delivered`) | `tests/server.test.ts` — *streams a reply as deltas…*; `scripts/e2e-smoke.sh` scenario 1 event order | ✓ |
-| `cli/tui/data.test.tsx:1069` *classifies live tool rows independently of their call ID* | the row id the bridge sends is its own `prt_*`, never the ACP call id — so an id shaped like a content part (`reasoning:0`) cannot be mistaken for one | `tests/scenarios.test.ts` — *gets the bridge's own row id, so classification never depends on id shape* (drives the fixture's `FAKE_ACP_ADVERSARIAL_TOOL_ID=1`) | ✓ |
-| `cli/tui/session-rows.test.ts:303` *assigns assistant boundaries to the first rendered row instead of the first text row* | one assistant message carries its parts in emission order | `tests/scenarios.test.ts` — *keeps the order an agent interleaves thought, text and tools in* (`reasoning,text,tool,reasoning,text`) | ✓ |
+| `cli/tui/data.test.tsx:1069` *classifies live tool rows independently of their call ID* | the row id the bridge sends is its own `prt_*`, never the ACP call id — so an id shaped like a content part (`reasoning:0`) cannot be mistaken for one | `tests/scenarios-tools.test.ts` — *gets the bridge's own row id, so classification never depends on id shape* (drives the fixture's `FAKE_ACP_ADVERSARIAL_TOOL_ID=1`) | ✓ |
+| `cli/tui/session-rows.test.ts:303` *assigns assistant boundaries to the first rendered row instead of the first text row* | one assistant message carries its parts in emission order | `tests/scenarios-turns.test.ts` — *keeps the order an agent interleaves thought, text and tools in* (`reasoning,text,tool,reasoning,text`) | ✓ |
 | `cli/tui/session-rows.test.ts:317` *assigns stable IDs to tool rows for direct navigation* | tool part ids are stable across SSE and reload | `tests/message-projection.test.ts`; `tests/acp-replay.test.ts` | ✓ |
-| `cli/tui/session-rows.test.ts:428` *groups adjacent reasoning parts until a visible boundary* | adjacent reasoning stays one part; a tool or text boundary starts a new one | `tests/scenarios.test.ts` (interleaved) + `scripts/e2e-smoke.sh` scenario 16 | ✓ |
+| `cli/tui/session-rows.test.ts:428` *groups adjacent reasoning parts until a visible boundary* | adjacent reasoning stays one part; a tool or text boundary starts a new one | `tests/scenarios-turns.test.ts` (interleaved) + `scripts/e2e-smoke.sh` scenario 16 | ✓ |
 
 ### 6.4 History paging
 
 | Upstream (tag v2.0.28) | Contract for this bridge | Ours | Status |
 |---|---|---|---|
-| `cli/tui/data.test.tsx:1120` *loads older pages until the oldest exploration group is complete…* | `GET /message?limit&cursor` is newest-first, pages are disjoint, `cursor.next` ends at `null` | `tests/scenarios.test.ts` — *returns newest-first pages without duplicates and reaches a null cursor* | ✓ |
+| `cli/tui/data.test.tsx:1120` *loads older pages until the oldest exploration group is complete…* | `GET /message?limit&cursor` is newest-first, pages are disjoint, `cursor.next` ends at `null` | `tests/scenarios-sessions.test.ts` — *returns newest-first pages without duplicates and reaches a null cursor* | ✓ |
 | `cli/tui/session-history.test.ts:4` *loads older history and preserves the visible scroll anchor* | page contents are stable across identical requests | same case (deterministic pages) | ✓ |
-| `cli/tui/session-history.test.ts:33` *releases the history load after a failed request* | a page that went wrong must not poison the next request for the same cursor; the same cursor returns the same page, and a cursor past the end is a clean empty page with `next: null` | `tests/scenarios.test.ts` — *lets a repeated request for the same cursor succeed after a bad one* | ✓ |
-| `cli/tui/session-history.test.ts:55` *does not move a different session after history loads* | a cursor belongs to one session: paging two sessions concurrently never mixes their rows, and neither repeats a row | `tests/scenarios.test.ts` — *keeps two sessions' pagination independent while both are being paged* | ✓ |
+| `cli/tui/session-history.test.ts:33` *releases the history load after a failed request* | a page that went wrong must not poison the next request for the same cursor; the same cursor returns the same page, and a cursor past the end is a clean empty page with `next: null` | `tests/scenarios-sessions.test.ts` — *lets a repeated request for the same cursor succeed after a bad one* | ✓ |
+| `cli/tui/session-history.test.ts:55` *does not move a different session after history loads* | a cursor belongs to one session: paging two sessions concurrently never mixes their rows, and neither repeats a row | `tests/scenarios-sessions.test.ts` — *keeps two sessions' pagination independent while both are being paged* | ✓ |
 
 ### 6.5 Permissions, forms, cancellation
 
@@ -184,17 +184,17 @@ Column meaning:
 | `cli/tui/data.test.tsx:2317` *adds and dismisses permission requests from live events* | `permission.asked` carries the v2 shape; a reply emits `permission.replied` | `tests/server.test.ts` — *surfaces a permission request and accepts a reply*; `scripts/e2e-smoke.sh` scenario 2 | ✓ |
 | `cli/tui/data.test.tsx:2388` *reconciles active session permissions when the event stream reconnects* | a permission settled during a disconnect replays, and the pending list is empty afterwards | `tests/server.test.ts` — *replays a permission settlement and leaves no stale pending permission after reconnect* | ✓ |
 | `cli/tui/data.test.tsx:2436` *dismisses a permission that expired before its reply* | a reply for an unknown/expired request is a clear terminal answer (`404`), not silence | `tests/server.test.ts` — *surfaces a permission request and accepts a reply* (second reply asserted `404`) | ✓ |
-| `cli/tui/data.test.tsx:2494` / `:2773` *adds, dismisses, refreshes form requests / reconciles active session forms on reconnect* | form lifecycle events, per-session and global lists agree; a cancellation during a disconnect replays | `tests/server.test.ts` — *replays a form cancellation…*; `tests/scenarios.test.ts` — form terminal race + three-list agreement | ✓ |
-| `cli/tui/form.test.tsx:138` *restores the composer when terminal-form revalidation fails* | a settled form answers 404 to stale reply/cancel so the client can recover | `tests/scenarios.test.ts` — *settles once, rejects stale reply/cancel with 404…* | ✓ |
+| `cli/tui/data.test.tsx:2494` / `:2773` *adds, dismisses, refreshes form requests / reconciles active session forms on reconnect* | form lifecycle events, per-session and global lists agree; a cancellation during a disconnect replays | `tests/server.test.ts` — *replays a form cancellation…*; `tests/scenarios-tools.test.ts` — form terminal race + three-list agreement | ✓ |
+| `cli/tui/form.test.tsx:138` *restores the composer when terminal-form revalidation fails* | a settled form answers 404 to stale reply/cancel so the client can recover | `tests/scenarios-tools.test.ts` — *settles once, rejects stale reply/cancel with 404…* | ✓ |
 | `cli/tui/prompt-interrupt-status.test.tsx:7` *armed interrupt status renders visible warning text* | `POST /interrupt` returns `200 {interrupted:boolean}`; tools close; `execution.interrupted` is emitted | `tests/server.test.ts`; `tests/translate.test.ts`; `scripts/e2e-real-tui.sh MODE=cancel` | ✓ |
 
 ### 6.6 Shell output
 
 | Upstream (tag v2.0.28) | Contract for this bridge | Ours | Status |
 |---|---|---|---|
-| `component/dialog-shell-output.test.tsx:213` *large captures open at a bounded tail and clicking a shell opens the viewer* | `/api/shell/:id/output` pages by **UTF-8 byte** cursor with `limit`, and a caught-up cursor returns an empty page | `tests/scenarios.test.ts` — *keeps cursor-paged output readable after the shell exits*, *uses UTF-8 bytes…* | ✓ |
-| `component/dialog-shell-output.test.tsx:167` *empty output explains redirection, retries errors, and preserves output after removal* | after `DELETE /api/shell/:id` the shell is gone from get/output/list | `tests/scenarios.test.ts` — *removes a deleted shell from list and output endpoints* | ✓ |
-| `cli/tui/data.test.tsx` shell rows (`rows.ts` analysis) | a `!command` row is a tool row carrying `metadata.shellID`; the shell object itself carries **no** `output` | `tests/scenarios.test.ts` — *emits shell events the client can actually correlate…*, *scopes each shell to its session…*; `scripts/e2e-real-tui.sh MODE=shell` and `ENTRY=1 MODE=shell` | ✓ |
+| `component/dialog-shell-output.test.tsx:213` *large captures open at a bounded tail and clicking a shell opens the viewer* | `/api/shell/:id/output` pages by **UTF-8 byte** cursor with `limit`, and a caught-up cursor returns an empty page | `tests/scenarios-tools.test.ts` — *keeps cursor-paged output readable after the shell exits*, *uses UTF-8 bytes…* | ✓ |
+| `component/dialog-shell-output.test.tsx:167` *empty output explains redirection, retries errors, and preserves output after removal* | after `DELETE /api/shell/:id` the shell is gone from get/output/list | `tests/scenarios-tools.test.ts` — *removes a deleted shell from list and output endpoints* | ✓ |
+| `cli/tui/data.test.tsx` shell rows (`rows.ts` analysis) | a `!command` row is a tool row carrying `metadata.shellID`; the shell object itself carries **no** `output` | `tests/scenarios-tools.test.ts` — *emits shell events the client can actually correlate…*, *scopes each shell to its session…*; `scripts/e2e-real-tui.sh MODE=shell` and `ENTRY=1 MODE=shell` | ✓ |
 
 ### 6.7 Deliberately not migrated
 

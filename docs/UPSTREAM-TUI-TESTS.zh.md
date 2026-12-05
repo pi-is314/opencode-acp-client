@@ -68,7 +68,7 @@ packages/tui/test/fixture/tui-client.ts
 | 官方概念 | 我们的等价物 | 位置 |
 |---|---|---|
 | `createEventStream()` —— 假 SSE 服务端 | 真实 `node:http` SSE 客户端，对着**真实的 hub**，支持 `Last-Event-ID` | `tests/server.test.ts`（`subscribe`/`openStream`） |
-| `createFetch()` —— 假 HTTP 服务端 | 真实桥跑在**真实临时端口**上，加上真实假 ACP agent 走 stdio | `tests/scenarios.test.ts`（`start()`） |
+| `createFetch()` —— 假 HTTP 服务端 | 真实桥跑在**真实临时端口**上，加上真实假 ACP agent 走 stdio | `tests/helpers/scenario-harness.ts`（`start()`） |
 | 假 ACP **后端** | `tests/fake-acp-agent.mjs` —— 一个**真的 ACP 子进程**，带 `FAKE_ACP_*` 开关 | `tests/fake-acp-agent.mjs` |
 | `testRender` 的组件断言 | 真实 `opencode` TUI 跑在 `tmux` 里，**按屏幕内容**断言 | `scripts/e2e-real-tui.sh` |
 | `unexpected request:` 硬失败 | 未知路由 → `[bridge] unhandled route:` 日志 + 形状正确的空信封；OpenAPI 探针对错误形状直接失败 | `src/server.ts`、`scripts/check-openapi.py` |
@@ -101,7 +101,7 @@ packages/tui/test/fixture/tui-client.ts
    描述布局、动画、鼠标、主题、组件内部的，**不是**。
 
 3. **把每个候选转成两种形状之一。**
-   - *桥契约* → `tests/server.test.ts`（SSE/HTTP 生命周期）或 `tests/scenarios.test.ts`
+   - *桥契约* → `tests/server.test.ts`（SSE/HTTP 生命周期）或 `tests/scenarios-*.test.ts`
      （经假 agent 的一个场景）里的一个 Vitest 用例。
    - *屏幕行为* → `scripts/e2e-real-tui.sh` 里的一个 `MODE=` 分支，断言抓到的屏幕，并把屏幕存到
      `.artifacts/`。
@@ -144,30 +144,30 @@ packages/tui/test/fixture/tui-client.ts
 | `context/session-tabs.test.tsx:498` *refreshes server session times after terminal events* | 终态事件之后，紧接着的 `GET /api/session/:id` 已经带上新的 `outcome`/`idle` | 同上 | ✓ |
 | `context/session-tabs.test.tsx:469` 与 `:517` *acknowledges viewed sessions even when tabs are disabled / only while focused* | `POST /api/session/:id/view {idle}` 与任何 tab 状态无关，都要被接受 | 同上 | ✓ |
 | `context/session-tabs.test.tsx:561` *retries a failed view acknowledgement* | 用同一个 watermark 重复 `POST /view` 必须幂等、安全 | 同上（过期/重复确认被断言为无害） | ✓ |
-| `context/session-tabs.test.tsx:454` *marks unread failed sessions with error styling* | `outcome: "failed"` 要到达会话对象 | `tests/scenarios.test.ts`（error-turn）+ `tests/server.test.ts`（view 用例断言 outcome） | ~（outcome 已断言；样式归 TUI） |
+| `context/session-tabs.test.tsx:454` *marks unread failed sessions with error styling* | `outcome: "failed"` 要到达会话对象 | `tests/scenarios-turns.test.ts`（error-turn）+ `tests/server.test.ts`（view 用例断言 outcome） | ~（outcome 已断言；样式归 TUI） |
 | `context/session-tabs.test.tsx:609` *distinguishes family questions and permissions…* | permission / form 的生命周期事件（`permission.asked/replied`、`form.created/cancelled`）必须落在**正确的会话**上 | `tests/server.test.ts` —— permission + form 重连用例；`scripts/e2e-real-tui.sh MODE=permission / MODE=form` | ~（**后台 tab 的 `!` 标记本身**归 TUI） |
 
 ### 6.3 prompt 与转录
 
 | 官方（tag v2.0.28） | 本桥契约 | 我们的 | 状态 |
 |---|---|---|---|
-| `cli/tui/data.test.tsx:3332` *admits prompts optimistically and reconciles with the durable echo* | 回声要带客户端给的 id（`session.inbox.enqueued`），且存储的用户行保留该 id | `tests/server.test.ts` —— *does not leave an optimistic user row after a rejected prompt*；`tests/scenarios.test.ts` —— prompt 重试 | ✓ |
-| `cli/tui/data.test.tsx:3434` *hydrates durable pending prompts into the visible transcript* | 同一个 id 的 prompt 重试要解析到已有行，而不是重复 | `tests/scenarios.test.ts` —— *keeps one user row and one agent turn after a durable retry* | ✓ |
+| `cli/tui/data.test.tsx:3332` *admits prompts optimistically and reconciles with the durable echo* | 回声要带客户端给的 id（`session.inbox.enqueued`），且存储的用户行保留该 id | `tests/server.test.ts` —— *does not leave an optimistic user row after a rejected prompt*；`tests/scenarios-turns.test.ts` —— prompt 重试 | ✓ |
+| `cli/tui/data.test.tsx:3434` *hydrates durable pending prompts into the visible transcript* | 同一个 id 的 prompt 重试要解析到已有行，而不是重复 | `tests/scenarios-turns.test.ts` —— *keeps one user row and one agent turn after a durable retry* | ✓ |
 | `cli/tui/data.test.tsx:3548` *rolls back an optimistic prompt the server rejected* | 被拒的 prompt 回 4xx，且**不存**用户行 | `tests/server.test.ts` —— 被拒 prompt 用例 | ✓ |
 | `cli/tui/data.test.tsx:855` *completes exploration and keeps live rows when a queued prompt is promoted* | `session.step.started` 先于 text/tool part；排队投递要广播（`inbox.delivered`） | `tests/server.test.ts` —— *streams a reply as deltas…*；`scripts/e2e-smoke.sh` 场景 1 的事件顺序 | ✓ |
-| `cli/tui/data.test.tsx:1069` *classifies live tool rows independently of their call ID* | 桥发出的行 id 是它自己的 `prt_*`，**绝不**是 ACP 的 call id —— 所以一个长得像 content part 的 id（`reasoning:0`）不可能被误认 | `tests/scenarios.test.ts` —— *gets the bridge's own row id, so classification never depends on id shape*（用 fixture 的 `FAKE_ACP_ADVERSARIAL_TOOL_ID=1`） | ✓ |
-| `cli/tui/session-rows.test.ts:303` *assigns assistant boundaries to the first rendered row instead of the first text row* | 一条 assistant 消息按**发出顺序**携带它的 part | `tests/scenarios.test.ts` —— *keeps the order an agent interleaves thought, text and tools in*（`reasoning,text,tool,reasoning,text`） | ✓ |
+| `cli/tui/data.test.tsx:1069` *classifies live tool rows independently of their call ID* | 桥发出的行 id 是它自己的 `prt_*`，**绝不**是 ACP 的 call id —— 所以一个长得像 content part 的 id（`reasoning:0`）不可能被误认 | `tests/scenarios-tools.test.ts` —— *gets the bridge's own row id, so classification never depends on id shape*（用 fixture 的 `FAKE_ACP_ADVERSARIAL_TOOL_ID=1`） | ✓ |
+| `cli/tui/session-rows.test.ts:303` *assigns assistant boundaries to the first rendered row instead of the first text row* | 一条 assistant 消息按**发出顺序**携带它的 part | `tests/scenarios-turns.test.ts` —— *keeps the order an agent interleaves thought, text and tools in*（`reasoning,text,tool,reasoning,text`） | ✓ |
 | `cli/tui/session-rows.test.ts:317` *assigns stable IDs to tool rows for direct navigation* | tool part id 在 SSE 与重载之间保持稳定 | `tests/message-projection.test.ts`；`tests/acp-replay.test.ts` | ✓ |
-| `cli/tui/session-rows.test.ts:428` *groups adjacent reasoning parts until a visible boundary* | 相邻 reasoning 合成一个 part；工具或文本边界要开新 part | `tests/scenarios.test.ts`（interleaved）+ `scripts/e2e-smoke.sh` 场景 16 | ✓ |
+| `cli/tui/session-rows.test.ts:428` *groups adjacent reasoning parts until a visible boundary* | 相邻 reasoning 合成一个 part；工具或文本边界要开新 part | `tests/scenarios-turns.test.ts`（interleaved）+ `scripts/e2e-smoke.sh` 场景 16 | ✓ |
 
 ### 6.4 历史分页
 
 | 官方（tag v2.0.28） | 本桥契约 | 我们的 | 状态 |
 |---|---|---|---|
-| `cli/tui/data.test.tsx:1120` *loads older pages until the oldest exploration group is complete…* | `GET /message?limit&cursor` 是 newest-first、各页互不重复、`cursor.next` 最终为 `null` | `tests/scenarios.test.ts` —— *returns newest-first pages without duplicates and reaches a null cursor* | ✓ |
+| `cli/tui/data.test.tsx:1120` *loads older pages until the oldest exploration group is complete…* | `GET /message?limit&cursor` 是 newest-first、各页互不重复、`cursor.next` 最终为 `null` | `tests/scenarios-sessions.test.ts` —— *returns newest-first pages without duplicates and reaches a null cursor* | ✓ |
 | `cli/tui/session-history.test.ts:4` *loads older history and preserves the visible scroll anchor* | 相同请求的页内容必须稳定 | 同上（页是确定性的） | ✓ |
-| `cli/tui/session-history.test.ts:33` *releases the history load after a failed request* | 出过问题的一页不能毒化同一 cursor 的下一次请求；同一 cursor 返回同一页；超出末尾的 cursor 是干净的空页且 `next: null` | `tests/scenarios.test.ts` —— *lets a repeated request for the same cursor succeed after a bad one* | ✓ |
-| `cli/tui/session-history.test.ts:55` *does not move a different session after history loads* | cursor 属于某一个会话：两个会话并发翻页不得混行，且各自不重复 | `tests/scenarios.test.ts` —— *keeps two sessions' pagination independent while both are being paged* | ✓ |
+| `cli/tui/session-history.test.ts:33` *releases the history load after a failed request* | 出过问题的一页不能毒化同一 cursor 的下一次请求；同一 cursor 返回同一页；超出末尾的 cursor 是干净的空页且 `next: null` | `tests/scenarios-sessions.test.ts` —— *lets a repeated request for the same cursor succeed after a bad one* | ✓ |
+| `cli/tui/session-history.test.ts:55` *does not move a different session after history loads* | cursor 属于某一个会话：两个会话并发翻页不得混行，且各自不重复 | `tests/scenarios-sessions.test.ts` —— *keeps two sessions' pagination independent while both are being paged* | ✓ |
 
 ### 6.5 permission、form、取消
 
@@ -176,17 +176,17 @@ packages/tui/test/fixture/tui-client.ts
 | `cli/tui/data.test.tsx:2317` *adds and dismisses permission requests from live events* | `permission.asked` 带 v2 形状；回答后发 `permission.replied` | `tests/server.test.ts` —— *surfaces a permission request and accepts a reply*；`scripts/e2e-smoke.sh` 场景 2 | ✓ |
 | `cli/tui/data.test.tsx:2388` *reconciles active session permissions when the event stream reconnects* | 断线期间结算的 permission 要在重连后回放，且 pending 列表随后为空 | `tests/server.test.ts` —— *replays a permission settlement and leaves no stale pending permission after reconnect* | ✓ |
 | `cli/tui/data.test.tsx:2436` *dismisses a permission that expired before its reply* | 对未知/已过期请求的回答要是**明确的终态**（`404`），不是沉默 | `tests/server.test.ts` —— *surfaces a permission request and accepts a reply*（第二次回答断言为 `404`） | ✓ |
-| `cli/tui/data.test.tsx:2494` / `:2773` *adds, dismisses, and refreshes form requests / reconciles active session forms on reconnect* | form 生命周期事件、按会话与全局的列表互相一致；断线期间取消要回放 | `tests/server.test.ts` —— *replays a form cancellation…*；`tests/scenarios.test.ts` —— form 终态竞态 + 三个列表一致 | ✓ |
-| `cli/tui/form.test.tsx:138` *restores the composer when terminal-form revalidation fails* | 已结算的 form 对过期 reply/cancel 回 404，客户端才能恢复 | `tests/scenarios.test.ts` —— *settles once, rejects stale reply/cancel with 404…* | ✓ |
+| `cli/tui/data.test.tsx:2494` / `:2773` *adds, dismisses, and refreshes form requests / reconciles active session forms on reconnect* | form 生命周期事件、按会话与全局的列表互相一致；断线期间取消要回放 | `tests/server.test.ts` —— *replays a form cancellation…*；`tests/scenarios-tools.test.ts` —— form 终态竞态 + 三个列表一致 | ✓ |
+| `cli/tui/form.test.tsx:138` *restores the composer when terminal-form revalidation fails* | 已结算的 form 对过期 reply/cancel 回 404，客户端才能恢复 | `tests/scenarios-tools.test.ts` —— *settles once, rejects stale reply/cancel with 404…* | ✓ |
 | `cli/tui/prompt-interrupt-status.test.tsx:7` *armed interrupt status renders visible warning text* | `POST /interrupt` 回 `200 {interrupted:boolean}`；工具收束；发 `execution.interrupted` | `tests/server.test.ts`；`tests/translate.test.ts`；`scripts/e2e-real-tui.sh MODE=cancel` | ✓ |
 
 ### 6.6 shell 输出
 
 | 官方（tag v2.0.28） | 本桥契约 | 我们的 | 状态 |
 |---|---|---|---|
-| `component/dialog-shell-output.test.tsx:213` *large captures open at a bounded tail and clicking a shell opens the viewer* | `/api/shell/:id/output` 按 **UTF-8 字节** cursor + `limit` 分页；追平后返回空页 | `tests/scenarios.test.ts` —— *keeps cursor-paged output readable after the shell exits*、*uses UTF-8 bytes…* | ✓ |
-| `component/dialog-shell-output.test.tsx:167` *empty output explains redirection, retries errors, and preserves output after removal* | `DELETE /api/shell/:id` 之后，该 shell 从 get/output/list 全部消失 | `tests/scenarios.test.ts` —— *removes a deleted shell from list and output endpoints* | ✓ |
-| `cli/tui/data.test.tsx` 的 shell 行（`rows.ts` 分析） | `!命令` 行是带 `metadata.shellID` 的工具行；shell 对象本身**不带** `output` | `tests/scenarios.test.ts` —— *emits shell events the client can actually correlate…*、*scopes each shell to its session…*；`scripts/e2e-real-tui.sh MODE=shell` 与 `ENTRY=1 MODE=shell` | ✓ |
+| `component/dialog-shell-output.test.tsx:213` *large captures open at a bounded tail and clicking a shell opens the viewer* | `/api/shell/:id/output` 按 **UTF-8 字节** cursor + `limit` 分页；追平后返回空页 | `tests/scenarios-tools.test.ts` —— *keeps cursor-paged output readable after the shell exits*、*uses UTF-8 bytes…* | ✓ |
+| `component/dialog-shell-output.test.tsx:167` *empty output explains redirection, retries errors, and preserves output after removal* | `DELETE /api/shell/:id` 之后，该 shell 从 get/output/list 全部消失 | `tests/scenarios-tools.test.ts` —— *removes a deleted shell from list and output endpoints* | ✓ |
+| `cli/tui/data.test.tsx` 的 shell 行（`rows.ts` 分析） | `!命令` 行是带 `metadata.shellID` 的工具行；shell 对象本身**不带** `output` | `tests/scenarios-tools.test.ts` —— *emits shell events the client can actually correlate…*、*scopes each shell to its session…*；`scripts/e2e-real-tui.sh MODE=shell` 与 `ENTRY=1 MODE=shell` | ✓ |
 
 ### 6.7 刻意不迁移
 
