@@ -158,8 +158,13 @@ CI 需要：node、pnpm、`tmux` 与 `zsh`（真 TUI 验收在登录 shell 里�
 ## Windows
 
 单测在 `windows-latest` 上跑（`.github/workflows/windows.yml`，用的是 **PowerShell** ——
-GitHub 在 Windows runner 上的默认 shell）。真 TUI 验收跑不了：它需要 tmux 和 POSIX
-登录 shell，所以 Windows 的 TUI 行为**未实测**。
+GitHub 在 Windows runner 上的默认 shell）。基于 **tmux** 的那套验收跑不了（需要 POSIX 登录 shell）。
+不过有四个 TUI 行为已经在真实 Windows 虚拟机上**实测**：用 **node-pty**（ConPTY）驱动真实 TUI，
+再回放成屏幕模型做断言 —— `pnpm e2e:todo:win`、`e2e:restore-tab:win`、`e2e:permission:win`、
+`e2e:cancel:win`。它们是**虚拟机检查，不是 CI 覆盖**：`node-pty` 刻意不作为提交依赖（没装会跳过），
+而且只在 **opencode v2.1.4** 上量过。仍未在 Windows 上验证的：`scripts/e2e-real-tui.sh` 里其余所有
+`MODE=`（patrol、`!command`、`/cd`、`/model`、epilogue 行等），以及把 `Allow once`/`Always allow`
+作为**回答**（那里只答了 `Reject`；bash 模式三种都答）。
 
 已经实现并有测试覆盖的 Windows 行为：
 

@@ -289,7 +289,24 @@ export interface FormField {
   maxItems?: number;
   default?: string | number | boolean | string[];
   options?: FormFieldOption[];
+  custom?: boolean;
 }
+
+/**
+ * `Form.Info.metadata.kind` — which dock the opencode web UI may mount for a pending form.
+ *
+ * Measured against `packages/app/src/session/requests/session-request-tree.ts`: its
+ * `sessionTreeRequest` keeps a request ONLY when `metadata.kind` is one of `question`,
+ * `websearch.provider` or `mcp-elicitation`; anything else is dropped after the store has already
+ * accepted the `form.created` frame, so the form exists server-side and is never shown. The tab then
+ * waits on an answer nobody can give.
+ *
+ * `mcp-elicitation` (not `question`) because the question dock renders only `string`/`multiselect`
+ * fields — a form carrying a `number`/`boolean` field would come up without that field and submit a
+ * schema-violating answer — while the elicitation dock renders the whole `Form.Field` union. The
+ * Rust TUI reads no `kind` at all, so this is inert there.
+ */
+export const FORM_KIND_ELICITATION = 'mcp-elicitation';
 
 export interface FormInfo {
   id: string;
@@ -298,44 +315,6 @@ export interface FormInfo {
   fields: FormField[];
   metadata?: Record<string, unknown>;
 }
-
-/**
- * The `metadata.kind` an ACP `elicitation/create` must publish for the **opencode web UI** to
- * show the form at all.
- *
- * ★ Measured mechanism (opencode v2.4.3; identical in v2.4.1, which is what `opencode serve`
- * ships today). The web app does not render a dock straight from `form.created`. It picks a
- * request out of the store in `packages/app/src/session/requests/model.ts`, and **every one of
- * those selectors is gated on `metadata.kind`**:
- *
- *   - `packages/app/src/session/requests/session-request-tree.ts:73-86`
- *     `sessionFormRequest` accepts a form only when
- *     `metadata.kind` is `"question"`, `"websearch.provider"` or `"mcp-elicitation"`;
- *     every other form is dropped there, before any dock is chosen.
- *   - `packages/app/src/session/requests/model.ts:123-134` then routes by kind
- *     (`"question"` → the tabbed question dock, `"mcp-elicitation"` → the generic elicitation
- *     dock), and `blocked()` (same file, line 163) is what replaces the composer with a dock.
- *   - `packages/app/src/session/composer/session-composer-region.tsx:66-70` mounts those docks.
- *
- * The client store itself does receive the form (`packages/client/src/solid/data.ts:1547-1551`
- * inserts it under `session.form[form.sessionID]`) — it is the app's request tree that hides it.
- * That is exactly the reported symptom: the bridge logs `[bridge] elicitation -> form frm_…`, the
- * TUI shows the form, and the browser page shows the blocked tool row with no form, so the page
- * never asks for anything else (there is nothing to fetch: the event already carried the whole
- * form).
- *
- * ★ Why `mcp-elicitation` and not `question`: the question dock maps only `string` and
- * `multiselect` fields (`question-machine.ts`, `questionSpecs`), so a form containing a
- * `number`/`integer`/`boolean` field would render *without* that field and submit an answer that
- * does not match the agent's schema — silent degradation, which this bridge refuses everywhere
- * else. The elicitation dock renders the whole `Form.Field` union, which is exactly the subset
- * `formFromElicitation` publishes. The value is also the honest category: an ACP elicitation is
- * an external party asking for input, not opencode's own `question` tool.
- *
- * The Rust TUI does not read `kind` at all (`packages/cli-rs/crates/store/src/forms.rs`,
- * `on_form_created`), so publishing it changes nothing on the terminal surface.
- */
-export const FORM_KIND_ELICITATION = 'mcp-elicitation';
 
 /** `Form.Answer` — one value per field, keyed by the field's `key`. */
 export type FormAnswer = Record<string, string | number | boolean | string[]>;

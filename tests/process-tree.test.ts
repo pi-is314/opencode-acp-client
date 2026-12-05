@@ -71,4 +71,34 @@ describe('process tree', () => {
       removeDirSync(dir);
     }
   });
+
+  it('resolves dispose() promptly when the agent binary fails to spawn', async () => {
+    const logs: string[] = [];
+    const client = new AcpClient({
+      command: 'oc-acp-client-no-such-agent-binary',
+      args: [],
+      onLog: (line) => logs.push(line),
+    });
+    clients.push(client);
+
+    const started = Date.now();
+    await client.dispose();
+    const elapsed = Date.now() - started;
+
+    expect(elapsed).toBeLessThan(200);
+  });
+
+  it('resolves dispose() promptly when the agent has already exited', async () => {
+    const client = new AcpClient({
+      command: process.execPath,
+      args: ['-e', 'process.exit(0)'],
+      onLog: () => {},
+    });
+    clients.push(client);
+    await new Promise<void>((resolve) => client.once('exit', () => resolve()));
+
+    const started = Date.now();
+    await client.dispose();
+    expect(Date.now() - started).toBeLessThan(200);
+  });
 });

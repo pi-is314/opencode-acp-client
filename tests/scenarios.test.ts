@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
-import { BridgeServer, canonicalPath, derivedTitle, markTitle, projectIdFor } from '../src/server.js';
+import { BridgeServer, type BridgeServerOptions, canonicalPath, derivedTitle, markTitle, projectIdFor } from '../src/server.js';
 import { resolveSessionId } from '../src/index.js';
 
 const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url));
@@ -145,7 +145,11 @@ async function waitForCondition<T>(
   return undefined;
 }
 
-async function start(scenario: string, extra: Record<string, string> = {}): Promise<string> {
+async function start(
+  scenario: string,
+  extra: Record<string, string> = {},
+  options: Partial<BridgeServerOptions> = {},
+): Promise<string> {
   const server = new BridgeServer({
     command: process.execPath,
     args: [FAKE_AGENT],
@@ -153,6 +157,7 @@ async function start(scenario: string, extra: Record<string, string> = {}): Prom
     port: 0,
     env: { FAKE_ACP_SCENARIO: scenario, FAKE_ACP_MODELS: '1', ...extra },
     onLog: (line) => logs.push(line),
+    ...options,
   });
   servers.push(server);
   const { host, port } = await server.listen();
@@ -1423,6 +1428,20 @@ describe('sharing one agent process between sessions', () => {
 });
 
 describe('concurrent turns on one connection', () => {
+  const activeSessions = async (url: string): Promise<Record<string, unknown>> =>
+    ((await (await fetch(`${url}/api/session/active`)).json()) as {
+      data: Record<string, unknown>;
+    }).data;
+
+  const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (await predicate()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return false;
+  };
+
   it('holds one session without disturbing the other', async () => {
     // One connection now serves every session, so the property that matters is
     // isolation: a held turn must not block or leak into another session's turn.
@@ -1436,18 +1455,6 @@ describe('concurrent turns on one connection', () => {
         FAKE_ACP_HOLD_ON: 'HOLD_ME',
         FAKE_ACP_HOLD_RELEASE: release,
       });
-      const active = async (): Promise<Record<string, unknown>> =>
-        ((await (await fetch(`${url}/api/session/active`)).json()) as {
-          data: Record<string, unknown>;
-        }).data;
-      const waitUntil = async (predicate: () => Promise<boolean>, ms = 10_000): Promise<boolean> => {
-        const deadline = Date.now() + ms;
-        while (Date.now() < deadline) {
-          if (await predicate()) return true;
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-        return false;
-      };
 
       const held = await createSession(url);
       const free = await createSession(url);
@@ -1458,12 +1465,12 @@ describe('concurrent turns on one connection', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ text: 'HOLD_ME' }),
       });
-      expect(await waitUntil(async () => (await active())[held] !== undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] !== undefined)).toBe(true);
 
       // B completes while A is still held — same connection, its own turn.
       await runTurn(url, free, 'second question');
 
-      const midflight = await active();
+      const midflight = await activeSessions(url);
       expect(midflight[held]).toBeDefined();
       expect(midflight[free]).toBeUndefined();
 
@@ -1473,13 +1480,127 @@ describe('concurrent turns on one connection', () => {
 
       // Release A; it finishes normally and B's transcript is byte-for-byte untouched.
       writeFileSync(release, 'go');
-      expect(await waitUntil(async () => (await active())[held] === undefined)).toBe(true);
+      expect(await waitUntil(async () => (await activeSessions(url))[held] === undefined)).toBe(true);
       await heldTurn;
 
       const heldText = JSON.stringify(await messages(url, held));
       expect(heldText).toContain('HOLD_ME');
       expect(heldText).toContain('concurrent-ok');
       expect(JSON.stringify(await messages(url, free))).toBe(freeText);
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
+
+  it('does not leak streaming sibling updates into a new session created while session/new is in flight', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-concurrent-new-'));
+    const release = join(dir, 'release');
+    try {
+      const url = await start('rich-turn', {
+        FAKE_ACP_REPLY: 'concurrent-ok',
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_HOLD_ON: 'HOLD_ME',
+        FAKE_ACP_HOLD_RELEASE: release,
+        FAKE_ACP_HOLD_UPDATES: '1',
+        FAKE_ACP_DELAY_SESSION_NEW_MS: '250',
+      });
+
+      const held = await createSession(url);
+      const heldTurn = fetch(`${url}/api/session/${held}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'HOLD_ME' }),
+      });
+      expect(await waitUntil(async () => (await activeSessions(url))[held] !== undefined)).toBe(true);
+
+      // Create a brand-new session on the same pooled connection while `held` is actively streaming.
+      const createdRes = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent: 'auto',
+          model: { providerID: 'acp', id: 'model-1' },
+        }),
+      });
+      expect(createdRes.status).toBe(200);
+      const fresh = ((await createdRes.json()) as { data: Info }).data.id;
+
+      // The brand-new session must be idle with an empty transcript (no leaked tools or stuck busy).
+      expect((await activeSessions(url))[fresh]).toBeUndefined();
+      expect(await messages(url, fresh)).toEqual([]);
+      expect(logs.some((line) => line.includes('deferring mode'))).toBe(false);
+
+      // Its first prompt must run immediately (not queue) while `held` is still active.
+      await runTurn(url, fresh, 'fresh question');
+      expect(logs.some((line) => line.includes('queued prompt'))).toBe(false);
+      const freshText = JSON.stringify(await messages(url, fresh));
+      expect(freshText).toContain('fresh question');
+      expect(freshText).toContain('concurrent-ok');
+      expect(freshText).not.toContain('held-stream-');
+
+      writeFileSync(release, 'go');
+      expect(await waitUntil(async () => (await activeSessions(url))[held] === undefined)).toBe(true);
+      await heldTurn;
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
+
+  it('delivers pre-response available_commands_update and config_option_update on pooled concurrent session/new', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-pooled-cmds-'));
+    const dirA = join(dir, 'ws-a');
+    const dirB = join(dir, 'ws-b');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    try {
+      const url = await start('rich-turn', {
+        FAKE_ACP_COMMANDS: '1',
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_DELAY_SESSION_NEW_MS: '150',
+      });
+
+      // Warm the pooled connection first.
+      await createSession(url);
+
+      // Start two concurrent pooled `POST /api/session` calls in distinct directories.
+      const createInDir = (directory: string) =>
+        fetch(`${url}/api/session`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            location: { directory },
+            agent: 'auto',
+            model: { providerID: 'acp', id: 'model-1' },
+          }),
+        });
+      const [resA, resB] = await Promise.all([createInDir(dirA), createInDir(dirB)]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+
+      for (const workspaceDir of [dirA, dirB]) {
+        const cmdRes = await fetch(
+          `${url}/api/command?location[directory]=${encodeURIComponent(workspaceDir)}`,
+        );
+        expect(cmdRes.status).toBe(200);
+        const cmdBody = (await cmdRes.json()) as { data: Array<{ name: string }> };
+        const names = cmdBody.data.map((c) => c.name);
+        expect(names).toContain('greet');
+        expect(names).toContain('status');
+      }
+
+      const modelRes = await fetch(`${url}/api/model`);
+      expect(modelRes.status).toBe(200);
+      const modelBody = (await modelRes.json()) as { data: Array<{ providerID?: string; id?: string }> };
+      expect(modelBody.data.map((m) => `${m.providerID}/${m.id}`)).toContain('fake/model-1');
+
+      const agentRes = await fetch(`${url}/api/agent`);
+      expect(agentRes.status).toBe(200);
+      const agentBody = (await agentRes.json()) as { data: Array<{ id?: string }> };
+      expect(agentBody.data.map((a) => a.id)).toContain('auto');
+
+      expect(await activeSessions(url)).toEqual({});
     } finally {
       deferredRemovals.push(dir);
     }
@@ -1630,7 +1751,11 @@ describe('an agent that still reports an active prompt', () => {
     // idle, the agent still has a prompt registered, and the first attempt comes back
     // as `Session already has an active ACP prompt`. Reported as a red line at the end
     // of an otherwise good reply. The bridge now cancels the stale prompt and retries.
-    const url = await start('rich-turn', { FAKE_ACP_STALE_PROMPT: '1', FAKE_ACP_REPLY: 'retried-reply' });
+    const url = await start(
+      'rich-turn',
+      { FAKE_ACP_STALE_PROMPT: '1', FAKE_ACP_REPLY: 'retried-reply' },
+      { stalePromptRetryDelayMs: 50 },
+    );
     const session = await createSession(url);
     const stream = await sseDuring(url, () => runTurn(url, session, 'after the long task'));
 
@@ -1859,6 +1984,22 @@ describe('the title a restored tab shows', () => {
     }
   });
 });
+
+async function waitForFallbackSession(
+  url: string,
+  sessionId: string,
+): Promise<{ data: { id: string; title?: string; acpSessionId?: string } } | undefined> {
+  return waitForCondition(async () => {
+    const body = (await (
+      await fetch(`${url}/api/session/${sessionId}`)
+    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
+    return body.data.title?.startsWith('[new conversation] ') &&
+      body.data.acpSessionId &&
+      body.data.acpSessionId !== sessionId
+      ? body
+      : undefined;
+  }, 8_000);
+}
 
 describe('a restore whose load is refused', () => {
   it('keeps the tab unbound, quotes the agent, and creates nothing', async () => {

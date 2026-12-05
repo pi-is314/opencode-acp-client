@@ -134,7 +134,7 @@ try {
   // (measured: every quoted variant was handed to cmd as one literal command name). Fall
   // back to the command as given when no exe is found.
   const exe = /\.cmd$/i.test(opencode)
-    ? join(opencode.replace(/[\\/][^\\/]+$/, ''), '..', 'node_modules', '@opencode', 'cli', 'bin', 'opencode.exe')
+    ? join(opencode.replace(/[\\/][^\\/]+$/, ''), '..', '@opencode', 'cli', 'bin', 'opencode.exe')
     : undefined;
   const target = exe && existsSync(exe) ? exe : opencode;
   const args = ['--server', url];

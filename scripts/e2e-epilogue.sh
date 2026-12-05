@@ -65,8 +65,10 @@ WORK="$(mktemp -d)"
 # cannot honour, and silently ignoring it would be worse than saying so.
 unset OPENCODE_ACP_CLIENT_SESSION_MAP OPENCODE_ACP_CLIENT_STATE
 
-ART="$REPO/.artifacts/epilogue"
+ART="${ARTIFACTS_DIR:-$REPO/.artifacts/epilogue}"
 mkdir -p "$ART"
+TMUX_SOCKET="oac-epilogue-$$"
+tmux() { command tmux -L "$TMUX_SOCKET" "$@"; }
 PASSED=0
 FAILED=0
 NOTED=0
@@ -78,16 +80,18 @@ note() {
 ok() { echo "  ✓ $1"; PASSED=$((PASSED + 1)); }
 fail() {
   echo "  ✗ $1" >&2
-  FAILED=$((FAILED + 1))
+  FAILED=$((FAILED + 1));
 }
 
 cleanup() {
-  for name in $(tmux ls 2>/dev/null | grep -oE '^epilogue-[a-z0-9]+'); do
-    tmux kill-session -t "$name" 2>/dev/null
+  for name in $(tmux ls 2>/dev/null | grep -oE '^epilogue-[a-z0-9-]+'); do
+    tmux kill-session -t "$name" 2>/dev/null || true
   done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # A private HOME per case: `isolatedTuiRoots()` builds the TUI's XDG roots from
 # `homedir()`, and the tab-restore cases have to seed that root's `tabs.json` —
@@ -444,5 +448,5 @@ mkdir -p "$W4"
 run_case empty "$H4" "$W4" "FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_RESUME=1" "" "-" ""
 
 echo
-echo "── $PASSED passed, $FAILED failed, $NOTED notes (panes in .artifacts/epilogue)"
+echo "── $PASSED passed, $FAILED failed, $NOTED notes (panes in $ART)"
 [ "$FAILED" = 0 ]

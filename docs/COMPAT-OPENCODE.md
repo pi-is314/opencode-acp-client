@@ -197,8 +197,15 @@ rather than a gate.
 ## Windows
 
 The unit suite runs on `windows-latest` (`.github/workflows/windows.yml`), which uses
-**PowerShell** — GitHub's default shell there. The real-TUI acceptance cannot run: it
-needs tmux and a POSIX login shell, so Windows TUI behaviour is unmeasured.
+**PowerShell** — GitHub's default shell there. The **tmux** acceptance cannot run there: it needs a
+POSIX login shell. Four TUI behaviours are nevertheless measured on a real Windows VM, driving the
+real TUI through **node-pty** (ConPTY) and asserting on a replayed screen model — `pnpm
+e2e:todo:win`, `e2e:restore-tab:win`, `e2e:permission:win`, `e2e:cancel:win`. They are VM checks, not
+CI coverage: `node-pty` is deliberately not a committed dependency (a machine without it skips), and
+they were measured on **opencode v2.1.4** only. What that leaves unproven on Windows: every other
+`MODE=` of `scripts/e2e-real-tui.sh` (patrol, `!command`, `/cd`, `/model`, the epilogue line, …), and
+`Allow once`/`Always allow` as *answers* (only `Reject` is exercised there; the bash modes answer all
+three).
 
 What is implemented and tested for Windows:
 

@@ -28,7 +28,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-info.mjs && chmod +x dist/index.js",
+"build": "tsc -p tsconfig.json && node scripts/build-info.mjs && node -e \"try{require('fs').chmodSync('dist/index.js',0o755)}catch{}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -48,6 +48,9 @@
     "e2e:protocol": "node scripts/e2e-protocol.mjs",
     "e2e:desktop": "node scripts/e2e-desktop.mjs",
     "e2e:todo:win": "node scripts/e2e-todo-windows.mjs",
+    "e2e:restore-tab:win": "node scripts/e2e-restore-tab-windows.mjs",
+    "e2e:permission:win": "node scripts/e2e-permission-windows.mjs",
+    "e2e:cancel:win": "node scripts/e2e-cancel-windows.mjs",
     "e2e:matrix": "node scripts/e2e-matrix-real.mjs",
     "e2e:conversation": "node scripts/e2e-real-conversation.mjs",
     "verify:win": "node scripts/verify-windows.mjs",
