@@ -306,6 +306,13 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     env.NO_COLOR = env.NO_COLOR ?? '1';
 
     const spec = launchSpec(options.command, options.args ?? []);
+    // ★ Decide "is this command there?" BEFORE spawning, not by reading stderr afterwards.
+    //
+    // On Windows a bare command goes through `cmd /d /s /c`, so `spawn` always succeeds and the
+    // failure arrives as exit 1 plus a message on stderr — and the exit can be delivered before
+    // that stderr chunk (measured: the cell still said `agent exited: ACP connection closed`
+    // after the stderr-based attempt). A lookup is deterministic on both platforms.
+    if (!commandExists(options.command)) this.spawnFailure = this.notFoundError();
     this.child = spawn(spec.file, spec.args, {
       cwd: options.cwd,
       env,
@@ -1372,6 +1379,26 @@ export class AcpClient extends EventEmitter<AcpEvents> {
  * with spaces, while the verbatim form passes our quoting through untouched. Only used when
  * the command actually needs it — an `.exe` agent keeps the direct spawn.
  */
+/**
+ * Is this command something the OS can actually run?
+ *
+ * A path is checked directly; a bare name is looked up with `where` (Windows) or `which`. `true` for
+ * anything we cannot judge cheaply — the spawn then decides, exactly as before.
+ */
+function commandExists(command: string): boolean {
+  if (command.length === 0) return false;
+  if (/[\\/]/.test(command)) return existsSync(command);
+  try {
+    const lookup = spawnSync(process.platform === 'win32' ? 'where' : 'which', [command], {
+      stdio: 'ignore',
+      timeout: 5_000,
+    });
+    return lookup.status === 0;
+  } catch {
+    return true;
+  }
+}
+
 export function launchSpec(command: string, args: string[]): { file: string; args: string[]; verbatim: boolean } {
   if (process.platform !== 'win32') return { file: command, args, verbatim: false };
   // ★ A SCRIPT IS NOT AN EXECUTABLE on Windows. `node tests/agent.mjs` works there, but

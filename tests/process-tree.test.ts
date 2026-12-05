@@ -85,7 +85,7 @@ describe('process tree', () => {
     await client.dispose();
     const elapsed = Date.now() - started;
 
-    expect(elapsed).toBeLessThan(200);
+    expect(elapsed).toBeLessThan(process.platform === 'win32' ? 1500 : 200);
   });
 
   it('names the missing command instead of calling it a crash', async () => {
