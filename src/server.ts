@@ -100,6 +100,7 @@ import {
   type AgentBinding,
   type SessionMapModel,
 } from './session-map.js';
+import type { ChildSessionEvent } from './subagent-sessions.js';
 import { SseHub } from './sse.js';
 import { AcpTranslator } from './translate/events.js';
 import { buildPermissionRequestInfo } from './translate/permissions.js';
@@ -315,7 +316,14 @@ export class BridgeServer {
    * to render its own failure), and the listener must be wired exactly once per
    * agent — not once per translator.
    */
-  private readonly wiredTranslators = new Map<string, AcpClient>();
+  private readonly wiredTranslators = new Map<
+    string,
+    {
+      agent: AcpClient;
+      onUpdate: (sessionId: string, update: SessionUpdate) => void;
+      onChild: (rootSessionId: string, event: ChildSessionEvent) => void;
+    }
+  >();
   /** Connection-level log/exit listeners wired once per AcpClient instance (pooled or unpooled). */
   private readonly loggedAgents = new WeakSet<AcpClient>();
   /** Per-directory SSE catalog/command fingerprints to suppress redundant invalidations. */
@@ -1885,30 +1893,34 @@ export class BridgeServer {
       // tab — which is what a 404 did. Tear down in the launcher's order: stop the
       // agent, forget the translator, drop the record. No `session.deleted` event
       // exists in this surface, so the list refreshes from `/api/session`.
-      const agent = this.agents.get(record.session.id);
-      // Same fallback the resume path uses: the ACP id, or ours if the agent never
-      // told us one. Being strict here meant the agent was never told at all — the
-      // guard silently made the forward a no-op, which is the failure mode this whole
-      // session keeps running into.
-      const acpId = record.acpSessionId ?? record.session.id;
-      // Remember that this one is gone. The client keeps its own list, and the adopt path
-      // below would otherwise hand the tab straight back, which makes deleting look broken.
-      this.deletedSessions.add(record.session.id);
-      if (record.acpSessionId) this.deletedSessions.add(record.acpSessionId);
-      // And forget the pair, so the map cannot hand the deleted session back on a later run.
-      this.sessionMap.forget(record.session.id, record.acpSessionId ?? '');
+      const toRemove = this.collectSessionSubtree(record);
+      const releases: Array<{ agent: AcpClient; acpId: string }> = [];
+      for (const target of toRemove) {
+        const released = this.cleanupDeletedSession(target);
+        if (released) releases.push(released);
+      }
       this.sessionMap.flush();
-      this.agents.delete(record.session.id);
-      this.translators.delete(record.session.id);
-      this.clearOutOfTurnTimer(record.session.id);
-      this.state.removeSession(record.session.id);
+
+      // Pooled connections host multiple sessions in one workspace process. Only dispose
+      // and evict an AcpClient once zero live sessions in `this.agents` still use it;
+      // evict from `this.pools` synchronously so a subsequent session cannot borrow an
+      // agent that is about to be disposed while `session/delete` is in flight.
+      const liveAgents = new Set(this.agents.values());
+      const agentsToDispose = new Set<AcpClient>();
+      for (const { agent } of releases) {
+        if (!liveAgents.has(agent)) {
+          this.evictFromPool(agent);
+          agentsToDispose.add(agent);
+        }
+      }
+
       // Tell the agent, then dispose — in that order, in one chain. Firing the
       // request and calling dispose() separately raced: dispose won, the client was
       // closed first, and the ACP call died with `client disposed` without the agent
-      // ever hearing it. The 204 above has already been sent, so awaiting here costs
+      // ever hearing it. The 204 below has already been sent, so awaiting here costs
       // the client nothing. Best-effort: a failure is logged, never fatal.
       void (async () => {
-        if (agent && acpId) {
+        for (const { agent, acpId } of releases) {
           try {
             await agent.deleteSession(acpId);
             this.log(`[bridge] agent released session ${acpId}`);
@@ -1916,7 +1928,9 @@ export class BridgeServer {
             this.log(`[bridge] agent could not release ${acpId}: ${String(err)}`);
           }
         }
-        await agent?.dispose().catch(() => undefined);
+        for (const agent of agentsToDispose) {
+          await agent.dispose().catch(() => undefined);
+        }
       })();
       this.log(`[bridge] deleted session ${record.session.id}`);
       noContent();
@@ -2733,13 +2747,17 @@ export class BridgeServer {
   async waitForCatalog(timeoutMs = 12_000): Promise<void> {
     const record = this.ensureSession();
     const deadline = Date.now() + timeoutMs;
+    const adoptIfReady = (): boolean => {
+      if (this.modelCatalog().models.length > 0 && this.agentConfigReady) {
+        this.adoptCatalogModels();
+        return true;
+      }
+      return false;
+    };
     let lastError: string | undefined;
     let failures = 0;
     while (Date.now() < deadline) {
-      if (this.modelCatalog().models.length > 0 && this.agentConfigReady) {
-        this.adoptCatalogModels();
-        return;
-      }
+      if (adoptIfReady()) return;
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       try {
@@ -2785,6 +2803,7 @@ export class BridgeServer {
       }
       await delay(100);
     }
+    if (adoptIfReady()) return;
     this.log(
       '[bridge] warning: ACP config options did not arrive; serving placeholders' +
         (lastError ? ` (last error: ${lastError})` : ''),
@@ -4774,7 +4793,95 @@ export class BridgeServer {
     if (agent.listenerCount('log') === 0) {
       agent.on('log', (line) => this.log(this.formatAcpLog(line)));
     }
-    agent.on('exit', ({ code }) => this.log(`[acp] agent exited code=${code}`));
+    agent.on('exit', ({ code }) => {
+      this.log(`[acp] agent exited code=${code}`);
+      this.evictFromPool(agent);
+    });
+  }
+
+  /** Remove `agent` from `this.pools` by identity so a disposed/exited client is never reused. */
+  private evictFromPool(agent: AcpClient): void {
+    for (const [key, pooled] of this.pools) {
+      if (pooled === agent) this.pools.delete(key);
+    }
+  }
+
+  /** Abort in-flight agent setup if `record` was deleted concurrently, avoiding ghost refs/pools. */
+  private async abortIfDeleted(
+    record: SessionRecord,
+    agent: AcpClient,
+    unregisteredAcpSessionId?: string,
+  ): Promise<void> {
+    if (!this.deletedSessions.has(record.session.id)) return;
+    if (unregisteredAcpSessionId) {
+      try {
+        await agent.deleteSession(unregisteredAcpSessionId);
+        this.log(`[bridge] agent released session ${unregisteredAcpSessionId}`);
+      } catch (err) {
+        this.log(`[bridge] agent could not release ${unregisteredAcpSessionId}: ${String(err)}`);
+      }
+    }
+    if (![...this.agents.values()].includes(agent)) {
+      this.evictFromPool(agent);
+      await agent.dispose().catch(() => undefined);
+    }
+    throw new Error(`session ${record.session.id} was deleted`);
+  }
+
+  /** Collect `root` and any `parentID` descendants in post-order (children first, `root` last). */
+  private collectSessionSubtree(root: SessionRecord): SessionRecord[] {
+    const allRecords = this.state.all();
+    const collected: SessionRecord[] = [];
+    const visited = new Set<string>();
+    const visit = (node: SessionRecord): void => {
+      if (visited.has(node.session.id)) return;
+      visited.add(node.session.id);
+      for (const candidate of allRecords) {
+        if (candidate.session.parentID === node.session.id) {
+          visit(candidate);
+        }
+      }
+      collected.push(node);
+    };
+    visit(root);
+    return collected;
+  }
+
+  /** Remove all per-session bridge state for `target`, returning its agent release info if attached. */
+  private cleanupDeletedSession(target: SessionRecord): { agent: AcpClient; acpId: string } | undefined {
+    const id = target.session.id;
+    const agent = this.agents.get(id);
+    // Same fallback the resume path uses: the ACP id, or ours if the agent never
+    // told us one.
+    const acpId = target.acpSessionId ?? id;
+    // Remember that this one is gone. The client keeps its own list, and the adopt path
+    // would otherwise hand the tab straight back, which makes deleting look broken.
+    this.deletedSessions.add(id);
+    if (target.acpSessionId) this.deletedSessions.add(target.acpSessionId);
+    // And forget the pair, so the map cannot hand the deleted session back on a later run.
+    this.sessionMap.forget(id, ...(target.acpSessionId ? [target.acpSessionId] : []));
+    this.agents.delete(id);
+    this.translators.delete(id);
+    const wired = this.wiredTranslators.get(id);
+    if (wired) {
+      wired.agent.off('update', wired.onUpdate);
+      wired.agent.off('child', wired.onChild);
+      this.wiredTranslators.delete(id);
+    }
+    this.clearOutOfTurnTimer(id);
+    this.clearLoadingNotice(id);
+    this.cancelPendingPermissions(id);
+    this.cancelPendingForms(id);
+    for (const [inboxId, entry] of [...this.pendingInbox]) {
+      if (entry.sessionID === id) this.pendingInbox.delete(inboxId);
+    }
+    this.startupViewedIds.delete(id);
+    if (this.focus?.id === id) this.focus = undefined;
+    if (this.lastViewedSessionId === id) this.lastViewedSessionId = undefined;
+    if (this.foregroundSessionId === id) this.foregroundSessionId = undefined;
+    if (this.lastPromptedSessionId === id) this.lastPromptedSessionId = undefined;
+    this.state.removeSession(id);
+    return agent && acpId ? { agent, acpId } : undefined;
   }
 
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
@@ -4786,26 +4893,28 @@ export class BridgeServer {
     // attaches again, and a second listener would double every message. Keyed by the
     // agent (not by "a translator already exists") so a translator created for a
     // failed start still gets its listener when an agent really exists.
-    if (this.wiredTranslators.get(record.session.id) === agent) return translator;
-    this.wiredTranslators.set(record.session.id, agent);
-    // A delegated run's own event stream (`opencode/session/child_update`). Keyed by the
-    // ROOT session, so the card that reports the child lives in the same transcript.
-    // Guarded once: a second listener would re-apply every child frame.
-    if (this.wiredTranslators.get(`${record.session.id}:child`) !== agent) {
-      this.wiredTranslators.set(`${record.session.id}:child`, agent);
-      agent.on('child', (rootSessionId, event) => {
-        if (!record.acpSessionId || rootSessionId !== record.acpSessionId) return;
-        this.translators.get(record.session.id)?.applyChildUpdate(record, event);
-      });
+    const existingWire = this.wiredTranslators.get(record.session.id);
+    if (existingWire?.agent === agent) return translator;
+    if (existingWire) {
+      existingWire.agent.off('update', existingWire.onUpdate);
+      existingWire.agent.off('child', existingWire.onChild);
+      this.wiredTranslators.delete(record.session.id);
     }
-    agent.on('update', (sessionId, update) => {
+    const onChild = (rootSessionId: string, event: ChildSessionEvent): void => {
+      if (!record.acpSessionId || rootSessionId !== record.acpSessionId) return;
+      this.translators.get(record.session.id)?.applyChildUpdate(record, event);
+    };
+    const onUpdate = (sessionId: string, update: SessionUpdate): void => {
       // Pooled connections multiplex multiple ACP sessions on one process, so an
       // unbound record (waiting on session/new) must never accept updates before its
       // own ACP session id is known — pre-response updates for that id are buffered
       // by AcpClient and drained once session/new resolves.
       if (!record.acpSessionId || sessionId !== record.acpSessionId) return;
       this.applyAgentUpdate(record, agent, translator, update);
-    });
+    };
+    this.wiredTranslators.set(record.session.id, { agent, onUpdate, onChild });
+    agent.on('child', onChild);
+    agent.on('update', onUpdate);
     this.wireAgentLogging(agent);
     return translator;
   }
@@ -4882,6 +4991,10 @@ export class BridgeServer {
     directory: string,
   ): Promise<SessionNewResponse> {
     const session = await agent.newSession(directory);
+    if (this.deletedSessions.has(record.session.id)) {
+      agent.takeEarlyUpdates(session.sessionId);
+      await this.abortIfDeleted(record, agent, session.sessionId);
+    }
     record.acpSessionId = session.sessionId;
     record.session.acpSessionId = session.sessionId;
     const translator = this.attachTranslator(record, agent);
@@ -5446,11 +5559,6 @@ export class BridgeServer {
     move(this.mutedConfigUpdateDepth);
     move(this.translators);
     move(this.wiredTranslators);
-    const childTranslator = this.wiredTranslators.get(`${oldId}:child`);
-    if (childTranslator !== undefined) {
-      this.wiredTranslators.delete(`${oldId}:child`);
-      this.wiredTranslators.set(`${newId}:child`, childTranslator);
-    }
     move(this.pendingPermissions);
     move(this.pendingForms);
     // `pendingInbox` is keyed by inbox id (not session); the shell never has one.
@@ -5807,10 +5915,17 @@ export class BridgeServer {
             }
             return this.awaitElicitation(bridgeId, req);
           });
-          await created.initialize();
+          try {
+            await created.initialize();
+          } catch (err) {
+            this.evictFromPool(created);
+            await created.dispose().catch(() => undefined);
+            throw err;
+          }
           existing = created;
         }
         const agent = existing;
+        await this.abortIfDeleted(record, agent);
         this.agents.set(record.session.id, agent);
         const who = agent.capabilities.agentName;
         record.backendName = who && who !== 'unknown' ? who : this.launchName();

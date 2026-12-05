@@ -886,3 +886,286 @@ describe('out-of-turn wakeups', () => {
     }
   });
 });
+
+interface ServerTestInternals {
+  state: {
+    createSession: (
+      loc: unknown,
+      title?: string,
+      id?: string,
+    ) => { session: { id: string; parentID?: string }; acpSessionId?: string };
+  };
+  location: unknown;
+  agents: Map<string, { listenerCount: (event: string) => number }>;
+  pools: Map<string, unknown>;
+  translators: Map<string, unknown>;
+  wiredTranslators: Map<string, unknown>;
+  sessionMap: { acpIdFor: (id: string) => string | undefined };
+  attachTranslator: (record: unknown, agent: unknown) => unknown;
+}
+
+function serverInternals(server: BridgeServer): ServerTestInternals {
+  return server as unknown as ServerTestInternals;
+}
+
+function attachTestChildSession(
+  internals: ServerTestInternals,
+  parentId: string,
+  childId: string,
+  acpSessionId: string,
+  agent: unknown,
+): void {
+  const child = internals.state.createSession(internals.location, childId, childId);
+  child.session.parentID = parentId;
+  child.acpSessionId = acpSessionId;
+  internals.agents.set(childId, agent as { listenerCount: (event: string) => number });
+  internals.attachTranslator(child, agent);
+}
+
+async function waitForLog(logs: string[], pattern: RegExp, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (logs.some((line) => pattern.test(line))) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`timed out waiting for log matching ${pattern}; saw:\n${logs.join('\n')}`);
+}
+
+describe('pooled AcpClient disposal on DELETE /api/session/:id', () => {
+  it('keeps the shared pooled AcpClient alive for sibling sessions and detaches deleted listeners', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'POOLED_STILL_ALIVE' }, undefined, {
+      onLog: (line) => logs.push(line),
+    });
+    const sessionA = await createSession(url);
+    const sessionB = await createSession(url);
+
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, sessionA, 'turn on A');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+      await prompt(url, sessionB, 'turn on B');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 2);
+
+      const internals = serverInternals(server);
+      const pooledAgent = internals.agents.get(sessionB);
+      expect(pooledAgent).toBeDefined();
+      expect(internals.agents.get(sessionA)).toBe(pooledAgent);
+      expect(pooledAgent!.listenerCount('update')).toBe(2);
+      expect(pooledAgent!.listenerCount('child')).toBe(2);
+
+      const infoA = (await (await fetch(`${url}/api/session/${sessionA}`)).json()) as {
+        data: { acpSessionId?: string };
+      };
+      const infoB = (await (await fetch(`${url}/api/session/${sessionB}`)).json()) as {
+        data: { acpSessionId?: string };
+      };
+      expect(infoA.data.acpSessionId).toBe('fake-session-1');
+      expect(infoB.data.acpSessionId).toBe('fake-session-2');
+
+      const del = await fetch(`${url}/api/session/${sessionA}`, { method: 'DELETE' });
+      expect(del.status).toBe(204);
+      expect((await fetch(`${url}/api/session/${sessionA}`)).status).toBe(404);
+      expect(internals.agents.get(sessionB)).toBe(pooledAgent);
+      expect(pooledAgent!.listenerCount('update')).toBe(1);
+      expect(pooledAgent!.listenerCount('child')).toBe(1);
+      await waitForLog(logs, /agent released session fake-session-1/);
+
+      // Sibling B must continue running turns on the SAME pooled AcpClient without spawning or exiting.
+      expect(logs.some((line) => line.includes('agent exited'))).toBe(false);
+
+      await prompt(url, sessionB, 'second turn on B');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 3, 5_000);
+
+      expect(internals.agents.get(sessionB)).toBe(pooledAgent);
+      const msgsB = (await (await fetch(`${url}/api/session/${sessionB}/message`)).json()) as {
+        data: Array<{ role?: string; error?: unknown; content?: Array<{ text?: string }> }>;
+      };
+      const assistantsB = msgsB.data.filter((m) => m.role === 'assistant');
+      expect(assistantsB).toHaveLength(2);
+      expect(assistantsB.every((m) => !m.error && JSON.stringify(m.content).includes('POOLED_STILL_ALIVE'))).toBe(true);
+      expect(logs.some((line) => line.includes('agent exited'))).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('evicts this.pools synchronously and spawns a fresh AcpClient after deleting the last session', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'POOLED_FRESH_SPAWN' }, undefined, {
+      onLog: (line) => logs.push(line),
+    });
+    const sessionA = await createSession(url);
+    const sessionB = await createSession(url);
+
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, sessionA, 'turn on A');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+      await prompt(url, sessionB, 'turn on B');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 2);
+
+      const internals = serverInternals(server);
+      const firstAgent = [...internals.pools.values()][0];
+      expect(firstAgent).toBeDefined();
+
+      expect((await fetch(`${url}/api/session/${sessionA}`, { method: 'DELETE' })).status).toBe(204);
+      await waitForLog(logs, /agent released session fake-session-1/);
+      expect(internals.pools.size).toBe(1);
+      expect(logs.some((line) => line.includes('agent exited'))).toBe(false);
+
+      // Delete the last reference, verify synchronous pool eviction, and immediately open a new session.
+      expect((await fetch(`${url}/api/session/${sessionB}`, { method: 'DELETE' })).status).toBe(204);
+      expect(internals.pools.size).toBe(0);
+
+      const sessionC = await createSession(url);
+      await prompt(url, sessionC, 'turn on C');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 3, 5_000);
+
+      await waitForLog(logs, /agent released session fake-session-2/);
+      await waitForLog(logs, /agent exited code=/);
+
+      expect(internals.pools.size).toBe(1);
+      expect([...internals.pools.values()][0]).not.toBe(firstAgent);
+      const infoC = (await (await fetch(`${url}/api/session/${sessionC}`)).json()) as {
+        data: { acpSessionId?: string };
+      };
+      expect(infoC.data.acpSessionId).toBe('fake-session-1');
+
+      const msgsC = (await (await fetch(`${url}/api/session/${sessionC}/message`)).json()) as {
+        data: Array<{ role?: string; error?: unknown; content?: Array<{ text?: string }> }>;
+      };
+      const assistantsC = msgsC.data.filter((m) => m.role === 'assistant');
+      expect(assistantsC).toHaveLength(1);
+      expect(assistantsC[0]?.error).toBeUndefined();
+      expect(JSON.stringify(assistantsC[0]?.content)).toContain('POOLED_FRESH_SPAWN');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('cascades DELETE to parentID descendant SessionRecords and disposes the shared pooled AcpClient without leaking', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'CASCADE_CLEAN_OK' }, undefined, {
+      onLog: (line) => logs.push(line),
+    });
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'parent turn');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+
+      const internals = serverInternals(server);
+      const pooledAgent = internals.agents.get(parentId);
+      expect(pooledAgent).toBeDefined();
+
+      attachTestChildSession(internals, parentId, 'ses_child_1', 'fake-child-1', pooledAgent);
+      attachTestChildSession(internals, 'ses_child_1', 'ses_grandchild_1', 'fake-grandchild-1', pooledAgent);
+      expect(pooledAgent!.listenerCount('update')).toBe(3);
+
+      const childList = (await (await fetch(`${url}/api/session?parentID=${parentId}`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(childList.data.map((s) => s.id)).toEqual(['ses_child_1']);
+
+      expect((await fetch(`${url}/api/session/${parentId}`, { method: 'DELETE' })).status).toBe(204);
+      expect((await fetch(`${url}/api/session/${parentId}`)).status).toBe(404);
+      expect((await fetch(`${url}/api/session/ses_child_1`)).status).toBe(404);
+      expect((await fetch(`${url}/api/session/ses_grandchild_1`)).status).toBe(404);
+      expect(internals.agents.size).toBe(0);
+      expect(internals.pools.size).toBe(0);
+      expect(internals.translators.size).toBe(0);
+      expect(internals.wiredTranslators.size).toBe(0);
+      expect(internals.sessionMap.acpIdFor(parentId)).toBeUndefined();
+      expect(internals.sessionMap.acpIdFor('ses_child_1')).toBeUndefined();
+      expect(pooledAgent!.listenerCount('update')).toBe(0);
+      expect(pooledAgent!.listenerCount('child')).toBe(0);
+
+      // `GET /api/session` recreates an empty pre-created shell when 0 sessions remain,
+      // which must not include any deleted parent/descendant ids.
+      const remaining = (await (await fetch(`${url}/api/session`)).json()) as { data: Array<{ id: string }> };
+      expect(remaining.data.map((s) => s.id)).not.toContain(parentId);
+      expect(remaining.data.map((s) => s.id)).not.toContain('ses_child_1');
+      expect(remaining.data.map((s) => s.id)).not.toContain('ses_grandchild_1');
+
+      await waitForLog(logs, /agent exited code=/);
+      const releaseLines = logs.filter((line) => /agent (?:released session|could not release)/.test(line));
+      expect(releaseLines.some((line) => line.includes('fake-grandchild-1'))).toBe(true);
+      expect(releaseLines.some((line) => line.includes('fake-child-1'))).toBe(true);
+      expect(releaseLines.some((line) => line.includes('fake-session-1'))).toBe(true);
+
+      const nextId = await createSession(url);
+      await prompt(url, nextId, 'after cascade');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 2, 5_000);
+      const nextInfo = (await (await fetch(`${url}/api/session/${nextId}`)).json()) as {
+        data: { acpSessionId?: string };
+      };
+      expect(nextInfo.data.acpSessionId).toBe('fake-session-1');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('keeps the parent and pooled AcpClient alive when deleting only a child session', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'PARENT_SURVIVES_CHILD_DELETE' }, undefined, {
+      onLog: (line) => logs.push(line),
+    });
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'parent turn 1');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+
+      const internals = serverInternals(server);
+      const pooledAgent = internals.agents.get(parentId);
+      attachTestChildSession(internals, parentId, 'ses_only_child', 'fake-only-child', pooledAgent);
+      expect(pooledAgent!.listenerCount('update')).toBe(2);
+
+      expect((await fetch(`${url}/api/session/ses_only_child`, { method: 'DELETE' })).status).toBe(204);
+      expect((await fetch(`${url}/api/session/ses_only_child`)).status).toBe(404);
+      expect((await fetch(`${url}/api/session/${parentId}`)).status).toBe(200);
+      expect(internals.agents.get(parentId)).toBe(pooledAgent);
+      expect(pooledAgent!.listenerCount('update')).toBe(1);
+      expect(pooledAgent!.listenerCount('child')).toBe(1);
+      expect(logs.some((line) => line.includes('agent exited'))).toBe(false);
+
+      await prompt(url, parentId, 'parent turn 2');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 2, 5_000);
+      const msgs = (await (await fetch(`${url}/api/session/${parentId}/message`)).json()) as {
+        data: Array<{ role?: string; error?: unknown }>;
+      };
+      expect(msgs.data.filter((m) => m.role === 'assistant' && !m.error)).toHaveLength(2);
+      expect(logs.some((line) => line.includes('agent exited'))).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('evicts and disposes AcpClient without leaking agents when DELETE races an in-flight session/new', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start(
+      { FAKE_ACP_DELAY_SESSION_NEW_MS: '200', FAKE_ACP_REPLY: 'RACE_CLEANUP_OK' },
+      undefined,
+      { onLog: (line) => logs.push(line) },
+    );
+    const racedId = await createSession(url);
+
+    // Trigger ensureAgent via POST /prompt, wait until session/new is in flight, then DELETE before it resolves.
+    await prompt(url, racedId, 'in flight');
+    await waitForLog(logs, /session\/new/);
+    expect((await fetch(`${url}/api/session/${racedId}`, { method: 'DELETE' })).status).toBe(204);
+
+    await waitForLog(logs, /agent released session fake-session-1/);
+    await waitForLog(logs, /agent exited code=/);
+
+    const internals = serverInternals(server);
+    expect(internals.agents.size).toBe(0);
+    expect(internals.pools.size).toBe(0);
+    expect(internals.sessionMap.acpIdFor(racedId)).toBeUndefined();
+  });
+});
