@@ -77,7 +77,6 @@ macOS 上还跑过若干中间版本（v2.2.7 等），逐条记在上面的版�
 **`session.revert.stage` / `session.revert.commit`**（"模型回答前中断后可撤销"）在 ACP 里**没有对应方法**，所以 `/undo` 继续走既有的 unsupported-verb 路径失败，而不是假装成功。
 
 **`Form.Info.metadata.kind` 是硬要求**：web UI 的请求树只接受 `question`、`websearch.provider` 或 `mcp-elicitation`（`session-request-tree.ts`），不带 `kind: 'mcp-elicitation'` 的表单会被 store 收到却永远不显示。我们现在会带上。
-
 ## 怎么验一个版本
 
 ```bash

@@ -100,7 +100,6 @@ failing through the declared unsupported-verb path rather than pretending.
 **`Form.Info.metadata.kind`** is load-bearing for the web UI: its request tree only accepts
 `question`, `websearch.provider` or `mcp-elicitation` (`session-request-tree.ts`), so an elicitation
 form without `kind: 'mcp-elicitation'` is received by the store and never shown. We emit it now.
-
 ## Verifying a version
 
 ```bash

@@ -1141,8 +1141,7 @@ describe('attachments', () => {
     });
     await until('the drop to be logged', () =>
       logs.some((line) => line.includes('dropped unsupported prompt blocks: image')),
-    );
-    // And the user is told WHY, naming the agent's capability (not "something failed").
+    );    // And the user is told WHY, naming the agent's capability (not "something failed").
     const listed = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
       data: Array<{ type: string; description?: string }>;
     };
@@ -1965,7 +1964,7 @@ describe('the title a restored tab shows', () => {
 
       // ★ Wait for the CONDITION, not for 600 ms: the resume is asynchronous, and a fixed sleep
       // failed under a loaded gate while passing in isolation — the same false red that cost a
-      // whole gate run before. Poll the record's own pairing instead.
+      // whole gate run before. Poll the record's own pairing instead.      let restored!: { data: { title?: string; acpSessionId?: string } };
       let restored!: { data: { title?: string; acpSessionId?: string } };
       const deadline = Date.now() + 8000;
       for (;;) {
