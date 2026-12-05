@@ -119,6 +119,12 @@ export interface SessionRecord {
    */
   pendingMode?: string;
   /**
+   * Pre-turn `(mode, model)` snapshot captured on an existing session before its
+   * first `POST /agent` or `POST /model` mutation, consumed once the next prompt
+   * actually runs (preserved if a confirmation FormPrompt is cancelled).
+   */
+  turnBaseline?: { mode?: string; model?: { providerID: string; modelID: string; variant?: string } };
+  /**
    * A resumed session's tape, read off disk on first use and then frozen. It is
    * kept beside `messages` rather than copied into it: `messages` is the bridge's
    * own append-ordered record of what it watched happen, this is what happened

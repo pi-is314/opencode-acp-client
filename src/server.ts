@@ -2278,6 +2278,7 @@ export class BridgeServer {
       const wanted = typeof (body as { agent?: unknown } | undefined)?.agent === 'string'
         ? (body as { agent: string }).agent
         : undefined;
+      if (wanted) this.captureTurnBaseline(record);
       const result = await this.applyRequestedMode(record, wanted, {
         emitSelected: true,
         failOnUnsupported: true,
@@ -2481,6 +2482,7 @@ export class BridgeServer {
         return;
       }
       const { providerID, modelID, variant: nextVariant } = requested;
+      this.captureTurnBaseline(record);
       try {
         const { agent, sessionId: acpSessionId } = await this.ensureAgent(record);
         // ★ A model from another agent must be refused HERE, not by the agent: the catalog
@@ -2570,38 +2572,30 @@ export class BridgeServer {
           await this.withMutedConfigUpdates(record.session.id, () =>
             this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant),
           );
-          const afterApply = record.session.model;
-          const changed =
-            afterApply?.providerID !== providerID ||
-            afterApply?.id !== modelID ||
-            normalizeVariant(afterApply?.variant) !== nextVariant;
-          this.setSessionModel(record, nextModel);
-          record.pendingVariant = undefined;
-          if (changed) this.emitModelSelected(record, nextModel, afterApply ?? previousSessionModel);
-          noContent();
-          return;
+        } else {
+          // Send back the value the agent itself advertises, rather than a format we
+          // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
+          // publishes `provider/model`, and writing the wrong one is an error from the
+          // agent — "Invalid params: model value must be a \"provider/model\" string" —
+          // which the desktop shows as "request failed / unknown error" and leaves the
+          // session on the old model (with the picker claiming the new one).
+          const sessionOptions = agent.configOptionsFor(record.acpSessionId);
+          const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
+          const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
+          await this.withMutedConfigUpdates(record.session.id, async () => {
+            await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
+            await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+          });
+          this.log(`[bridge] model -> ${providerID}/${modelID}`);
         }
-        // Send back the value the agent itself advertises, rather than a format we
-        // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
-        // publishes `provider/model`, and writing the wrong one is an error from the
-        // agent — "Invalid params: model value must be a \"provider/model\" string" —
-        // which the desktop shows as "request failed / unknown error" and leaves the
-        // session on the old model (with the picker claiming the new one).
-        const sessionOptions = agent.configOptionsFor(record.acpSessionId);
-        const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
-        const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
-        await this.withMutedConfigUpdates(record.session.id, async () => {
-          await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
-          await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
-        });
         const afterSwitch = record.session.model;
         const switchChanged =
           afterSwitch?.providerID !== providerID ||
           afterSwitch?.id !== modelID ||
           normalizeVariant(afterSwitch?.variant) !== nextVariant;
         this.setSessionModel(record, nextModel);
+        record.pendingModel = undefined;
         record.pendingVariant = undefined;
-        this.log(`[bridge] model -> ${providerID}/${modelID}`);
         if (switchChanged) this.emitModelSelected(record, nextModel, afterSwitch ?? previousSessionModel);
       } catch (err) {
         // ★ Do not answer 204 when the agent refused the switch. It used to: the TUI then
@@ -3861,6 +3855,8 @@ export class BridgeServer {
       }
     }
 
+    const hadPriorConversation = this.hasPriorConversation(record);
+    const baseline = record.turnBaseline;
     const assistant = translator.beginTurn(record);
     const message = this.state.getMessage(record, assistant);
     answer({ info: message, parts: [] });
@@ -3870,6 +3866,11 @@ export class BridgeServer {
     // whole turn and the client would time out.
     void (async () => {
       try {
+        if (hadPriorConversation && !(await this.confirmModeModelSwitch(record, baseline))) {
+          translator.endTurn(record, { interrupted: true });
+          return;
+        }
+        record.turnBaseline = undefined;
         const result = await this.runPrompt(agent, acpSessionId, kept);
         translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
@@ -3938,6 +3939,7 @@ export class BridgeServer {
     if (!translator) return;
     this.promptsInFlight.add(record.session.id);
     const acpSessionId = record.acpSessionId ?? record.session.id;
+    record.turnBaseline = undefined;
     await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
     translator.beginTurn(record);
     try {
@@ -6081,6 +6083,117 @@ export class BridgeServer {
     return attempt;
   }
 
+  private hasPriorConversation(record: SessionRecord): boolean {
+    return record.messages.some((m) => m.role === 'assistant') || (record.history?.length ?? 0) > 0;
+  }
+
+  private captureTurnBaseline(record: SessionRecord): void {
+    if (record.turnBaseline || !this.hasPriorConversation(record)) return;
+    record.turnBaseline = {
+      mode: record.session.agent,
+      model: record.model ? { ...record.model } : undefined,
+    };
+  }
+
+  /**
+   * Pause before `agent.prompt()` with a single-step Continue/Abort `FormPrompt` when an
+   * existing session changes both mode and model (not variant-only) prior to submitting.
+   */
+  private async confirmModeModelSwitch(
+    record: SessionRecord,
+    baseline: SessionRecord['turnBaseline'],
+  ): Promise<boolean> {
+    const prevMode = baseline?.mode;
+    const nextMode = record.session.agent;
+    const prevModel = baseline?.model;
+    const nextModel = record.model;
+    if (!prevMode || !nextMode || prevMode === nextMode) return true;
+    if (!prevModel || !nextModel) return true;
+    if (prevModel.providerID === nextModel.providerID && prevModel.modelID === nextModel.modelID) {
+      return true;
+    }
+
+    const agents = this.agentCatalog(record);
+    const modeLabel = (id: string): string => {
+      const match = agents.find((a) => String(a['id']) === id);
+      return typeof match?.['name'] === 'string' && match['name'] ? match['name'] : id;
+    };
+    const { models } = this.modelCatalog(record);
+    const modelLabel = (model: SessionMapModel): string => {
+      const match = models.find(
+        (m) =>
+          String(m['providerID']) === model.providerID &&
+          String(m['modelID'] ?? m['id']) === model.modelID,
+      );
+      const base =
+        typeof match?.['name'] === 'string' && match['name'] ? match['name'] : model.modelID;
+      const variant = normalizeVariant(model.variant);
+      return variant ? `${base} (${variant})` : base;
+    };
+
+    const prevModeLabel = modeLabel(prevMode);
+    const nextModeLabel = modeLabel(nextMode);
+    const prevModelLabel = modelLabel(prevModel);
+    const nextModelLabel = modelLabel(nextModel);
+
+    const formId = this.state.newId('frm');
+    const form: FormInfo = {
+      id: formId,
+      sessionID: record.session.id,
+      title: 'Confirm model change',
+      fields: [
+        {
+          key: 'decision',
+          type: 'string',
+          title: 'Confirm model change',
+          description: `Switching mode ${prevModeLabel} → ${nextModeLabel} also changed the model from ${prevModelLabel} to ${nextModelLabel}.`,
+          // Omit `default`: OpenCode's FormPrompt still focuses row 0 (`continue`) when
+          // `default` is undefined, while setting `default` pins a static `✓` on row 1
+          // even if mouse hover or arrow keys move active focus to row 2 (`Abort`).
+          required: true,
+          custom: false,
+          options: [
+            {
+              value: 'continue',
+              label: `Continue with ${nextModelLabel}`,
+              description: `Send this message using ${nextModelLabel}`,
+            },
+            {
+              value: 'abort',
+              label: 'Abort',
+              description: 'Cancel without sending so you can switch models (/models)',
+            },
+          ],
+        },
+      ],
+    };
+
+    const outcome = await this.enqueueFormPrompt(
+      form,
+      `[bridge] confirm mode+model switch -> form ${form.id} (${prevMode}/${prevModel.modelID} -> ${nextMode}/${nextModel.modelID})`,
+    );
+    const decision = outcome.content?.['decision'];
+    this.log(
+      decision !== undefined
+        ? `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action}, decision=${String(decision)})`
+        : `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action})`,
+    );
+
+    return outcome.action === 'accept' && decision === 'continue';
+  }
+
+  private enqueueFormPrompt(form: FormInfo, logLine: string): Promise<ElicitationResponse> {
+    return new Promise<ElicitationResponse>((resolve) => {
+      this.pendingForms.set(form.id, { form, resolve });
+      this.log(logLine);
+      this.hub.emit({
+        type: EVENT.formCreated,
+        data: { form },
+        location: this.location,
+      });
+    });
+  }
+
   /**
    * Answer an `elicitation/create` from the agent by asking the user through the
    * TUI's own form surface.
@@ -6096,21 +6209,16 @@ export class BridgeServer {
     const formId = this.state.newId('frm');
     // Throws (-> -32602 to the agent) when the schema cannot be rendered.
     const form = formFromElicitation(sessionId, formId, request);
-    return new Promise<ElicitationResponse>((resolve) => {
-      this.pendingForms.set(form.id, { form, resolve });
-      const declared = Object.keys(request.requestedSchema?.properties ?? {}).length;
-      if (form.fields.length < declared) {
-        this.log(
-          `[bridge] form ${form.id}: dropped ${declared - form.fields.length} redundant free-form "other" field(s)`,
-        );
-      }
-      this.log(`[bridge] elicitation -> form ${form.id} (${form.fields.length} field(s): ${request.message ?? ''})`);
-      this.hub.emit({
-        type: EVENT.formCreated,
-        data: { form },
-        location: this.location,
-      });
-    });
+    const declared = Object.keys(request.requestedSchema?.properties ?? {}).length;
+    if (form.fields.length < declared) {
+      this.log(
+        `[bridge] form ${form.id}: dropped ${declared - form.fields.length} redundant free-form "other" field(s)`,
+      );
+    }
+    return this.enqueueFormPrompt(
+      form,
+      `[bridge] elicitation -> form ${form.id} (${form.fields.length} field(s): ${request.message ?? ''})`,
+    );
   }
 
   /**

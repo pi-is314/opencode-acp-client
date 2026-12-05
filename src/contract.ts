@@ -289,6 +289,7 @@ export interface FormField {
   maxItems?: number;
   default?: string | number | boolean | string[];
   options?: FormFieldOption[];
+  custom?: boolean;
 }
 
 export interface FormInfo {

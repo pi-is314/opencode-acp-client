@@ -152,6 +152,9 @@ elif [ "$MODE" = "shell" ] || [ "$MODE" = "shell-history" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1}"
 elif [ "$MODE" = "mode" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_MODE_IN_REPLY=1}"
+elif [ "$MODE" = "mode-confirm" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=CONFIRM_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-CONFIRM_OK}"
 elif [ "$MODE" = "variant" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
@@ -2047,6 +2050,155 @@ if [ "$MODE" = "mode" ]; then
   exit "$FAILED"
 fi
 
+# Shared composer mode/model pickers for `MODE=mode-confirm` and `MODE=variant`.
+pick_bare_mode() {  # $1 = target mode regex (case-insensitive), matched on composer footer only
+  local target="$1"
+  for _ in $(seq 1 6); do
+    if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -qiE "$target"; then
+      return 0
+    fi
+    tmux send-keys -t "$CLIENT" BTab
+    sleep 0.4
+  done
+  echo "  ! timed out switching mode to $target" >&2
+  tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
+  return 1
+}
+
+pick_bare_model() {  # $1 = 'Bare One' | 'Bare Two'
+  local target="$1"
+  local other
+  [ "$target" = "Bare Two" ] && other="Bare One" || other="Bare Two"
+  tmux send-keys -t "$CLIENT" C-x
+  sleep 0.2
+  tmux send-keys -t "$CLIENT" m
+  wait_for_pane "$target" "model picker showing $target" 15 || return 1
+  tmux send-keys -t "$CLIENT" "$target"
+  wait_for_pane_absent "$other" 5 || true
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane "$target" "footer showing $target" 15
+}
+
+# ---------------------------------------------------------------------------
+# `MODE=mode-confirm` — Confirm model change FormPrompt on in-session mode+model switch.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "mode-confirm" ]; then
+  mkdir -p "$WORK/xdg-state" "$WORK/xdg-data" "$WORK/xdg-config" "$WORK/xdg-cache"
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && XDG_STATE_HOME=$WORK/xdg-state XDG_DATA_HOME=$WORK/xdg-data XDG_CONFIG_HOME=$WORK/xdg-config XDG_CACHE_HOME=$WORK/xdg-cache OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
+  wait_for_pane 'Bare (One|Two)' 'the initial model footer' 30 || fail "the composer never showed a Bare model"
+  if ! tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -q 'Bare One'; then
+    pick_bare_model 'Bare One' || fail "never selected initial Bare One"
+  fi
+
+  # Turn 1 on (Default, Bare One) — must not prompt on Home /new.
+  send_prompt "turn 1 baseline"
+  wait_for_pane 'CONFIRM_OK \[mode=default model=bare-1' 'Turn 1 reply on Default + Bare One' 60 \
+    && ok "Turn 1 ran cleanly on Default + Bare One without confirmation" \
+    || fail "Turn 1 did not complete on Default + Bare One"
+
+  # Switch to Auto and Bare Two, then submit Turn 2 -> FormPrompt must appear.
+  pick_bare_mode '\bauto\b' || fail "never switched to Auto mode"
+  pick_bare_model 'Bare Two' || fail "never selected Bare Two"
+  send_prompt "turn 2 confirm abort"
+
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt' 30 \
+    && ok "Confirm model change popup appeared" \
+    || fail "Confirm model change popup never appeared"
+  PANE_CONFIRM1="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-prompt "$PANE_CONFIRM1"
+
+  printf '%s' "$PANE_CONFIRM1" | grep -q '1\. Continue with Bare Two' \
+    && ok "option 1 renders Continue with Bare Two" \
+    || fail "missing option 1 Continue with Bare Two"
+  printf '%s' "$PANE_CONFIRM1" | grep -q '2\. Abort' \
+    && ok "option 2 renders Abort" \
+    || fail "missing option 2 Abort"
+  if printf '%s' "$PANE_CONFIRM1" | grep -q '3\. Other'; then
+    fail "FormPrompt rendered custom Other row despite custom:false"
+  else
+    ok "single-step custom:false FormPrompt rendered cleanly"
+  fi
+
+  # Pick 2. Abort via Down + Enter, then wait for form settlement in the log.
+  tmux send-keys -t "$CLIENT" Down
+  sleep 0.3
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Confirm model change' 15 \
+    && ok "FormPrompt closed after Abort" \
+    || fail "FormPrompt did not close after Abort"
+  wait_for_log 'form .* answered' 'form reply settled after Abort' 15 \
+    || fail "form reply never logged after Abort"
+  PANE_ABORT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-abort "$PANE_ABORT"
+  if printf '%s' "$PANE_ABORT" | grep -q 'CONFIRM_OK \[mode=auto model=bare-2'; then
+    fail "agent ran despite Abort"
+  else
+    ok "Abort skipped agent.prompt() cleanly"
+  fi
+  if printf '%s' "$PANE_ABORT" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared after Abort"
+  fi
+
+  ensure_bare_model() {  # $1 = 'Bare One' | 'Bare Two', $2 = mode label
+    if ! tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -q "$1"; then
+      pick_bare_model "$1" || fail "never selected $1"
+    else
+      ok "Shift+Tab to $2 restored $1 slot"
+    fi
+  }
+
+  # Switch back to Default (which restores Bare One from OpenCode's per-agent slot).
+  # Since Turn 1 ran on (Default, Bare One) and Turn 2 was Aborted, beginning and end match -> NO 2nd form.
+  pick_bare_mode '\bdefault\b' || fail "never switched back to Default"
+  ensure_bare_model 'Bare One' 'Default'
+  send_prompt "turn 3 return to baseline"
+  for _ in $(seq 1 60); do
+    PANE_ROUNDTRIP="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+    [ "$(printf '%s' "$PANE_ROUNDTRIP" | grep -c 'CONFIRM_OK \[mode=default model=bare-1' || true)" -ge 2 ] && break
+    dismiss_announcements >/dev/null 2>&1 || true
+    sleep 0.5
+  done
+  PANE_ROUNDTRIP="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-roundtrip "$PANE_ROUNDTRIP"
+  if printf '%s' "$PANE_ROUNDTRIP" | grep -q 'Confirm model change'; then
+    fail "Round-trip back to Default + Bare One unexpectedly triggered a 2nd FormPrompt"
+  fi
+  if [ "$(printf '%s' "$PANE_ROUNDTRIP" | grep -c 'CONFIRM_OK \[mode=default model=bare-1' || true)" -ge 2 ]; then
+    ok "Round-trip back to Default + Bare One ran Turn 3 without a 2nd FormPrompt"
+  else
+    echo "  ! timed out waiting for Turn 3 reply after round-trip back to Default:" >&2
+    printf '%s\n' "$PANE_ROUNDTRIP" | sed 's/^/  │ /' >&2
+    fail "Turn 3 did not run after round-trip back to Default"
+  fi
+
+  # Switch to Auto + Bare Two again and pick Continue.
+  pick_bare_mode '\bauto\b' || fail "never switched to Auto mode for Turn 4"
+  ensure_bare_model 'Bare Two' 'Auto'
+  send_prompt "turn 4 confirm continue"
+
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt on Turn 4' 30 \
+    && ok "Confirm model change popup appeared on Turn 4" \
+    || fail "Confirm model change popup never appeared on Turn 4"
+  wait_for_pane '1\. Continue with Bare Two' 'Continue with Bare Two option' 15 \
+    || fail "missing option 1 Continue with Bare Two"
+
+  # Single Enter accepts default option 1 (Continue with Bare Two).
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Confirm model change' 15 \
+    && ok "FormPrompt closed after Continue" \
+    || fail "FormPrompt did not close after Continue"
+  wait_for_pane 'CONFIRM_OK \[mode=auto model=bare-2' 'Turn 4 reply after Continue' 30 \
+    && ok "Continue ran Turn 4 on [mode=auto model=bare-2]" \
+    || fail "Turn 4 did not run after Continue"
+  PANE_CONT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-continue "$PANE_CONT"
+  if printf '%s' "$PANE_CONT" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared after Continue"
+  fi
+  exit "$FAILED"
+fi
+
 # ---------------------------------------------------------------------------
 # `MODE=variant` — composer (agent, model, variant) invariant across Home #1 (warm),
 # Session variant clear, Home #2 (/new cold), and restart persistence.
@@ -2056,29 +2208,8 @@ if [ "$MODE" = "variant" ]; then
     printf '%s' "$1" | grep -E 'Bare (One|Two)' | tail -1 | grep -qE 'Bare (One|Two).*·[[:space:]]+(low|medium|high|xhigh)'
   }
 
-  pick_mode() {  # $1 = target mode regex (case-insensitive)
-    local target="$1"
-    for _ in $(seq 1 6); do
-      if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qiE "$target"; then return 0; fi
-      tmux send-keys -t "$CLIENT" BTab
-      sleep 0.4
-    done
-    wait_for_pane_ci "$target" "mode $target after Shift+Tab" 15
-  }
-
-  pick_model() {  # $1 = model name ('Bare One' | 'Bare Two')
-    local target="$1"
-    local other
-    [ "$target" = "Bare Two" ] && other="Bare One" || other="Bare Two"
-    tmux send-keys -t "$CLIENT" C-x
-    sleep 0.2
-    tmux send-keys -t "$CLIENT" m
-    wait_for_pane "$target" "model picker showing $target" 15 || return 1
-    tmux send-keys -t "$CLIENT" "$target"
-    wait_for_pane_absent "$other" 5 || true
-    tmux send-keys -t "$CLIENT" Enter
-    wait_for_pane "$target" "footer showing $target" 15
-  }
+  pick_mode() { pick_bare_mode "$1"; }
+  pick_model() { pick_bare_model "$1"; }
 
   select_variant() {  # $1 = target ('medium' | 'low' | 'Default')
     local target="$1"
