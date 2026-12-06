@@ -11,6 +11,12 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     testTimeout: 20_000,
+    // ★ HOOKS need their own headroom. `testTimeout` covers the body only; vitest keeps 10 s for
+    // `beforeEach`/`afterEach`. Teardown here closes real HTTP servers and disposes spawned agents
+    // (SIGTERM → 3 s → SIGKILL), and under the parallel suite that blew 10 s — measured as
+    // `Hook timed out in 10000ms` in `tests/scenarios-tools.test.ts`, on a test whose body passed.
+    // A teardown is not a behaviour: a busy machine must not fail a test that already passed.
+    hookTimeout: 60_000,
     // The bridge writes its session-id map from inside the test process; this points it at a
     // scratch file so the suite can never touch the user's real state directory.
     setupFiles: ['tests/setup-env.ts'],
