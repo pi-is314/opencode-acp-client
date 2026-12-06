@@ -394,7 +394,15 @@ send_prompt() {  # $1 = text
     tmux send-keys -t "$CLIENT" "$1"
     sleep 1.0
     tmux send-keys -t "$CLIENT" Enter
-    sleep 1.5
+    # ★ Wait for the request, do not read once. A 1.5 s window raced the client's own submit path:
+    # the prompt HAD been accepted, the read was early, and the retry typed it a second time — which
+    # queued a second turn ("delivering queued prompt …" in the log) and made `MODE=cancel` see a
+    # running footer after its interrupt. Polling costs nothing when the submit is fast.
+    for _poll in $(seq 1 40); do
+      after="$(grep -c 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null)"; after="${after:-0}"
+      [ "$after" -gt "$before" ] && return 0
+      sleep 0.25
+    done
     after="$(grep -c 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null)"; after="${after:-0}"
     [ "$after" -gt "$before" ] && return 0
     # Nothing arrived: clear whatever may be sitting in the composer and try again. A stale
@@ -1255,10 +1263,27 @@ if [ "$MODE" = "cancel" ]; then
   # What survives is checked, not assumed: the pane must still exist and the running-turn
   # footer (`esc interrupt`) must be gone. The composer's placeholder text is not asserted —
   # after an interrupt the client re-renders the transcript and the hint can differ.
-  PANE_AFTER_INTERRUPT="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
-  printf '%s' "$PANE_AFTER_INTERRUPT" > "$WORK/pane-after-interrupt.txt"
-  if [ -z "$PANE_AFTER_INTERRUPT" ]; then
+  # The turn's own cancellation marker is the condition; the footer alone is not, because a second
+  # (queued) turn legitimately shows `esc interrupt` again. One gate run failed exactly that way
+  # after `send_prompt` double-submitted under load, while the same run's log showed the interrupt,
+  # the abort and the turn close all correct.
+  if grep -q 'delivering queued prompt' "$LOG" 2>/dev/null; then
+    fail "a second prompt was queued before the interrupt — the harness double-submitted (see the log)"
+  fi
+  interrupted=0
+  for _wait in $(seq 1 30); do
+    PANE_AFTER_INTERRUPT="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+    if printf '%s' "$PANE_AFTER_INTERRUPT" | grep -qiE 'cancelled|interrupted|tool failed'; then
+      interrupted=1
+      break
+    fi
+    sleep 0.5
+  done
+  printf '%s' "${PANE_AFTER_INTERRUPT:-}" > "$WORK/pane-after-interrupt.txt"
+  if [ -z "${PANE_AFTER_INTERRUPT:-}" ]; then
     fail "the client exited when the turn was interrupted (pane gone)"
+  elif [ "$interrupted" != 1 ]; then
+    fail "the interrupted turn never showed its cancelled/failed marker on screen"
   elif printf '%s' "$PANE_AFTER_INTERRUPT" | grep -qi 'esc interrupt'; then
     fail "the turn still looks like it is running after the interrupt (footer: esc interrupt)"
   else
