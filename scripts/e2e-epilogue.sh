@@ -259,9 +259,25 @@ EOF
   fi
   ok "$name: the client is up and in a session"
 
-  # Let the first frame settle before capturing what the user would see.
-  sleep 2
-  tmux capture-pane -p -t "$session" >"$ART/$name-before.txt" 2>/dev/null
+  # Capture what the user would see — waiting for the case's OWN marker when it has one.
+  #
+  # ★ A fixed `sleep 2` is a guess about paint latency. Measured on a loaded gate: `resume-quiet`'s
+  # capture ran before the first frame settled and the file held 42 bytes of newlines, so an
+  # assertion about the notice that was ABOUT to appear failed while the identical resume path
+  # rendered it fine in the next case. `EXPECT_PANE` is the condition that replaces the guess.
+  if [ -n "${EXPECT_PANE:-}" ]; then
+    for _ in $(seq 1 30); do
+      tmux capture-pane -p -t "$session" >"$ART/$name-before.txt" 2>/dev/null
+      tr '\n' ' ' <"$ART/$name-before.txt" 2>/dev/null | tr -s ' ' | grep -qF -- "$EXPECT_PANE" && break
+      sleep 1
+    done
+    if ! tr '\n' ' ' <"$ART/$name-before.txt" 2>/dev/null | tr -s ' ' | grep -qF -- "$EXPECT_PANE"; then
+      fail "$name: the screen never showed '$EXPECT_PANE'"
+    fi
+  else
+    sleep 2
+    tmux capture-pane -p -t "$session" >"$ART/$name-before.txt" 2>/dev/null
+  fi
 
   # A case may need to change the world while the client is up (e.g. mark a
   # DIFFERENT session as viewed), so the hook runs here — after the first frame,
@@ -361,8 +377,12 @@ W1="$WORK/ws-resume"
 mkdir -p "$W1"
 W1P="$(cd "$W1" && pwd -P)"
 seed_map "$H1" "$W1P" "ses_epilogue_probe=epilogue-agent-session"
+# The notice is the reason this case exists, so the capture waits for it (wrapped on a narrow pane,
+# hence the fragment).
+EXPECT_PANE="Resumed without showing history"
 run_case resume-quiet "$H1" "$W1" "FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_RESUME=1" \
   "-s ses_epilogue_probe" "ses_epilogue_probe" "/api/session/ses_epilogue_probe/message"
+EXPECT_PANE=""
 # …and the restored tab keeps the conversation's real name: no marker, because the
 # notice in the transcript explains the missing history (owner's call).
 if grep -qE '\[(no history|no transcript|not resumed)\]' "$ART/resume-quiet-before.txt" 2>/dev/null; then

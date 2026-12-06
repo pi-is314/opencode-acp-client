@@ -874,6 +874,7 @@ export class BridgeServer {
             adopted.titleFromUser = true;
           }
           adopted.session.time = { ...adopted.session.time, updated: Date.now() };
+          adopted.timeSynthesized = false;
           adopted.session.location = { ...adopted.session.location, directory };
           adopted.session.directory = directory;
           adopted.session.projectID = projectIdFor(directory);
@@ -2245,6 +2246,10 @@ export class BridgeServer {
       };
       record.session.projectID = projectIdFor(directory);
       record.session.time = { ...record.session.time, updated: Date.now() };
+      // A /cd is live activity: clear the "this time was synthesised at creation" flag so a later
+      // `session/list` refresh cannot overwrite the timestamp the user's own action produced.
+      // Keep #37's child-session guard: a child SessionRecord is not remembered in the map.
+      record.timeSynthesized = false;
       if (!record.session.parentID && record.acpSessionId) {
         // `record.agent`, not the bridge's: a tab created by another agent keeps that agent
         // after a /cd, or the next run would reattach it with the wrong one.
@@ -4575,6 +4580,7 @@ export class BridgeServer {
         existing.time = { created: existing.time.created, completed: shell.completed };
       }
       record.session.time.updated = Date.now();
+      record.timeSynthesized = false;
       return;
     }
     this.state.addMessage(record, {
@@ -6929,13 +6935,12 @@ export class BridgeServer {
       this.log(
         `[bridge] history: ${replay.length} replayed updates → ${record.history.length} messages, no disk read`,
       );
-      // ★ The loaded record is now the freshest real conversation (it
-      // gained messages; others did not). Bumping `updated` here makes
-      // GET /api/session list it first, which is what the TUI's -c
-      // navigates to — without the bump, -c's list pick could name an
-      // unrelated row and open a blank tab while the real conversation
-      // sat second.
-      this.state.touch(record.session.id);
+      // ★ Do NOT touch `updated` here. Loading a session is not activity: the TUI prefetches
+      // `/message` for every remembered tab at startup and `/resume` hydrates through the same
+      // route, so a bump made every historical conversation look like "today" and pushed it out of
+      // the top rows. `-c` no longer depends on it (the launcher resolves it from SessionMap before
+      // the bridge starts), and the guard against `-c` picking the pre-created shell is the
+      // `state.all()` ordering, not this.
       // Same reason as the resume branch: `-s` pre-creates the record with the
       // directory basename, and a replayed history does not carry the name.
       const rememberedName = this.sessionMap.titleFor(record.session.id);
