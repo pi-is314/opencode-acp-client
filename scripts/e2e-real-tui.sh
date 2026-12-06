@@ -624,7 +624,16 @@ if [ "$MODE" = "delete" ]; then
   sleep 1
   REPLIES_BEFORE="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -c "$REPLY_TEXT")"
   send_prompt "$SIBLING_PROMPT"
-  REPLIES_AFTER="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -c "$REPLY_TEXT")"
+  # ★ Wait for the reply to RENDER; do not count the pane once. `send_prompt` returns the moment the
+  # `/prompt` request appears in the bridge log, which is before the assistant row is painted — one
+  # gate run counted immediately, failed with "session A stopped answering", and the pane saved
+  # microseconds later already showed the reply. The count is the condition; a single read is a race.
+  REPLIES_AFTER="${REPLIES_BEFORE:-0}"
+  for _wait in $(seq 1 60); do
+    REPLIES_AFTER="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -c "$REPLY_TEXT")"
+    [ "${REPLIES_AFTER:-0}" -gt "${REPLIES_BEFORE:-0}" ] && break
+    sleep 0.5
+  done
   [ "${REPLIES_AFTER:-0}" -gt "${REPLIES_BEFORE:-0}" ] \
     && ok "session A still answers after its sibling was deleted" \
     || fail "session A stopped answering (its pooled agent was disposed by the delete)"
