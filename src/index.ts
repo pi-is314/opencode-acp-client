@@ -1592,16 +1592,19 @@ export function resumeCommand(sessionId: string): string {
   // environment details (a --bridge-log carries an absolute temp path that
   // alone can push the line past the terminal's width), and a hand-typed
   // resume never includes them.
-  const BRIDGE_FLAGS = new Set([
+  const BRIDGE_VALUE_FLAGS = new Set([
     '--bridge-port',
     '--bridge-host',
     '--bridge-log',
+  ]);
+  const BRIDGE_BOOL_FLAGS = new Set([
     '--no-tui',
   ]);
   const typed = process.argv.slice(2).filter(
     (word, i, all) =>
-      !BRIDGE_FLAGS.has(word) &&
-      !(i > 0 && BRIDGE_FLAGS.has(all[i - 1] ?? '')) &&
+      !BRIDGE_VALUE_FLAGS.has(word) &&
+      !BRIDGE_BOOL_FLAGS.has(word) &&
+      !(i > 0 && BRIDGE_VALUE_FLAGS.has(all[i - 1] ?? '')) &&
       !/^--bridge-(port|host|log)=/.test(word),
   );
   // One client = one agent: the resume line does NOT carry `-- <agent>` — `-s`

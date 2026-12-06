@@ -211,6 +211,15 @@ describe('the exit epilogue\'s resume line', () => {
     expect(line).toBe('oc-acp-client -s ses_NOW');
   });
 
+  it('drops boolean --no-tui without eating the following separator or agent args', () => {
+    const line = withArgv(
+      ['node', '/nvm/bin/oc-acp-client', '--no-tui', '--', 'agy', 'acp'],
+      process.cwd(),
+      () => resumeCommand('ses_NOW'),
+    );
+    expect(line).toBe('oc-acp-client -s ses_NOW');
+  });
+
   it('names a checkout launch as `node dist/index.js`, the bin launch by its bin name', () => {
     // The owner's rule: the line reads like how THIS process was started — the
     // installed bin by name, a checkout by its real entry file.
