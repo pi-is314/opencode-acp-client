@@ -306,6 +306,7 @@ else
   add_case "patrol"           "the full slash-command patrol"
   add_case "cd"               "the /cd working-directory switch"
   add_case "restore-tab"      "reopening a session from the tab list after a restart"
+  add_case "delete"           "deleting one session leaves a sibling on the same pooled agent alive"
   add_case "variant"          "reasoning variant persists across Home, live Session, and restarted Session"
   add_case "mode-confirm"     "in-session mode+model switch prompts Confirm model change (Abort / Continue)"
   add_case "rich-tools"       "native Write/Edit/Read/Shell cards across live and replay"

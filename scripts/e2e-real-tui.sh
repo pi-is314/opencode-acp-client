@@ -133,6 +133,11 @@ elif [ "$MODE" = "cd" ]; then
   # /cd needs the fixture to accept a re-load in a new cwd and to report the cwd it runs
   # in, so the screen can prove the agent followed the directory the UI now claims.
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_CWD_IN_REPLY=1 FAKE_ACP_REPLAY_ON_LOAD=1}"
+elif [ "$MODE" = "delete" ]; then
+  # One reply string is enough: the mode asserts a SECOND turn after the delete, and counts the
+  # reply rather than looking for it once (a single match could be turn #1's row).
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_REPLY=PONG_FROM_AGENT}"
+  REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
 elif [ "$MODE" = "stale-prompt" ]; then
   # The agent still reports a prompt as active although the bridge believes the
   # session is idle (the desync a mid-turn steer used to cause). The bridge must
@@ -514,6 +519,100 @@ for _ in $(seq 1 40); do
 done
 curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the adapter never came up"; exit 1; }
 ok "adapter is up"
+
+# ---------------------------------------------------------------------------
+# `MODE=delete` — deleting ONE session must leave a sibling on the same agent alive.
+#
+# The TUI really does delete sessions: `ctrl+x` `l` opens the session list, `ctrl+d` twice
+# confirms, and the client sends `DELETE /api/session/<id>`
+# (`packages/tui/src/component/dialog-session-list.tsx`, keybind `session.delete` in
+# `packages/tui/src/config/keybind.ts`). One `AcpClient` is pooled per agent program and
+# multiplexes every session over it, so a `dispose()` on that route takes the agent away from
+# every other tab — fixed by keeping the client until no live session references it.
+#
+# This mode exists because no other mode could catch it: the others open ONE session, and a
+# dispose after deleting the only session is harmless. Two live sessions on one agent, then the
+# real keystrokes, is the shape that fails.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "delete" ]; then
+  DOOMED_TITLE="doomed-session"
+  SIBLING_PROMPT="sibling still alive"
+  tmux new-session -d -s "$CLIENT" -x 110 -y 34 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
+  send_prompt "$PROMPT_TEXT"
+  wait_for_pane "$REPLY_TEXT" 'the first reply' 60 || fail "the first turn never rendered"
+  ok "session A produced a transcript"
+
+  SID_A="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$SID_A" ] || { fail "no session id in the bridge log"; exit 1; }
+  ok "session A is $SID_A"
+
+  # A SECOND session on the same agent program. It must go through a prompt of its own, or the
+  # bridge never binds an AcpClient to it and `DELETE` would have nothing to dispose — the old
+  # bug would not reproduce and the mode would pass for the wrong reason.
+  SID_B="$(curl -s -m 10 -X POST -H 'content-type: application/json' -d '{}' "$URL/api/session" \
+    | sed -n 's/.*"data":{"id":"\([^"]*\)".*/\1/p')"
+  [ -n "$SID_B" ] || { fail "POST /api/session returned no id"; exit 1; }
+  curl -s -m 10 -o /dev/null -X POST -H 'content-type: application/json' \
+    -d "{\"title\":\"$DOOMED_TITLE\"}" "$URL/api/session/$SID_B/rename"
+  curl -s -m 10 -o /dev/null -X POST -H 'content-type: application/json' \
+    -d "{\"id\":\"prompt-b\",\"text\":\"second session turn\"}" "$URL/api/session/$SID_B/prompt"
+  for _ in $(seq 1 60); do
+    if curl -s -m 5 "$URL/api/session/$SID_B/message" | grep -q '"type":"assistant"'; then break; fi
+    sleep 0.5
+  done
+  ok "session B is bound to the same pooled agent and has its own turn"
+
+  # The owner's gesture, retried the way restore-tab retries it: a keystroke sent while the
+  # client is still settling is swallowed, and then no dialog ever opens.
+  listed=0
+  for _attempt in 1 2 3 4; do
+    tmux send-keys -t "$CLIENT" C-x
+    sleep 1
+    tmux send-keys -t "$CLIENT" l
+    if wait_for_pane_ci "$DOOMED_TITLE" 'session B in the list' 25; then listed=1; break; fi
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 1
+  done
+  [ "$listed" = 1 ] || { fail "the session list never offered $DOOMED_TITLE"; exit "$FAILED"; }
+  ok "the session list offers the doomed session"
+  save_pane delete-list "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # Narrow the list to session B, then the real delete gesture: `ctrl+d` arms, `ctrl+d` confirms.
+  tmux send-keys -t "$CLIENT" "$DOOMED_TITLE"
+  wait_for_pane_ci "$DOOMED_TITLE" 'the searched row' 20 || fail "searching the list showed no row"
+  tmux send-keys -t "$CLIENT" C-d
+  sleep 1
+  tmux send-keys -t "$CLIENT" C-d
+  deleted=0
+  for _ in $(seq 1 40); do
+    if grep -q "deleted session $SID_B" "$LOG" 2>/dev/null; then deleted=1; break; fi
+    sleep 0.5
+  done
+  [ "$deleted" = 1 ] && ok "the TUI deleted session B through DELETE /api/session" \
+    || fail "the keystrokes never produced a DELETE for $SID_B"
+  save_pane delete-after "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # The sibling is the point. Before the fix the delete disposed the pooled client, so this
+  # second turn could not run at all (`agent exited` / `client disposed` on screen).
+  tmux send-keys -t "$CLIENT" Escape
+  sleep 1
+  REPLIES_BEFORE="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -c "$REPLY_TEXT")"
+  send_prompt "$SIBLING_PROMPT"
+  REPLIES_AFTER="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -c "$REPLY_TEXT")"
+  [ "${REPLIES_AFTER:-0}" -gt "${REPLIES_BEFORE:-0}" ] \
+    && ok "session A still answers after its sibling was deleted" \
+    || fail "session A stopped answering (its pooled agent was disposed by the delete)"
+  SIBLING_PANE="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane delete-sibling "$SIBLING_PANE"
+  printf '%s' "$SIBLING_PANE" | grep -q "agent exited\|client disposed" \
+    && fail "the screen shows the agent was disposed by the delete: $(printf '%s' "$SIBLING_PANE" | grep -o 'agent exited\|client disposed' | head -1)"
+  [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL/api/session/$SID_A")" = "200" ] \
+    && ok "session A is still readable" || fail "session A disappeared too"
+  [ "$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$URL/api/session/$SID_B")" = "404" ] \
+    && ok "session B is gone" || fail "session B was not actually deleted"
+  exit "$FAILED"
+fi
 
 # ---------------------------------------------------------------------------
 # `MODE=stale-prompt` — the agent disagrees that the session is idle.
