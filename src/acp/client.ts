@@ -351,8 +351,17 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       // handlers did not claim, so a new variant shows up in the log instead of on a blank
       // screen.
       .onNotification('*', async (context) => {
-        const method = (context as { method?: string }).method;
+        const { method, params } = context as { method?: string; params?: unknown };
         if (method === 'session/update') return; // handled below
+        if (method === CHILD_UPDATE_METHOD) {
+          const p = (params ?? {}) as { rootSessionId?: unknown };
+          if (typeof p.rootSessionId === 'string') {
+            this.emit('child', p.rootSessionId, p as ChildSessionEvent);
+          } else {
+            this.emit('log', `[acp] ${CHILD_UPDATE_METHOD} without rootSessionId; ignored`);
+          }
+          return;
+        }
         this.emit('log', `[acp] notification ${String(method ?? '(unknown)')} has no handler`);
       })
       .onNotification('session/update', async (context) => {

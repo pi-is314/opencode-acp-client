@@ -175,6 +175,9 @@ elif [ "$MODE" = "mode-confirm" ]; then
 elif [ "$MODE" = "variant" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
+elif [ "$MODE" = "subagent" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_SUBAGENT=dsh FAKE_ACP_CAPS_CHILD_UPDATES=1 FAKE_ACP_CHILD_UPDATES=1 FAKE_ACP_CHILD_SLOW=1 FAKE_ACP_REPLY=PARENT_SUBAGENT_DONE}"
+  REPLY_TEXT="${REPLY_TEXT:-PARENT_SUBAGENT_DONE}"
 elif [ "$MODE" = "multi-tab-resume" ]; then
   # Exercises both blank-resume regressions together:
   # 1) ACP session/list discovery (must not poison sessions via session.created)
@@ -2489,6 +2492,120 @@ if [ "$MODE" = "variant" ]; then
   save_pane variant-resumed "$PANE_VAR_RESUMED"
   if printf '%s' "$PANE_VAR_RESUMED" | grep -q 'UnexpectedStatus'; then
     fail "UnexpectedStatus appeared on reopened variant session"
+  fi
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=subagent` — child SessionRecords, <Subagent> cards, SubagentsTab,
+# per-subagent interrupt, Ctrl+A completed toggle, child navigation, and Back-to-parent.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "subagent" ]; then
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
+
+  send_prompt "run subagents"
+  wait_for_pane 'PARENT_SUBAGENT_DONE' 'parent turn completion' 60 \
+    && ok "parent turn completed with subagents" \
+    || fail "parent turn never completed"
+  wait_for_pane 'List files in current directory' 'completed <Subagent> card caption' 20 \
+    && ok "<Subagent> card rendered caption" \
+    || fail "<Subagent> card caption never rendered"
+  PANE_PARENT="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane subagent-parent "$PANE_PARENT"
+  if printf '%s' "$PANE_PARENT" | grep -q 'Slow Background Worker'; then
+    ok "verb-prefixed invoke_subagent promoted to <Subagent> card"
+  else
+    fail "verb-prefixed Slow Background Worker <Subagent> card did not render"
+  fi
+
+  PARENT_SID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
+  [ -n "$PARENT_SID" ] || fail "missing parent session id in bridge log"
+  if curl -fsS "$URL/api/session/$PARENT_SID/message" | python3 -c '
+import json, sys
+msgs = json.load(sys.stdin)["data"]
+parts = [p for m in msgs for p in m.get("content", []) if p.get("type") == "tool" and p.get("name") == "task"]
+metas = [p.get("state", {}).get("metadata", {}) for p in parts]
+assert len(metas) >= 2 and all(isinstance(m.get("sessionID"), str) and m["sessionID"].startswith("ses_") for m in metas), metas
+' 2>/dev/null; then
+    ok "<Subagent> parts carry metadata.sessionID pointing to child SessionRecords"
+  else
+    fail "<Subagent> parts missing metadata.sessionID"
+  fi
+
+  # Open SubagentsTab via Down arrow on empty composer -> shows Running child.
+  tmux send-keys -t "$CLIENT" Down
+  wait_for_pane 'Slow Background Worker' 'SubagentsTab running child' 15 \
+    && ok "SubagentsTab lists running child" \
+    || fail "SubagentsTab never showed running child"
+  wait_for_pane 'Running' 'Running badge in SubagentsTab' 15 \
+    && ok "SubagentsTab shows Running status" \
+    || fail "SubagentsTab missing Running badge"
+  save_pane subagent-tab-running "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # Interrupt the running child via Ctrl+D.
+  tmux send-keys -t "$CLIENT" C-d
+  wait_for_pane 'No active subagents' 'SubagentsTab active list cleared after interrupt' 20 \
+    && ok "Ctrl+D interrupted the running child cleanly" \
+    || fail "Ctrl+D did not clear the running child from active SubagentsTab"
+  save_pane subagent-tab-interrupted "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # Toggle inactive subagents with Ctrl+A, then select `explore` (the completed child with transcript).
+  tmux send-keys -t "$CLIENT" C-a
+  wait_for_pane 'explore' 'completed child explore in SubagentsTab' 15 \
+    && ok "Ctrl+A revealed completed child in SubagentsTab" \
+    || fail "Ctrl+A never revealed completed child explore"
+  save_pane subagent-tab-completed "$(tmux capture-pane -p -t "$CLIENT")"
+
+  # Deterministically determine the vertical position of `explore` in the inactive list
+  # (ordered newest-updated first, matching SubagentsTab) via `/api/session?parentID=...`.
+  EXPLORE_INDEX="$(curl -fsS "$URL/api/session?parentID=$PARENT_SID" | python3 -c '
+import json, sys
+rows = sorted(json.load(sys.stdin)["data"], key=lambda s: s["time"]["updated"], reverse=True)
+print(next((i for i, s in enumerate(rows) if s.get("title") == "explore"), 0))
+' 2>/dev/null || echo 0)"
+  if [ "$EXPLORE_INDEX" -gt 0 ]; then
+    for _ in $(seq 1 "$EXPLORE_INDEX"); do
+      tmux send-keys -t "$CLIENT" Down
+    done
+  fi
+  tmux send-keys -t "$CLIENT" Enter
+
+  wait_for_pane 'CHILD_TRANSCRIPT_OK' 'child transcript output' 20 \
+    && ok "navigating into child displays its text transcript" \
+    || fail "child transcript text never rendered"
+  PANE_CHILD="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane subagent-child-transcript "$PANE_CHILD"
+  if printf '%s' "$PANE_CHILD" | grep -q 'TODO'; then
+    ok "child transcript displays its tool call (grep TODO)"
+  else
+    fail "child transcript missing grep tool call"
+  fi
+
+  # Back-to-parent shortcut (`Escape` closes child composer -> onClose navigates to parentID).
+  tmux send-keys -t "$CLIENT" Escape
+  wait_for_pane 'PARENT_SUBAGENT_DONE' 'parent transcript after Back-to-parent' 20 \
+    && ok "Back-to-parent returned to parent transcript" \
+    || fail "Back-to-parent never returned to parent transcript"
+  PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane subagent-back-to-parent "$PANE_BACK"
+  if printf '%s' "$PANE_BACK" | grep -E 'Slow Background Worker.*interrupted' >/dev/null; then
+    ok "interrupted background subagent card shows interrupted state"
+  else
+    fail "interrupted background subagent card missed interrupted caption"
+  fi
+  SPINNER_CHECK="$(printf '%s' "$PANE_BACK" | grep 'Slow Background Worker' | python3 -c '
+import sys
+spinners = set(chr(c) for c in range(0x2800, 0x2900))
+print(" ".join(sorted({ch for ch in sys.stdin.read() if ch in spinners})))
+')"
+  if [ -n "$SPINNER_CHECK" ]; then
+    fail "interrupted background subagent card still renders a running spinner ($SPINNER_CHECK)"
+  else
+    ok "interrupted background subagent card cleared its spinner"
+  fi
+  if printf '%s\n%s\n%s' "$PANE_PARENT" "$PANE_CHILD" "$PANE_BACK" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared during subagent navigation"
   fi
   exit "$FAILED"
 fi
