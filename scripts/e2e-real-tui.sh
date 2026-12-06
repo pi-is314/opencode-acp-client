@@ -351,6 +351,27 @@ wait_for_pane_absent() {  # $1 = extended regex, $2 = seconds
   return 1
 }
 
+# ★ Open the session list and wait for the DIALOG — never for a row the Home screen can satisfy.
+#
+# Measured on two gate runs (main `a7b05f0`): the Home screen's recents strip shows the very title
+# the list row would, so `wait_for_pane_ci "($SID|$PROMPT_TEXT)"` returned while the pane was still
+# Home. Enter then did nothing useful and the next keystrokes landed in the list's SEARCH box — the
+# bridge log showed `GET /api/session?…&search=<the prompt>` and no `POST …/prompt`, and the mode
+# failed with "the prompt never reached the bridge". `Search sessions` is dialog-only chrome, so it
+# cannot be satisfied by the screen behind it.
+open_session_list() {  # $1 = what to call the dialog, $2 = seconds
+  local want="${1:-the session list}" secs="${2:-30}" attempt
+  for attempt in 1 2 3; do
+    tmux send-keys -t "$CLIENT" C-x
+    sleep 1
+    tmux send-keys -t "$CLIENT" l
+    if wait_for_pane 'Search sessions' "$want" "$secs"; then return 0; fi
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 1
+  done
+  return 1
+}
+
 send_prompt() {  # $1 = text
   # ★ Confirm the SUBMISSION, not a screen string. Two earlier versions of this helper guessed:
   # first a fixed 1.6s sleep, then "wait until the text appears anywhere on screen". The
@@ -569,14 +590,9 @@ if [ "$MODE" = "delete" ]; then
   # The owner's gesture, retried the way restore-tab retries it: a keystroke sent while the
   # client is still settling is swallowed, and then no dialog ever opens.
   listed=0
-  for _attempt in 1 2 3 4; do
-    tmux send-keys -t "$CLIENT" C-x
-    sleep 1
-    tmux send-keys -t "$CLIENT" l
-    if wait_for_pane_ci "$DOOMED_TITLE" 'session B in the list' 25; then listed=1; break; fi
-    tmux send-keys -t "$CLIENT" Escape
-    sleep 1
-  done
+  if open_session_list 'the session list for the doomed session' 25; then
+    wait_for_pane_ci "$DOOMED_TITLE" 'session B in the list' 25 && listed=1
+  fi
   [ "$listed" = 1 ] || { fail "the session list never offered $DOOMED_TITLE"; exit "$FAILED"; }
   ok "the session list offers the doomed session"
   save_pane delete-list "$(tmux capture-pane -p -t "$CLIENT")"
@@ -1614,9 +1630,7 @@ if [ "$MODE" = "patrol" ]; then
     if ! printf '%s' "$(tmux capture-pane -p -t "$CLIENT")" | grep -q "$PROMPT_TEXT"; then
       tmux send-keys -t "$CLIENT" Escape
       sleep 0.3
-      tmux send-keys -t "$CLIENT" C-x
-      sleep 0.2
-      tmux send-keys -t "$CLIENT" l
+      open_session_list 'the session list' 20 || true
       wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20 || true
       tmux send-keys -t "$CLIENT" Enter
       wait_for_pane "$PROMPT_TEXT" 'the session page again' 20 || true
@@ -1637,9 +1651,7 @@ PATROL_LIST
   # leave the home screen, so navigate back to the session first, then prove it works by
   # sending one more real turn end to end — the composer accepting and the reply arriving
   # is the alive-and-well proof.
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 0.2
-  tmux send-keys -t "$CLIENT" l
+  open_session_list 'the session list' 30 || true
   wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30 || true
   tmux send-keys -t "$CLIENT" Enter
   if wait_for_pane "$PROMPT_TEXT" 'the session page after the patrol' 30; then
@@ -1797,9 +1809,8 @@ if [ "$MODE" = "cd" ]; then
   tmux new-session -d -s "$CLIENT" -x 130 -y 40 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer after restart' 180 \
     || fail "the TUI never became ready after the restart"
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 1
-  tmux send-keys -t "$CLIENT" l
+  open_session_list 'the reopened session list' 60 \
+    || fail "the reopened list never opened after the restart"
   wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the moved session in the reopened list' 60 \
     || fail "the reopened list did not offer the moved session"
   tmux send-keys -t "$CLIENT" Enter
@@ -1877,9 +1888,8 @@ if [ "$MODE" = "restore-turn" ]; then
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer after restart' 180 \
     || fail "the TUI never became ready after the restart"
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 1
-  tmux send-keys -t "$CLIENT" l
+  open_session_list 'the session list after the restart' 120 \
+    || fail "the session list never opened after the restart"
   # 120s, not 30. A full gate measured this list arriving just AFTER a 30s deadline and
   # the very next assertion passing on the same screen — the bridge has just restarted, so
   # the TUI re-opens SSE, re-reads `/api/session` and only then paints the rows, and under
@@ -1965,11 +1975,11 @@ if [ "$MODE" = "restore-tab" ]; then
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer after restart' 180 \
     || fail "the TUI never became ready after the restart"
 
-  # The key sequence the owner uses. `ctrl+x` then `l` opens the session list; the row carries
-  # the id we are looking for, so wait for *that*, not for the dialog's own chrome.
-  tmux send-keys -t "$CLIENT" C-x
-  sleep 1
-  tmux send-keys -t "$CLIENT" l
+  # The key sequence the owner uses. `ctrl+x` then `l` opens the session list; the opener waits for
+  # the DIALOG (`Search sessions`), because the Home screen's recents strip shows the very title the
+  # row would and a wait for the row alone fired before the list painted.
+  open_session_list 'the session list after the restart' 120 \
+    || fail "the session list never opened after the restart"
   # The row is labelled with the session's title when the agent reports one (measured with dsh:
   # "Remember this line"), and with the bare id when it does not (the fixture). Accept either —
   # asserting only the id failed a restore that had in fact worked.
