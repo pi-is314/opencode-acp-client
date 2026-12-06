@@ -94,7 +94,21 @@ describe('per-session catalogs on one connection', () => {
 
     await client.setConfig(session.sessionId, 'model', 'bare-2');
     expect(modelValue(client, session.sessionId)).toBe('bare-2');
-    expect(logs.some((line) => line.includes('[fake] set_config_option model=bare-2'))).toBe(true);
+    // ★ The fixture writes `[fake] set_config_option …` to STDERR and then answers on STDOUT; the
+    // client forwards those two pipes independently, so the log line's delivery is NOT ordered
+    // against the RPC response. Asserting immediately after `setConfig()` resolves therefore
+    // measured the race, not the behaviour — one of two gate runs failed here while the other
+    // passed on identical code. Wait for the CONDITION; the negative assertion below stays
+    // synchronous, because a line that must not appear cannot be waited for.
+    const sawSetConfigOption = async (): Promise<boolean> => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (logs.some((line) => line.includes('[fake] set_config_option model=bare-2'))) return true;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    expect(await sawSetConfigOption()).toBe(true);
     expect(logs.some((line) => line.includes('[fake] set_model='))).toBe(false);
   });
 
