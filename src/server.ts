@@ -73,6 +73,7 @@ import {
   passwordRequiredFor,
 } from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
+import { discoverSkills, formatSkillBlock } from './skills.js';
 import { UPDATE } from './acp/types.js';
 import type {
   ElicitationProperty,
@@ -1544,9 +1545,9 @@ export class BridgeServer {
     // forever empty, so no skill could ever be attached from the TUI (the owner's report:
     // "load a skill via the slash command"). Skills are a *client-filesystem* concept —
     // ACP has no skill method — and the official server scans real directories, so this
-    // scans the same roots: the config directory's skill/skills and the workspace's
-    // .opencode/skill(s). Each skill is a directory with SKILL.md (frontmatter: name,
-    // description), exactly the official SkillFile.parse shape.
+    // scans the same roots: config `.config/opencode/skill(s)`, workspace `.opencode/skill(s)`,
+    // and cross-agent `.agents/skills` + `.claude/skills` (following directory symlinks).
+    // Each skill is a directory with SKILL.md (frontmatter: name, description).
     // `GET /api/command` — the palette's command list. The agent's own slash commands
     // (its ACP `available_commands_update`, dsh's being mostly skill runners) are stored
     // per session as the agent reports them; serve this location's sessions' union. The
@@ -1581,65 +1582,13 @@ export class BridgeServer {
     }
     if (path === '/api/skill') {
       const directory = envelopeDirectory;
-      const roots = [
-        join(homedir(), '.config', 'opencode', 'skill'),
-        join(homedir(), '.config', 'opencode', 'skills'),
-        join(directory, '.opencode', 'skill'),
-        join(directory, '.opencode', 'skills'),
-      ];
-      const skills: Array<Record<string, unknown>> = [];
-      const seen = new Set<string>();
-      for (const root of roots) {
-        let entries: Array<{ name: string; isDirectory: () => boolean }> = [];
-        try {
-          entries = readdirSync(root, { withFileTypes: true }).map((entry) => ({
-            name: entry.name,
-            isDirectory: () => entry.isDirectory(),
-          }));
-        } catch {
-          continue; // that root does not exist here
-        }
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const file = join(root, entry.name, 'SKILL.md');
-          let raw: string;
-          try {
-            raw = readFileSync(file, 'utf8');
-          } catch {
-            continue; // not a skill directory
-          }
-          if (seen.has(file)) continue;
-          seen.add(file);
-          const front = /^---\n([\s\S]*?)\n---/.exec(raw);
-          const frontmatter = front?.[1] ?? '';
-          // Frontmatter values may be single-line (`name: x`) or YAML folded blocks
-          // (`description: >` then indented lines), which the real skills on this machine
-          // use. Parse both: a `>` or `|` marker folds/keeps the indented block below,
-          // joined with spaces for `>` and newlines for `|`.
-          const pick = (key: string): string | undefined => {
-            const lines = frontmatter.split('\n');
-            const start = lines.findIndex((line) => line.startsWith(`${key}:`));
-            if (start < 0) return undefined;
-            const inline = lines[start]!.slice(key.length + 1).trim();
-            if (inline && inline !== '>' && inline !== '|') return inline;
-            const block: string[] = [];
-            for (const line of lines.slice(start + 1)) {
-              if (line.startsWith('  ') || line.startsWith('\t')) block.push(line.trim());
-              else break;
-            }
-            if (block.length === 0) return inline || undefined;
-            return inline === '|' ? block.join('\n') : block.join(' ');
-          };
-          const description = pick('description');
-          skills.push({
-            id: entry.name,
-            name: pick('name') ?? entry.name,
-            ...(description ? { description } : {}),
-            path: file,
-            content: raw.slice((front?.[0]?.length ?? 0)),
-          });
-        }
-      }
+      const skills = discoverSkills(directory).map(({ id, name, description, path: file, content }) => ({
+        id,
+        name,
+        ...(description ? { description } : {}),
+        path: file,
+        content,
+      }));
       this.log(`[bridge] skills: ${skills.length} found under ${directory}`);
       json({ location: { directory }, data: skills });
       return;
@@ -3613,59 +3562,13 @@ export class BridgeServer {
 
   /**
    * A skill id → its inlined text block (the official toModelOutput envelope), or
-   * undefined when no skill by that name is installed. Shares the scan /api/skill uses
-   * (config skill/skills and the workspace's .opencode/skill(s)), because the prompt
-   * body carries only the id the picker chose. The envelope is the official one so an
-   * agent sees byte-identical instructions to what the official server would send:
-   * content, base directory note, and up to ten sibling files (the official sample).
+   * undefined when no skill by that name is installed. Uses the exact same
+   * `discoverSkills` scan as `/api/skill` so picker entries and prompt attachments
+   * never disagree.
    */
-  private skillBlock(id: string): { type: 'text'; text: string } | undefined {
-    const workspace = this.location.directory;
-    const roots = [
-      join(homedir(), '.config', 'opencode', 'skill'),
-      join(homedir(), '.config', 'opencode', 'skills'),
-      join(workspace, '.opencode', 'skill'),
-      join(workspace, '.opencode', 'skills'),
-    ];
-    for (const root of roots) {
-      const file = join(root, id, 'SKILL.md');
-      try {
-        const raw = readFileSync(file, 'utf8');
-        const directory = join(root, id);
-        const files: string[] = [];
-        try {
-          files.push(
-            ...readdirSync(directory, { withFileTypes: true })
-              .filter((entry) => entry.isFile() && entry.name !== 'SKILL.md')
-              .map((entry) => join(directory, entry.name))
-              .sort()
-              .slice(0, 10),
-          );
-        } catch {
-          // no siblings to list
-        }
-        return {
-          type: 'text',
-          text: [
-            `<skill_content name="${id}">`,
-            `# Skill: ${id}`,
-            '',
-            raw.replace(/^---[\s\S]*?---\n/, '').trim(),
-            '',
-            `Base directory for this skill: ${directory}`,
-            'Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.',
-            'Note: file list is sampled.',
-            '',
-            '<skill_files>',
-            ...files.map((f) => `<file>${f}</file>`),
-            '</skill_files>',
-            '</skill_content>',
-          ].join('\n'),
-        };
-      } catch {
-        // not under this root
-      }
-    }
+  private skillBlock(id: string, workspace = this.location.directory): { type: 'text'; text: string } | undefined {
+    const match = discoverSkills(workspace).find((skill) => skill.id === id);
+    if (match) return formatSkillBlock(match);
     this.log(`[bridge] prompt mentions an unknown skill: ${id}`);
     return undefined;
   }
@@ -4116,7 +4019,7 @@ export class BridgeServer {
     // fourteen-section essay. Inline text is what makes the skill actually execute, on
     // any agent, because that is the shape the official server sends.
     const skillBlocks = (payload.skills ?? [])
-      .map((skill) => (skill.id ? this.skillBlock(skill.id) : undefined))
+      .map((skill) => (skill.id ? this.skillBlock(skill.id, record.directory ?? this.location.directory) : undefined))
       .filter((block): block is { type: 'text'; text: string } => block !== undefined);
     if (skillBlocks.length > 0 || (payload.agents?.length ?? 0) > 0) {
       this.log(

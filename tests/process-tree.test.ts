@@ -25,10 +25,25 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  if (process.platform === 'linux') {
+    // Inside PID-namespace containers without a reaping PID 1, a killed child
+    // reparented to PID 1 stays in Z (zombie) state where kill(pid, 0) still succeeds.
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const rparen = stat.lastIndexOf(')');
+      if (rparen !== -1) {
+        const state = stat.slice(rparen + 1).trimStart()[0];
+        if (state === 'Z' || state === 'X') return false;
+      }
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return false;
+    }
+  }
+  return true;
 }
 
 afterEach(async () => {
