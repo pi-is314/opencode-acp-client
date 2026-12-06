@@ -124,7 +124,7 @@ const CAPS = {
     embeddedContext: false,
   },
   // opencode's negotiated extension for a delegated run's own event stream.
-  ...(process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1'
+  ...(process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1' || process.env.FAKE_ACP_CHILD_UPDATES === '1'
     ? { _meta: { 'opencode/child-session-updates': true } }
     : {}),
 }
@@ -850,8 +850,10 @@ async function runPrompt(sessionId, prompt) {
   // Gates around the tool block: a test can assert what the bridge published BEFORE the
   // call started and again while it is still open (see FAKE_ACP_GATE above).
   if (process.env.FAKE_ACP_GATE && process.env.FAKE_ACP_TOOL === '1') await gate('before-tool')
-  if (process.env.FAKE_ACP_SUBAGENT) {
+  if (process.env.FAKE_ACP_SUBAGENT && !sessionId.startsWith('child-')) {
     const shape = process.env.FAKE_ACP_SUBAGENT
+    const childUpdatesEnabled =
+      process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1' || process.env.FAKE_ACP_CHILD_UPDATES === '1'
     const frame =
       shape === 'codex'
         ? { name: 'exec_command', title: 'Start subagent explorer', kind: 'other' }
@@ -865,16 +867,131 @@ async function runPrompt(sessionId, prompt) {
       rawInput: { description: 'List files in current directory', prompt: 'ls' },
       ...frame,
     })
-    if (process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1') {
-      // A delegated run that reports its own activity: a tool call, then a status. The
-      // bridge folds these into the card's caption and its `Background` badge.
-      childUpdate({ childSessionId: 'child-1', title: 'explore', type: 'status', status: 'running' })
+    if (childUpdatesEnabled) {
+      // A delegated run that reports its own activity: thought, tool call, message, and status.
+      childUpdate({ childSessionId: 'child-1', title: 'explore', prompt: 'ls', type: 'status', status: 'running' })
       childUpdate({
         childSessionId: 'child-1',
         title: 'explore',
         type: 'update',
-        update: { sessionUpdate: 'tool_call', toolCallId: 'ct-1', name: 'grep', title: 'grep', kind: 'search' },
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Scanning workspace...' } },
       })
+      childUpdate({
+        childSessionId: 'child-1',
+        title: 'explore',
+        type: 'update',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'ct-1',
+          name: 'grep',
+          title: 'grep',
+          kind: 'search',
+          status: 'in_progress',
+          rawInput: { pattern: 'TODO' },
+        },
+      })
+      childUpdate({
+        childSessionId: 'child-1',
+        title: 'explore',
+        type: 'update',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'ct-1',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'CHILD_GREP_OK' } }],
+        },
+      })
+      if (process.env.FAKE_ACP_CHILD_UPDATES === '1') {
+        childUpdate({
+          childSessionId: 'child-1',
+          title: 'explore',
+          type: 'update',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'ct-read',
+            name: 'read_file',
+            title: 'read',
+            kind: 'read',
+            status: 'completed',
+            rawInput: { Path: 'README.md' },
+            content: [{ type: 'content', content: { type: 'text', text: 'CHILD_READ_OK' } }],
+          },
+        })
+        childUpdate({
+          childSessionId: 'child-1',
+          title: 'explore',
+          type: 'update',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'ct-edit',
+            name: 'edit_file',
+            title: 'edit',
+            kind: 'edit',
+            status: 'completed',
+            rawInput: { Path: 'demo.ts', Target: 'a', Replacement: 'b' },
+            content: [{ type: 'diff', path: 'demo.ts', oldText: 'a', newText: 'b' }],
+          },
+        })
+        childUpdate({
+          childSessionId: 'child-1',
+          title: 'explore',
+          type: 'update',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'ct-shell',
+            name: 'run_command',
+            title: 'echo child-shell',
+            kind: 'execute',
+            status: 'completed',
+            rawInput: { CommandLine: 'echo child-shell' },
+            content: [{ type: 'content', content: { type: 'text', text: 'CHILD_SHELL_OK' } }],
+          },
+        })
+        if (process.env.FAKE_ACP_CHILD_PERMISSION === '1') {
+          const permAns = await askPermission('child-1', 'ct-shell', {
+            name: 'run_command',
+            title: 'echo child-shell',
+            kind: 'execute',
+            rawInput: { CommandLine: 'echo child-shell' },
+          })
+          childUpdate({
+            childSessionId: 'child-1',
+            title: 'explore',
+            type: 'update',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `CHILD_PERM ${JSON.stringify(permAns?.outcome ?? null)} ` },
+            },
+          })
+        }
+        if (process.env.FAKE_ACP_CHILD_ELICIT === '1') {
+          const formAns = await callClient('elicitation/create', {
+            sessionId: 'child-1',
+            mode: 'form',
+            message: 'Child input?',
+            requestedSchema: {
+              type: 'object',
+              properties: { note: { type: 'string', title: 'Note' } },
+              required: ['note'],
+            },
+          })
+          childUpdate({
+            childSessionId: 'child-1',
+            title: 'explore',
+            type: 'update',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `CHILD_FORM ${JSON.stringify(formAns ?? null)} ` },
+            },
+          })
+        }
+        childUpdate({
+          childSessionId: 'child-1',
+          title: 'explore',
+          type: 'update',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CHILD_TRANSCRIPT_OK' } },
+        })
+      }
     }
     update(sessionId, {
       sessionUpdate: 'tool_call_update',
@@ -882,8 +999,54 @@ async function runPrompt(sessionId, prompt) {
       status: 'completed',
       rawOutput: 'a.txt\nb.txt\n',
     })
-    if (process.env.FAKE_ACP_CAPS_CHILD_UPDATES === '1' && process.env.FAKE_ACP_CHILD_STAYS_RUNNING !== '1') {
+    if (childUpdatesEnabled && process.env.FAKE_ACP_CHILD_STAYS_RUNNING !== '1') {
       childUpdate({ childSessionId: 'child-1', title: 'explore', type: 'status', status: 'completed' })
+    }
+    if (childUpdatesEnabled && process.env.FAKE_ACP_CHILD_SLOW === '1') {
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-sub-slow',
+        name: 'invoke_subagent',
+        title: 'invoke_subagent',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { Role: 'Slow Background Worker', TypeName: 'general', Prompt: 'wait for cancel' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-sub-slow',
+        status: 'completed',
+        rawOutput: 'dispatched in background',
+      })
+      childUpdate({
+        childSessionId: 'child-2',
+        title: 'Slow Background Worker',
+        prompt: 'wait for cancel',
+        type: 'status',
+        status: 'running',
+      })
+      childUpdate({
+        childSessionId: 'child-2',
+        title: 'Slow Background Worker',
+        type: 'update',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'ct-2',
+          name: 'read',
+          title: 'read',
+          kind: 'read',
+          status: 'in_progress',
+          rawInput: { path: 'slow.txt' },
+        },
+      })
+      hangingPrompts.set('child-2', () => {
+        childUpdate({
+          childSessionId: 'child-2',
+          title: 'Slow Background Worker',
+          type: 'status',
+          status: 'interrupted',
+        })
+      })
     }
   }
 

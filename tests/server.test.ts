@@ -1054,8 +1054,8 @@ describe('pooled AcpClient disposal on DELETE /api/session/:id', () => {
       const pooledAgent = internals.agents.get(sessionB);
       expect(pooledAgent).toBeDefined();
       expect(internals.agents.get(sessionA)).toBe(pooledAgent);
-      expect(pooledAgent!.listenerCount('update')).toBe(2);
-      expect(pooledAgent!.listenerCount('child')).toBe(2);
+      expect(pooledAgent!.listenerCount('update')).toBe(1);
+      expect(pooledAgent!.listenerCount('child')).toBe(1);
 
       const infoA = (await (await fetch(`${url}/api/session/${sessionA}`)).json()) as {
         data: { acpSessionId?: string };
@@ -1166,7 +1166,7 @@ describe('pooled AcpClient disposal on DELETE /api/session/:id', () => {
 
       attachTestChildSession(internals, parentId, 'ses_child_1', 'fake-child-1', pooledAgent);
       attachTestChildSession(internals, 'ses_child_1', 'ses_grandchild_1', 'fake-grandchild-1', pooledAgent);
-      expect(pooledAgent!.listenerCount('update')).toBe(3);
+      expect(pooledAgent!.listenerCount('update')).toBe(1);
 
       const childList = (await (await fetch(`${url}/api/session?parentID=${parentId}`)).json()) as {
         data: Array<{ id: string }>;
@@ -1226,7 +1226,7 @@ describe('pooled AcpClient disposal on DELETE /api/session/:id', () => {
       const internals = serverInternals(server);
       const pooledAgent = internals.agents.get(parentId);
       attachTestChildSession(internals, parentId, 'ses_only_child', 'fake-only-child', pooledAgent);
-      expect(pooledAgent!.listenerCount('update')).toBe(2);
+      expect(pooledAgent!.listenerCount('update')).toBe(1);
 
       expect((await fetch(`${url}/api/session/ses_only_child`, { method: 'DELETE' })).status).toBe(204);
       expect((await fetch(`${url}/api/session/ses_only_child`)).status).toBe(404);
@@ -1269,5 +1269,377 @@ describe('pooled AcpClient disposal on DELETE /api/session/:id', () => {
     expect(internals.agents.size).toBe(0);
     expect(internals.pools.size).toBe(0);
     expect(internals.sessionMap.acpIdFor(racedId)).toBeUndefined();
+  });
+});
+
+describe('child SessionRecords and single AcpClient router (opencode/session/child_update)', () => {
+  it('creates parentID child SessionRecords, emits session.created before child parts, serves child transcripts, and supports child steering & interrupt', async () => {
+    const logs: string[] = [];
+    const { url, server } = await start(
+      {
+        FAKE_ACP_SUBAGENT: 'dsh',
+        FAKE_ACP_CAPS_CHILD_UPDATES: '1',
+        FAKE_ACP_CHILD_UPDATES: '1',
+        FAKE_ACP_CHILD_STAYS_RUNNING: '1',
+        FAKE_ACP_REPLY: 'PARENT_DONE',
+      },
+      undefined,
+      { onLog: (line) => logs.push(line) },
+    );
+
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'spawn subagent');
+      await stream.until((types) => types.includes('session.execution.started') && types.includes('turn.idle'), 5_000);
+
+      // Child session must appear under ?parentID=<parentId>, never under ?parentID=null, and never in SessionMap.
+      const childList = (await (await fetch(`${url}/api/session?parentID=${parentId}`)).json()) as {
+        data: Array<{ id: string; parentID?: string; acpSessionId?: string; title?: string }>;
+      };
+      expect(childList.data).toHaveLength(1);
+      const childInfo = childList.data[0]!;
+      const childId = childInfo.id;
+      expect(childInfo.parentID).toBe(parentId);
+      expect(childInfo.acpSessionId).toBe('child-1');
+
+      const rootList = (await (await fetch(`${url}/api/session?parentID=null&archived=false`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(rootList.data.map((s) => s.id)).not.toContain(childId);
+
+      const internals = serverInternals(server);
+      expect(internals.sessionMap.acpIdFor(childId)).toBeUndefined();
+
+      // Single AcpClient router: only 1 update & 1 child listener regardless of child count.
+      const pooledAgent = internals.agents.get(parentId)!;
+      expect(pooledAgent.listenerCount('update')).toBe(1);
+      expect(pooledAgent.listenerCount('child')).toBe(1);
+
+      // Parent <Subagent> card carries metadata.sessionID === childId and metadata.subagent === 'child-1'.
+      const parentMsgs = (await (await fetch(`${url}/api/session/${parentId}/message`)).json()) as {
+        data: Array<{ role?: string; content?: Array<{ type?: string; name?: string; state?: { metadata?: Record<string, unknown> } }> }>;
+      };
+      const parentTool = parentMsgs.data
+        .flatMap((m) => m.content ?? [])
+        .find((p) => p.type === 'tool' && p.name === 'task');
+      expect(parentTool?.state?.metadata).toMatchObject({
+        status: 'running',
+        sessionID: childId,
+        subagent: 'child-1',
+      });
+
+      // Stream another child update (reasoning + read tool + text) and verify event ordering:
+      // session.created MUST precede session.execution.started and child parts.
+      const createdIdx = stream.events.findIndex(
+        (e) => e.type === 'session.created' && (e.data as { sessionID?: string }).sessionID === childId,
+      );
+      const execStartedIdx = stream.events.findIndex(
+        (e) => e.type === 'session.execution.started' && (e.data as { sessionID?: string }).sessionID === childId,
+      );
+      const partIdx = stream.events.findIndex(
+        (e) =>
+          e.type === 'message.part.updated' &&
+          (e.data as { sessionID?: string }).sessionID === childId,
+      );
+      expect(createdIdx).toBeGreaterThanOrEqual(0);
+      expect(execStartedIdx).toBeGreaterThan(createdIdx);
+      expect(partIdx).toBeGreaterThan(createdIdx);
+
+      // Child /message must serve the child's full transcript (read, edit, shell, grep, reasoning, text)
+      // without triggering session/load.
+      const childMsgs = (await (await fetch(`${url}/api/session/${childId}/message`)).json()) as {
+        data: Array<{ role?: string; content?: Array<{ type?: string; name?: string; text?: string }> }>;
+      };
+      expect(childMsgs.data.some((m) => m.role === 'assistant')).toBe(true);
+      const childContent = childMsgs.data.flatMap((m) => m.content ?? []);
+      const childTools = childContent.filter((p) => p.type === 'tool').map((p) => p.name);
+      expect(childTools).toEqual(expect.arrayContaining(['grep', 'read', 'edit', 'shell']));
+      expect(childContent.some((p) => p.type === 'reasoning' && p.text?.includes('Scanning workspace'))).toBe(true);
+      expect(childContent.some((p) => p.type === 'text' && p.text?.includes('CHILD_TRANSCRIPT_OK'))).toBe(true);
+      expect(logs.some((l) => l.includes(`load '${childInfo.acpSessionId}'`))).toBe(false);
+
+      // Child is still running: POST /interrupt cancels child-1 and emits session.execution.interrupted.
+      const interruptRes = await fetch(`${url}/api/session/${childId}/interrupt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(interruptRes.status).toBe(200);
+      expect(await interruptRes.json()).toMatchObject({ interrupted: true });
+      await stream.until(
+        () =>
+          stream.events.some(
+            (e) =>
+              e.type === 'session.execution.interrupted' &&
+              (e.data as { sessionID?: string }).sessionID === childId,
+          ),
+        4_000,
+      );
+
+      // Child steering via POST /prompt works for full-ACP children (!readOnlyTap) without writing SessionMap.
+      await prompt(url, childId, 'steer child');
+      await stream.until(
+        () =>
+          stream.events.some(
+            (e) =>
+              e.type === 'session.execution.succeeded' &&
+              (e.data as { sessionID?: string }).sessionID === childId,
+          ),
+        4_000,
+      );
+      expect(internals.sessionMap.acpIdFor(childId)).toBeUndefined();
+      const afterSteer = (await (await fetch(`${url}/api/session/${childId}/message`)).json()) as {
+        data: Array<{ role?: string; content?: Array<{ text?: string }> }>;
+      };
+      expect(JSON.stringify(afterSteer.data)).toContain('PARENT_DONE');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('routes child permissions/elicitations via bridgeIdForAgentSession and enforces readOnlyTap on prompt/command/shell', async () => {
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'CHILD_STEER_OK' });
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'init');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+
+      const internals = serverInternals(server) as unknown as ServerTestInternals & {
+        bridgeIdForAgentSession: (acpId: string) => string | undefined;
+        handleChildUpdate: (
+          rootAcpSessionId: string,
+          agent: unknown,
+          event: Record<string, unknown>,
+          opts?: { readOnlyTap?: boolean },
+        ) => void;
+      };
+      const pooledAgent = internals.agents.get(parentId)!;
+      expect(typeof internals.handleChildUpdate).toBe('function');
+
+      internals.handleChildUpdate(
+        'fake-session-1',
+        pooledAgent,
+        {
+          rootSessionId: 'fake-session-1',
+          childSessionId: 'acp-tap-child',
+          parentSessionId: 'fake-session-1',
+          title: 'Tapped Child',
+          type: 'status',
+          status: 'running',
+        },
+        { readOnlyTap: true },
+      );
+
+      const tapId = internals.bridgeIdForAgentSession('acp-tap-child');
+      expect(tapId).toBeDefined();
+
+      // readOnlyTap rejects /prompt with 409, /command with 400, /shell with 400.
+      const promptRes = await fetch(`${url}/api/session/${tapId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ parts: [{ type: 'text', text: 'steer' }] }),
+      });
+      expect(promptRes.status).toBe(409);
+
+      const cmdRes = await fetch(`${url}/api/session/${tapId}/command`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'status', text: '' }),
+      });
+      expect(cmdRes.status).toBe(400);
+
+      const shellRes = await fetch(`${url}/api/session/${tapId}/shell`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ command: 'echo hi' }),
+      });
+      expect(shellRes.status).toBe(400);
+
+      // Interrupt still works on readOnlyTap child.
+      const intRes = await fetch(`${url}/api/session/${tapId}/interrupt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(intRes.status).toBe(200);
+      expect(await intRes.json()).toMatchObject({ interrupted: true });
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('routes live child permission & elicitation roundtrips without premature out-of-turn settle and flushes queued child steers on completion', async () => {
+    const { url, server } = await start(
+      {
+        FAKE_ACP_SUBAGENT: 'dsh',
+        FAKE_ACP_CAPS_CHILD_UPDATES: '1',
+        FAKE_ACP_CHILD_UPDATES: '1',
+        FAKE_ACP_CHILD_PERMISSION: '1',
+        FAKE_ACP_CHILD_ELICIT: '1',
+        FAKE_ACP_CHILD_STAYS_RUNNING: '1',
+        FAKE_ACP_REPLY: 'QUEUED_STEER_DONE',
+      },
+      undefined,
+      { outOfTurnIdleMs: 50 },
+    );
+
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'run child with perm and elicit');
+
+      // Wait for permission.asked on the child session (not the parent).
+      await stream.until(() => stream.events.some((e) => e.type === 'permission.asked'), 5_000);
+      const permEv = stream.events.find((e) => e.type === 'permission.asked')!;
+      const childId = (permEv.data as { sessionID: string; id: string }).sessionID;
+      const permId = (permEv.data as { id: string }).id;
+      expect(childId).not.toBe(parentId);
+
+      // Queue a steering prompt on the busy child before answering permission/form.
+      await prompt(url, childId, 'queued child follow-up');
+
+      // Reply to child permission and wait >2x outOfTurnIdleMs before answering elicitation:
+      // activeChildTurns must keep the child busy without prematurely settling to idle.
+      const permReply = await fetch(`${url}/api/session/${childId}/permission/${permId}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'once' }),
+      });
+      expect(permReply.status).toBe(204);
+
+      await stream.until(() => stream.events.some((e) => e.type === 'form.created'), 5_000);
+      const formEv = stream.events.find((e) => e.type === 'form.created')!;
+      const createdForm = (formEv.data as { form: { sessionID: string; id: string } }).form;
+      expect(createdForm.sessionID).toBe(childId);
+      const formId = createdForm.id;
+
+      await new Promise((r) => setTimeout(r, 120));
+      expect(
+        stream.events.some(
+          (e) =>
+            (e.type === 'session.execution.succeeded' || e.type === 'session.idle') &&
+            (e.data as { sessionID?: string }).sessionID === childId,
+        ),
+      ).toBe(false);
+
+      const formReply = await fetch(`${url}/api/session/${childId}/form/${formId}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answer: { note: 'child-ok' } }),
+      });
+      expect(formReply.status).toBe(204);
+
+      // Wait for parent turn completion and verify child transcript got permission & form results.
+      await stream.until(
+        () =>
+          stream.events.some(
+            (e) => e.type === 'turn.idle' && (e.data as { sessionID?: string }).sessionID === parentId,
+          ),
+        5_000,
+      );
+
+      // Complete the running child via child_update: queued child steer must flush automatically.
+      const internals = serverInternals(server) as unknown as ServerTestInternals & {
+        handleChildUpdate: (rootAcpSessionId: string, agent: unknown, event: Record<string, unknown>) => void;
+      };
+      const pooledAgent = internals.agents.get(parentId)!;
+      internals.handleChildUpdate('fake-session-1', pooledAgent, {
+        rootSessionId: 'fake-session-1',
+        childSessionId: 'child-1',
+        parentSessionId: 'fake-session-1',
+        title: 'explore',
+        type: 'status',
+        status: 'completed',
+      });
+
+      await stream.until(
+        () =>
+          stream.events.filter(
+            (e) =>
+              e.type === 'session.execution.succeeded' &&
+              (e.data as { sessionID?: string }).sessionID === childId,
+          ).length >= 2,
+        5_000,
+      );
+
+      const childMsgs = (await (await fetch(`${url}/api/session/${childId}/message`)).json()) as {
+        data: Array<{ role?: string; content?: Array<{ text?: string }> }>;
+      };
+      const serialized = JSON.stringify(childMsgs.data);
+      expect(serialized).toContain('CHILD_PERM');
+      expect(serialized).toContain('CHILD_FORM');
+      expect(serialized).toContain('child-ok');
+      expect(serialized).toContain('QUEUED_STEER_DONE');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('promotes matched parent task card title onto unnamed child SessionRecords and emits session.renamed', async () => {
+    const { url, server } = await start({ FAKE_ACP_REPLY: 'PARENT_READY' });
+    const parentId = await createSession(url);
+    const stream = openStream(url);
+    await stream.ready;
+    try {
+      await prompt(url, parentId, 'init');
+      await stream.until((types) => types.filter((t) => t === 'turn.idle').length >= 1);
+
+      const internals = serverInternals(server) as unknown as ServerTestInternals & {
+        state: { get: (id: string) => unknown };
+        applyAgentUpdate: (rec: unknown, agent: unknown, translator: unknown, update: Record<string, unknown>) => void;
+        handleChildUpdate: (rootAcpSessionId: string, agent: unknown, event: Record<string, unknown>) => void;
+        bridgeIdForAgentSession: (acpId: string) => string | undefined;
+      };
+      const pooledAgent = internals.agents.get(parentId)!;
+      const parentRecord = internals.state.get(parentId);
+      const translator = internals.attachTranslator(parentRecord, pooledAgent);
+      (translator as { setChildSessionUpdates: (v: boolean) => void }).setChildSessionUpdates(true);
+
+      // Simulate an active parent turn containing an invoke_subagent card titled 'Codebase Researcher'.
+      (translator as { beginTurn: (rec: unknown) => void }).beginTurn(parentRecord);
+      internals.applyAgentUpdate(parentRecord, pooledAgent, translator, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-unnamed-child',
+        name: 'invoke_subagent',
+        title: 'invoke_subagent',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { Role: 'Codebase Researcher', TypeName: 'research', Prompt: 'Trace config loading' },
+      });
+
+      internals.handleChildUpdate('fake-session-1', pooledAgent, {
+        rootSessionId: 'fake-session-1',
+        childSessionId: 'child-unnamed-1',
+        parentSessionId: 'fake-session-1',
+        type: 'status',
+        status: 'running',
+        prompt: 'Trace config loading',
+      });
+
+      const childId = internals.bridgeIdForAgentSession('child-unnamed-1');
+      expect(childId).toBeDefined();
+
+      await stream.until(
+        () =>
+          stream.events.some(
+            (e) =>
+              e.type === 'session.renamed' &&
+              (e.data as { sessionID?: string; title?: string }).sessionID === childId &&
+              (e.data as { title?: string }).title === 'Codebase Researcher',
+          ),
+        2_000,
+      );
+
+      const childrenRes = await fetch(`${url}/api/session?parentID=${parentId}`);
+      const childrenJson = (await childrenRes.json()) as { data: Array<{ id: string; title: string }> };
+      expect(childrenJson.data.find((c) => c.id === childId)?.title).toBe('Codebase Researcher');
+    } finally {
+      stream.close();
+    }
   });
 });

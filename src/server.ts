@@ -374,14 +374,20 @@ export class BridgeServer {
    * to render its own failure), and the listener must be wired exactly once per
    * agent — not once per translator.
    */
-  private readonly wiredTranslators = new Map<
-    string,
+  /** Which `AcpClient` each session's translator is currently wired to. */
+  private readonly wiredTranslators = new Map<string, AcpClient>();
+  /** Single connection-level `'update'` / `'child'` router per `AcpClient` (avoids O(N) listener leaks). */
+  private readonly agentRouters = new Map<
+    AcpClient,
     {
-      agent: AcpClient;
       onUpdate: (sessionId: string, update: SessionUpdate) => void;
       onChild: (rootSessionId: string, event: ChildSessionEvent) => void;
     }
   >();
+  /** O(1) index from ACP session id -> `SessionRecord` for pooled router & permission/elicitation dispatch. */
+  private readonly acpRecords = new Map<string, SessionRecord>();
+  /** Child sessions actively driven by `opencode/session/child_update` (suppress out-of-turn idle timers). */
+  private readonly activeChildTurns = new Set<string>();
   /** Connection-level log/exit listeners wired once per AcpClient instance (pooled or unpooled). */
   private readonly loggedAgents = new WeakSet<AcpClient>();
   /** Per-directory SSE catalog/command fingerprints to suppress redundant invalidations. */
@@ -513,15 +519,22 @@ export class BridgeServer {
     }
     for (const shell of [...this.shells.values()]) this.killShell(shell);
     // One connection may back several sessions: dispose each pool once.
-    //
     // ★ In PARALLEL, because `dispose()` waits up to 3 s for a child that ignores SIGTERM before
     // it resorts to SIGKILL. Serially, a bridge holding N such agents cost N × 3 s on every close —
     // and that is exactly what made an `afterEach` in `tests/server.test.ts` blow a 20 s hook
     // timeout under the full suite's load, on a test that had passed three minutes earlier.
-    // Nothing here depends on the order: the pools are independent connections.
-    await Promise.all([...this.pools.values()].map((agent) => agent.dispose()));
+    // Nothing here depends on the order: the pools are independent connections, and each
+    // connection's router is detached first so a disposal cannot re-enter the bridge.
+    await Promise.all(
+      [...this.pools.values()].map((agent) => {
+        this.detachAgentRouter(agent);
+        return agent.dispose();
+      }),
+    );
     this.pools.clear();
     this.agents.clear();
+    this.wiredTranslators.clear();
+    this.acpRecords.clear();
     await new Promise<void>((resolve) => {
       if (!this.server) return resolve();
       const server = this.server;
@@ -726,6 +739,7 @@ export class BridgeServer {
     // ── sessions ──────────────────────────────────────────────────────────
     if (path === '/api/session' && method === 'GET') {
       this.ensureSession(asked);
+      const askedParentId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('parentID');
       // The client remembers only the bridge-visible `ses_…` id, while ACP session/list
       // knows the agent's id and (when supplied) its title. Import titled entries once per
       // workspace so old conversations get a stable visible alias, their agent id is saved in
@@ -2053,7 +2067,7 @@ export class BridgeServer {
         record.directory = sessionDirectory;
         this.log(`[bridge] session map: ${sessionId} lives in ${sessionDirectory}`);
       }
-      record.acpSessionId = known ?? sessionId;
+      this.bindAgentSessionId(record, known ?? sessionId);
       if (known) this.log(`[bridge] session map: ${sessionId} is the agent's ${known}`);
       this.log(`[bridge] adopting session ${sessionId} from the client's remembered id`);
     }
@@ -2087,6 +2101,16 @@ export class BridgeServer {
     // the prompt path with `/<name> <args>` as the text — same turn lifecycle, same
     // events, same transcript — which is also how the agent's own web UI triggers them.
     if (rest === '/command' && method === 'POST') {
+      if (record.readOnlyTap) {
+        json(
+          {
+            _tag: 'InvalidRequestError',
+            message: 'subagent sessions are read-only; run commands in the parent session',
+          },
+          400,
+        );
+        return;
+      }
       const body_ = (body ?? {}) as {
         name?: unknown;
         text?: unknown;
@@ -2221,7 +2245,7 @@ export class BridgeServer {
       };
       record.session.projectID = projectIdFor(directory);
       record.session.time = { ...record.session.time, updated: Date.now() };
-      if (record.acpSessionId) {
+      if (!record.session.parentID && record.acpSessionId) {
         // `record.agent`, not the bridge's: a tab created by another agent keeps that agent
         // after a /cd, or the next run would reattach it with the wrong one.
         this.sessionMap.rememberBoth(
@@ -2314,7 +2338,7 @@ export class BridgeServer {
       // resume a session, type nothing, quit — and the Continue line used to
       // fall back to the TUI's native `opencode -s …`, naming neither this
       // product nor an id the native daemon knows.
-      this.lastViewedSessionId = sessionId;
+      if (!record.session.parentID) this.lastViewedSessionId = sessionId;
       if (this.foregroundSessionId === undefined) this.startupViewedIds.add(sessionId);
       located(record.session);
       return;
@@ -2422,6 +2446,16 @@ export class BridgeServer {
     // this fell into the unknown-session-verb handler and answered 204 as a no-op: the
     // transcript row appeared and stayed empty, which is what the owner saw with `!ls`.
     if (rest === '/shell' && method === 'POST') {
+      if (record.readOnlyTap) {
+        json(
+          {
+            _tag: 'InvalidRequestError',
+            message: 'subagent sessions are read-only; run shell commands in the parent session',
+          },
+          400,
+        );
+        return;
+      }
       const raw = (body ?? {}) as { id?: unknown; command?: unknown; cwd?: string };
       const command =
         typeof raw.command === 'string'
@@ -2694,6 +2728,17 @@ export class BridgeServer {
       return;
     }
     if (rest === '/prompt' && method === 'POST') {
+      if (record.readOnlyTap) {
+        json(
+          {
+            _tag: 'ConflictError',
+            message: 'subagent sessions are read-only; steer via the parent session',
+            resource: 'session.readonly',
+          },
+          409,
+        );
+        return;
+      }
       await this.prompt(record, body, json, located);
       return;
     }
@@ -2740,8 +2785,20 @@ export class BridgeServer {
         );
       }
       if (!this.promptsInFlight.has(record.session.id) && record.busy && agent) {
+        this.activeChildTurns.delete(record.session.id);
         this.clearOutOfTurnTimer(record.session.id);
         this.settleOutOfTurn(record, agent, { interrupted: true });
+        if (record.session.parentID && record.acpSessionId) {
+          const parentRecord = this.state.get(record.session.parentID);
+          if (parentRecord) {
+            const parentTranslator = this.attachTranslator(parentRecord, agent);
+            parentTranslator.applyChildUpdate(
+              parentRecord,
+              { childSessionId: record.acpSessionId, type: 'status', status: 'interrupted' },
+              record.session.id,
+            );
+          }
+        }
       }
       // `session.interrupt` is specified as `200 {interrupted: boolean}`. Answering
       // 204 made the real TUI log an unhandled rejection (`UnexpectedStatus: 204`)
@@ -3338,7 +3395,7 @@ export class BridgeServer {
         }
       : undefined;
     this.syncSessionModel(record);
-    if (options?.persist !== false && record.model) {
+    if (options?.persist !== false && record.model && !record.session.parentID) {
       this.sessionMap.rememberModel(record.session.id, record.model);
       this.sessionMap.flush();
     }
@@ -3810,6 +3867,7 @@ export class BridgeServer {
   }
 
   private persistTitle(record: SessionRecord): void {
+    if (record.session.parentID) return;
     const title = record.session.title;
     if (!title || !record.acpSessionId) return;
     this.sessionMap.rememberBoth(
@@ -3993,7 +4051,7 @@ export class BridgeServer {
     // one whenever that replay was the last request of the run (measured).
     // Guessing (the session map's newest entry) once printed the WRONG id
     // instead, because any touch updates `updatedAt`, not only prompts.
-    this.lastPromptedSessionId = record.session.id;
+    if (!record.session.parentID) this.lastPromptedSessionId = record.session.id;
     // The success answer differs per route (200+placeholder vs 204-empty); the errors
     // below stay json() so every declared failure status keeps its spec body.
     const answer = answer204 ? () => json(undefined, 204) : located;
@@ -4219,6 +4277,7 @@ export class BridgeServer {
           return;
         }
         record.turnBaseline = undefined;
+        this.bindAgentSessionId(record, acpSessionId);
         const result = await this.runPrompt(agent, acpSessionId, kept);
         translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
@@ -4274,6 +4333,7 @@ export class BridgeServer {
    * steer, so it reuses the same translator.
    */
   private async deliverPending(record: SessionRecord, agent: AcpClient): Promise<void> {
+    if (record.readOnlyTap) return;
     const next = [...this.pendingInbox.values()].find((entry) => entry.sessionID === record.session.id);
     if (!next) return;
     this.pendingInbox.delete(next.inboxID);
@@ -4290,6 +4350,7 @@ export class BridgeServer {
     const acpSessionId = record.acpSessionId ?? record.session.id;
     record.turnBaseline = undefined;
     await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
+    this.bindAgentSessionId(record, acpSessionId);
     translator.beginTurn(record);
     try {
       const result = await this.runPrompt(agent, acpSessionId, [
@@ -5197,13 +5258,13 @@ export class BridgeServer {
     this.sessionMap.forget(id, ...(target.acpSessionId ? [target.acpSessionId] : []));
     this.agents.delete(id);
     this.translators.delete(id);
-    const wired = this.wiredTranslators.get(id);
-    if (wired) {
-      wired.agent.off('update', wired.onUpdate);
-      wired.agent.off('child', wired.onChild);
-      this.wiredTranslators.delete(id);
-    }
+    if (target.acpSessionId) this.acpRecords.delete(target.acpSessionId);
+    const prevWired = this.wiredTranslators.get(id);
+    this.wiredTranslators.delete(id);
+    if (prevWired) this.detachUnusedAgentRouter(prevWired);
+    if (agent && agent !== prevWired) this.detachUnusedAgentRouter(agent);
     this.clearOutOfTurnTimer(id);
+    this.activeChildTurns.delete(id);
     this.clearLoadingNotice(id);
     this.cancelPendingPermissions(id);
     this.cancelPendingForms(id);
@@ -5217,6 +5278,44 @@ export class BridgeServer {
     if (this.lastPromptedSessionId === id) this.lastPromptedSessionId = undefined;
     this.state.removeSession(id);
     return agent && acpId ? { agent, acpId } : undefined;
+  }
+
+  private detachAgentRouter(agent: AcpClient): void {
+    const router = this.agentRouters.get(agent);
+    if (!router) return;
+    agent.off('update', router.onUpdate);
+    agent.off('child', router.onChild);
+    this.agentRouters.delete(agent);
+  }
+
+  private detachUnusedAgentRouter(agent: AcpClient): void {
+    for (const active of this.agents.values()) {
+      if (active === agent) return;
+    }
+    this.detachAgentRouter(agent);
+  }
+
+  private wireAgentRouter(agent: AcpClient): void {
+    if (this.agentRouters.has(agent)) return;
+    const onUpdate = (acpSessionId: string, update: SessionUpdate): void => {
+      const target = this.recordForAgentSession(acpSessionId);
+      if (!target || this.agents.get(target.session.id) !== agent) {
+        // "never degrade silently": with one connection per agent program, a frame whose ACP
+        // session no record owns is the shape the unbound-tab leak used to take. One line per
+        // session id, because a replay is thousands of frames.
+        this.noteUnroutedSession(acpSessionId);
+        return;
+      }
+      const translator = this.attachTranslator(target, agent);
+      this.applyAgentUpdate(target, agent, translator, update);
+    };
+    const onChild = (rootSessionId: string, event: ChildSessionEvent): void => {
+      this.handleChildUpdate(rootSessionId, agent, event);
+    };
+    this.agentRouters.set(agent, { onUpdate, onChild });
+    agent.on('child', onChild);
+    agent.on('update', onUpdate);
+    this.wireAgentLogging(agent);
   }
 
   /**
@@ -5252,50 +5351,154 @@ export class BridgeServer {
     );
   }
 
+  /** Report a frame whose ACP session no record on this connection owns; once per session id. */
+  private noteUnroutedSession(agentSessionId: string): void {
+    const key = `\u0000${agentSessionId}`;
+    if (this.foreignUpdatesReported.has(key)) return;
+    this.foreignUpdatesReported.add(key);
+    this.log(
+      `[bridge] ignoring updates for '${agentSessionId}': no tab on this connection owns it ` +
+        `(one agent connection carries every tab)`,
+    );
+  }
+
+
+  /** Handle one `opencode/session/child_update` (or synthetic local tap event) for `rootAcpSessionId`. */
+  private handleChildUpdate(
+    rootAcpSessionId: string,
+    agent: AcpClient,
+    event: ChildSessionEvent,
+    options?: { readOnlyTap?: boolean },
+  ): void {
+    const rootRecord = this.recordForAgentSession(rootAcpSessionId);
+    if (!rootRecord || this.agents.get(rootRecord.session.id) !== agent) return;
+    const childAcpId =
+      typeof event.childSessionId === 'string' && event.childSessionId.length > 0
+        ? event.childSessionId
+        : undefined;
+    if (!childAcpId || this.deletedSessions.has(childAcpId)) return;
+
+    const parentCandidate =
+      typeof event.parentSessionId === 'string' && event.parentSessionId.length > 0
+        ? this.recordForAgentSession(event.parentSessionId)
+        : undefined;
+    const parentRecord = parentCandidate ?? rootRecord;
+
+    let childRecord = this.recordForAgentSession(childAcpId);
+    if (!childRecord) {
+      const directory = parentRecord.directory ?? parentRecord.session.directory ?? this.options.directory;
+      const location: Location = {
+        directory,
+        project: { id: projectIdFor(directory), directory, canonical: directory },
+      };
+      const initialTitle =
+        typeof event.title === 'string' && event.title.trim().length > 0 ? event.title.trim() : 'Subagent';
+      childRecord = this.state.createSession(location, initialTitle);
+      childRecord.session.parentID = parentRecord.session.id;
+      this.bindAgentSessionId(childRecord, childAcpId);
+      childRecord.directory = directory;
+      childRecord.agent = parentRecord.agent;
+      childRecord.backendName = parentRecord.backendName;
+      if (parentRecord.model) childRecord.model = { ...parentRecord.model };
+      if (typeof event.title === 'string' && event.title.trim().length > 0) {
+        childRecord.titleFromAgent = true;
+      }
+      if (options?.readOnlyTap) childRecord.readOnlyTap = true;
+
+      this.agents.set(childRecord.session.id, agent);
+      this.attachTranslator(childRecord, agent);
+
+      // Emit session.created BEFORE any child turn/part events so OpenCode's createData
+      // store attaches live parts cleanly without suppressing hydration.
+      this.hub.emit({
+        type: EVENT.sessionCreated,
+        data: { sessionID: childRecord.session.id, session: childRecord.session },
+        location: this.location,
+      });
+    } else {
+      if (options?.readOnlyTap) childRecord.readOnlyTap = true;
+      const nextTitle = typeof event.title === 'string' ? event.title.trim() : '';
+      if (nextTitle && nextTitle !== childRecord.session.title && !childRecord.titleFromUser) {
+        childRecord.session.title = nextTitle;
+        childRecord.titleFromAgent = true;
+        this.hub.emit({
+          type: EVENT.sessionRenamed,
+          data: { sessionID: childRecord.session.id, title: nextTitle },
+          location: this.location,
+        });
+      }
+    }
+
+    const childTranslator = this.attachTranslator(childRecord, agent);
+
+    if (event.type === 'status') {
+      if (event.status === 'created' || event.status === 'running') {
+        this.activeChildTurns.add(childRecord.session.id);
+        if (!childRecord.busy) childTranslator.beginTurn(childRecord);
+      } else if (
+        event.status === 'completed' ||
+        event.status === 'failed' ||
+        event.status === 'interrupted'
+      ) {
+        this.activeChildTurns.delete(childRecord.session.id);
+        if (!this.promptsInFlight.has(childRecord.session.id)) {
+          if (event.status === 'failed' && !childRecord.busy && childRecord.messages.length === 0) {
+            childTranslator.beginTurn(childRecord);
+          }
+          if (childRecord.busy) {
+            if (event.status === 'interrupted') childRecord.interruptRequested = true;
+            childTranslator.endTurn(
+              childRecord,
+              event.status === 'failed'
+                ? { error: event.error?.message ?? 'subagent failed' }
+                : event.status === 'interrupted'
+                  ? { interrupted: true }
+                  : {},
+            );
+            void this.deliverPending(childRecord, agent);
+          }
+        }
+      }
+    } else if (event.type === 'update' && event.update) {
+      this.activeChildTurns.add(childRecord.session.id);
+      if (!childRecord.busy) childTranslator.beginTurn(childRecord);
+      this.applyAgentUpdate(childRecord, agent, childTranslator, event.update as SessionUpdate, {
+        skipOutOfTurnSettle: true,
+      });
+    }
+
+    const parentTranslator = this.attachTranslator(parentRecord, agent);
+    if (options?.readOnlyTap) parentTranslator.setChildSessionUpdates(true);
+    const matchedCardTitle = parentTranslator.applyChildUpdate(parentRecord, event, childRecord.session.id);
+    if (
+      matchedCardTitle &&
+      childRecord.session.title === 'Subagent' &&
+      !childRecord.titleFromAgent &&
+      !childRecord.titleFromUser
+    ) {
+      childRecord.session.title = matchedCardTitle;
+      childRecord.titleFromAgent = true;
+      this.hub.emit({
+        type: EVENT.sessionRenamed,
+        data: { sessionID: childRecord.session.id, title: matchedCardTitle },
+        location: this.location,
+      });
+    }
+  }
+
   private attachTranslator(record: SessionRecord, agent: AcpClient): AcpTranslator {
     const translator = this.translatorFor(
       record,
       agent.capabilities.agentName === 'unknown' ? this.launchName() : agent.capabilities.agentName,
     );
-    // Idempotent per AGENT: `ensureAgent` attaches before a replay, the prompt path
-    // attaches again, and a second listener would double every message. Keyed by the
-    // agent (not by "a translator already exists") so a translator created for a
-    // failed start still gets its listener when an agent really exists.
-    const existingWire = this.wiredTranslators.get(record.session.id);
-    if (existingWire?.agent === agent) return translator;
-    if (existingWire) {
-      existingWire.agent.off('update', existingWire.onUpdate);
-      existingWire.agent.off('child', existingWire.onChild);
-      this.wiredTranslators.delete(record.session.id);
+    translator.setChildSessionUpdates(agent.capabilities.childSessionUpdates || Boolean(record.readOnlyTap));
+    const prevAgent = this.wiredTranslators.get(record.session.id);
+    if (prevAgent === agent && this.agentRouters.has(agent)) return translator;
+    this.wiredTranslators.set(record.session.id, agent);
+    if (prevAgent && prevAgent !== agent) {
+      this.detachUnusedAgentRouter(prevAgent);
     }
-    // A delegated run's own event stream (`opencode/session/child_update`), guarded per FRAME the
-    // same way as `onUpdate` below: a record with no binding must not take another session's child
-    // frames off the shared pooled connection either.
-    const onChild = (rootSessionId: string, event: ChildSessionEvent): void => {
-      if (!this.ownsAgentSession(record, rootSessionId)) {
-        this.noteForeignUpdate(record, rootSessionId);
-        return;
-      }
-      this.translators.get(record.session.id)?.applyChildUpdate(record, event);
-    };
-    const onUpdate = (sessionId: string, update: SessionUpdate): void => {
-      // ★ Per-frame ownership, not "is there a binding?" — see `ownsAgentSession`. The old
-      // conditional guard is what let a failed restore's tab (no binding) take another session's
-      // replay off the shared pooled connection.
-      if (!this.ownsAgentSession(record, sessionId)) {
-        this.noteForeignUpdate(record, sessionId);
-        return;
-      }
-      // ONE implementation for a routed update: the live listener and the drain of the frames an
-      // agent sends before `session/new` answers must apply exactly the same rules, or the two
-      // paths drift (measured: #32's out-of-turn scheduling lived only in the drain path's twin,
-      // and wakeup turns stopped settling).
-      this.applyAgentUpdate(record, agent, translator, update);
-    };
-    this.wiredTranslators.set(record.session.id, { agent, onUpdate, onChild });
-    agent.on('child', onChild);
-    agent.on('update', onUpdate);
-    this.wireAgentLogging(agent);
+    this.wireAgentRouter(agent);
     return translator;
   }
 
@@ -5305,6 +5508,7 @@ export class BridgeServer {
     agent: AcpClient,
     translator: AcpTranslator,
     update: SessionUpdate,
+    options?: { skipOutOfTurnSettle?: boolean },
   ): void {
     // The agent changed its own configuration. That is session state, not
     // transcript, so it must not reach the translator (which would log it as
@@ -5356,7 +5560,7 @@ export class BridgeServer {
       return;
     }
     translator.apply(record, update);
-    if (!this.promptsInFlight.has(record.session.id) && record.busy) {
+    if (!options?.skipOutOfTurnSettle && !this.promptsInFlight.has(record.session.id) && record.busy) {
       this.scheduleOutOfTurnSettle(record, agent);
     }
   }
@@ -5380,7 +5584,9 @@ export class BridgeServer {
   }
 
   private canSettleOutOfTurn(sessionId: string, record: SessionRecord): boolean {
-    if (this.closing || this.promptsInFlight.has(sessionId) || !record.busy) return false;
+    if (this.closing || this.promptsInFlight.has(sessionId) || this.activeChildTurns.has(sessionId) || !record.busy) {
+      return false;
+    }
     if (this.hasPendingSessionInteraction(sessionId)) return false;
     if (this.translators.get(sessionId)?.hasOpenToolCalls(record)) return false;
     return true;
@@ -5582,7 +5788,7 @@ export class BridgeServer {
       }
       // The session keeps the SHORT form, so the footer never renders a URL.
       record.session.agent = readableModeId(String(wantedValue));
-      if (record.acpSessionId || this.sessionMap.acpIdFor(record.session.id)) {
+      if (!record.session.parentID && (record.acpSessionId || this.sessionMap.acpIdFor(record.session.id))) {
         this.sessionMap.rememberMode(record.session.id, wanted);
         this.sessionMap.flush();
       }
@@ -5904,6 +6110,7 @@ export class BridgeServer {
    * exists) marks the row used.
    */
   private noteUsed(record: SessionRecord): void {
+    if (record.session.parentID) return;
     const agentId = this.sessionMap.acpIdFor(record.session.id) ?? record.acpSessionId;
     if (!agentId) return;
     this.sessionMap.rememberBoth(
@@ -5940,6 +6147,7 @@ export class BridgeServer {
     agent: { command: string; args: string[] } = this.agentBinding(),
     model?: { providerID: string; modelID: string; variant?: string },
   ): void {
+    if (this.state.get(visibleId)?.session.parentID) return;
     // A self-mapping can never be read back (`visibleIdFor` requires `ses_`), and
     // the map's cap is sorted by recency, so do not spend a slot on it.
     if (visibleId === agentId) return;
@@ -6006,6 +6214,8 @@ export class BridgeServer {
   private static readonly LOADING_NOTICE_TEXT = 'Loading session history…';
 
   private isSessionReady(sessionId: string): boolean {
+    const record = this.state.get(sessionId);
+    if (record && (record.readOnlyTap || record.session.parentID !== undefined)) return true;
     return this.agents.has(sessionId) && !this.pendingAgents.has(sessionId);
   }
 
@@ -6181,7 +6391,7 @@ export class BridgeServer {
         const remembered = this.sessionMap.acpIdFor(record.session.id);
         if (remembered) {
           record.loadFailed = false;
-          record.acpSessionId = remembered;
+          this.bindAgentSessionId(record, remembered);
           // ★ The agent may already be attached: a palette warm-up (`GET /api/command`) or
           // `/model` ran `ensureAgent` after the failure and cached the client without a load.
           // `ensureAgent` only treats a `wanted` id as a load for a cached agent when this
@@ -6280,12 +6490,32 @@ export class BridgeServer {
     return this.state.get(focus.id);
   }
 
-  /** The bridge session that owns an ACP session id (for routing shared-connection callbacks). */
-  private bridgeIdForAgentSession(agentSessionId: string): string | undefined {
-    for (const candidate of this.state.all()) {
-      if (candidate.acpSessionId === agentSessionId) return candidate.session.id;
+  private bindAgentSessionId(record: SessionRecord, acpSessionId: string): void {
+    if (record.acpSessionId && record.acpSessionId !== acpSessionId) {
+      this.acpRecords.delete(record.acpSessionId);
+    }
+    record.acpSessionId = acpSessionId;
+    record.session.acpSessionId = acpSessionId;
+    this.acpRecords.set(acpSessionId, record);
+  }
+
+  private recordForAgentSession(agentSessionId: string): SessionRecord | undefined {
+    if (!agentSessionId) return undefined;
+    const cached = this.acpRecords.get(agentSessionId);
+    if (cached && cached.acpSessionId === agentSessionId && this.state.get(cached.session.id) === cached) {
+      return cached;
+    }
+    const found = this.state.get(agentSessionId);
+    if (found && found.acpSessionId === agentSessionId) {
+      this.acpRecords.set(agentSessionId, found);
+      return found;
     }
     return undefined;
+  }
+
+  /** The bridge session that owns an ACP session id (for routing shared-connection callbacks). */
+  private bridgeIdForAgentSession(agentSessionId: string): string | undefined {
+    return this.recordForAgentSession(agentSessionId)?.session.id;
   }
 
   /**
@@ -6495,7 +6725,7 @@ export class BridgeServer {
   ): Promise<{ agent: AcpClient; sessionId: string }> {
     // Set before the request, not after: the translator filters replayed
     // updates by `record.acpSessionId`, so a late assignment drops them all.
-    record.acpSessionId = wanted;
+    this.bindAgentSessionId(record, wanted);
     // Exposed on the session so it is visible over HTTP: the id the UI shows is
     // ours (the spec's session-id pattern is `^ses`, and the agent's id does not
     // exist until `session/new` answers), but nothing else tells you which
@@ -6531,6 +6761,7 @@ export class BridgeServer {
      * and say in the transcript what failed and what typing does.
      */
     const abandonRestore = (notice: string): void => {
+      if (record.acpSessionId) this.acpRecords.delete(record.acpSessionId);
       record.acpSessionId = undefined;
       record.session.acpSessionId = undefined;
       // Stops the options-level `resumeSession` from being tried again on the next
@@ -6821,8 +7052,7 @@ export class BridgeServer {
         agent.takeEarlyUpdates(session.sessionId);
         await this.abortIfDeleted(record, agent, session.sessionId);
       }
-      record.acpSessionId = session.sessionId;
-      record.session.acpSessionId = session.sessionId;
+      this.bindAgentSessionId(record, session.sessionId);
     } finally {
       record.bindingNewSession = false;
     }
