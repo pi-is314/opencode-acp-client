@@ -236,7 +236,7 @@ pnpm e2e:tui       # 真 opencode v2 TUI + tmux + 假 agent，驱动一个**完�
 `pnpm verify` 就是门控，所以在你把一次全绿当成对改动的批准之前，先弄清它到底覆盖了什么。
 全绿意味着：类型检查通过；单测套件全部通过且 0 跳过（ACP 翻译层、HTTP 接口面的形状、
 能力门控、版本策略、取消语义、SSE 全流程）；我们实现的**每条**路由都符合 opencode v2 **公开 OpenAPI**
-描述的形状（52 个探针；故意不同的地方登记在 `scripts/check-openapi.py` 的 `ALLOWED` 表里，而不是被无视）；
+描述的形状（54 个探针；故意不同的地方登记在 `scripts/check-openapi.py` 的 `ALLOWED` 表里，而不是被无视）；
 20 场景 smoke 与单入口套件通过；以及 **真** opencode v2 TUI（在 tmux 里驱动）能重开一个会话并把它渲染出来。
 
 全绿**不**意味着 —— 所以别拿它当以下结论的证据：某个真实 agent 的回答是合理的（那要靠
