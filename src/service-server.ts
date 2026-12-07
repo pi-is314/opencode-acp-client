@@ -14,6 +14,7 @@ import {
   registerService,
   requestAgent,
   serviceDir,
+  servicePath,
   unregisterService,
   type AgentEndpoint,
   type ServiceRecord,
@@ -896,10 +897,38 @@ export async function stopService(
   }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!isAlive(record.pid)) return;
+    if (!isAlive(record.pid)) {
+      forgetRegistration(record.pid);
+      return;
+    }
     await new Promise((done) => setTimeout(done, 150));
   }
   throw new Error(`the service (pid ${record.pid}) did not stop for "${reason}"`);
+}
+
+/**
+ * Remove the registration of a service we just stopped, if it still points at that pid.
+ *
+ * ★ Windows only, but real: `taskkill /T /F` is a force-KILL, so the service's own exit handler
+ * (`unregisterService`, guarded by `record.pid === process.pid`) never runs and `service.json`
+ * survives the stop. Measured on the Windows VM: `service stop` exited 0, the file was still there,
+ * and the NEXT read cleaned it — so `stop` and `status` disagreed about what had just happened. POSIX
+ * gets SIGTERM and unregisters itself, but doing it here for every platform makes the file's life
+ * the stop's business rather than the exit handler's, which is where it belongs.
+ */
+function forgetRegistration(pid: number): void {
+  const file = servicePath();
+  try {
+    const current = JSON.parse(readFileSync(file, 'utf8')) as { pid?: number };
+    if (current.pid !== pid) return;
+  } catch {
+    return;
+  }
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    /* the next read removes it */
+  }
 }
 
 /**

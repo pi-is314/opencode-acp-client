@@ -276,7 +276,12 @@ describe('startup multi-tab load storm hygiene', () => {
           FAKE_ACP_MODELS: '1',
           FAKE_ACP_CAPS_LOAD_SESSION: '1',
           FAKE_ACP_REPLAY_ON_LOAD: '1',
-          FAKE_ACP_DELAY_SESSION_LOAD_MS: '200',
+          // ★ 1500 ms, not 200: this test promotes a tab to the front of the prefetch QUEUE, which is
+          // only possible while an earlier load is still in flight. At 200 ms a loaded Windows VM
+          // finished load 0 (and started 1) before the promotion round-trip landed, so 3 could no
+          // longer jump the queue and the strict order assertion failed — correct product behaviour,
+          // brittle test. The wider window is what makes "single-flight, focused next" deterministic.
+          FAKE_ACP_DELAY_SESSION_LOAD_MS: '1500',
         },
         onLog: (line) => logs.push(line),
       });
