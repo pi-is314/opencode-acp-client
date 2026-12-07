@@ -307,7 +307,11 @@ describe('reading a file for the web/desktop file panel', () => {
   // empty.
   it('serves the exact bytes of a file under the session directory', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oac-fsread-'));
-    const name = 'hello with space#and?mark.txt';
+    // ★ A name that is legal on ALL THREE platforms. It used to be `hello with space#and?mark.txt`,
+    // and Windows refused the write with ENOENT (`?` cannot appear in a filename there) — the test
+    // then failed for the platform, not the route. Space and `#` still need percent-decoding in the
+    // URL; `&` adds a second reserved character that every filesystem accepts.
+    const name = 'hello with space#and&mark.txt';
     const body = 'first line\nsecond line — ünïcode\n';
     writeFileSync(join(dir, name), body, 'utf8');
     try {
