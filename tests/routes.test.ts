@@ -343,3 +343,42 @@ describe('reading a file for the web/desktop file panel', () => {
     }
   });
 });
+
+describe('the vcs surface the web panel reads', () => {
+  // The TUI has no git panel, so these routes were never reachable before the web UI; a missing one
+  // reads as "no changes", which is a silent lie. The bridge's directory here is this repository —
+  // a real work tree — so the assertions are about real git output.
+  it('serves status, diff, branch and base from the real repository', async () => {
+    const url = await start();
+    const status = await fetch(`${url}/api/vcs/status`);
+    expect(status.status).toBe(200);
+    const statusBody = (await status.json()) as { location: { directory: string }; data: unknown[] };
+    expect(statusBody.location.directory).toBe(process.cwd());
+    expect(Array.isArray(statusBody.data)).toBe(true);
+
+    const diff = await fetch(`${url}/api/vcs/diff?mode=working`);
+    expect(diff.status).toBe(200);
+    expect(Array.isArray(((await diff.json()) as { data: unknown[] }).data)).toBe(true);
+
+    const branch = await fetch(`${url}/api/vcs/branch`);
+    expect(branch.status).toBe(200);
+    const branches = (await branch.json()) as { data: string[] };
+    expect(Array.isArray(branches.data)).toBe(true);
+    expect(branches.data.length).toBeGreaterThan(0);
+
+    const base = await fetch(`${url}/api/vcs/base`);
+    expect(base.status).toBe(200);
+    expect((await base.json()) as { data: unknown }).toHaveProperty('data');
+  });
+
+  it('refuses to create a repository with the spec error', async () => {
+    const url = await start();
+    const response = await fetch(`${url}/api/vcs/init?provider=git`, { method: 'POST' });
+    expect(response.status).toBe(501);
+    expect(await response.json()).toEqual({
+      _tag: 'VcsInitNotSupportedError',
+      providerID: 'git',
+      message: expect.stringContaining('git init'),
+    });
+  });
+});

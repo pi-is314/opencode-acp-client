@@ -64,6 +64,7 @@ import {
 } from './acp/client.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { discoverSkills, formatSkillBlock } from './skills.js';
+import { vcsBase, vcsBranches, vcsDiff, vcsInitNotSupported, vcsStatus } from './vcs.js';
 import { UPDATE } from './acp/types.js';
 import type {
   ElicitationProperty,
@@ -971,6 +972,57 @@ export class BridgeServer {
         data: { branch: { current: currentBranch(envelopeDirectory), default: 'main' } },
       });
       return;
+    }
+    // ── the `vcs` surface ────────────────────────────────────────────────
+    //
+    // Real `git` data for the web/desktop panels (git list, file changes, the diff tab). The TUI has
+    // no git panel, so none of this was reachable before the web UI existed — and a missing route
+    // reads as "no changes", which is a silent lie. Not a work tree → the spec's
+    // `LocationNotFoundError`; `init` → the spec's `VcsInitNotSupportedError` (we do not create
+    // repositories in a user's directory).
+    if (path.startsWith('/api/vcs/')) {
+      const action = path.slice('/api/vcs/'.length);
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      const locationRef = { directory: envelopeDirectory };
+      const locationNotFound = () => ({
+        _tag: 'LocationNotFoundError' as const,
+        location: locationRef,
+        message: `not a git work tree: ${envelopeDirectory}`,
+      });
+      if (action === 'status' && method === 'GET') {
+        const rows = vcsStatus(envelopeDirectory);
+        if (!rows) return json(locationNotFound(), 404);
+        return json({ location: locationRef, data: rows });
+      }
+      if (action === 'diff' && method === 'GET') {
+        const mode = query.get('mode') ?? undefined;
+        const base = query.get('base') ?? undefined;
+        const context = Number(query.get('context') ?? '');
+        // `untracked=folders` would collapse a new directory to one row; the spec's two values are
+        // `files` (default) and `folders`, and we always walk to files — the panel shows files.
+        const rows = vcsDiff(envelopeDirectory, { mode: mode ?? undefined, base, context });
+        if (!rows) return json(locationNotFound(), 404);
+        return json({ location: locationRef, data: rows });
+      }
+      if (action === 'branch' && method === 'GET') {
+        const branches = vcsBranches(
+          envelopeDirectory,
+          query.get('search') ?? undefined,
+          Number(query.get('limit') ?? '') || undefined,
+        );
+        if (!branches) return json(locationNotFound(), 404);
+        return json({ location: locationRef, data: branches });
+      }
+      if (action === 'base' && method === 'GET') {
+        const base = vcsBase(envelopeDirectory);
+        if (base === undefined) return json(locationNotFound(), 404);
+        return json({ location: locationRef, data: base });
+      }
+      if (action === 'init' && method === 'POST') {
+        const provider = new URL(req.url ?? '/', 'http://localhost').searchParams.get('provider') ?? 'git';
+        return json(vcsInitNotSupported(provider), 501);
+      }
+      // Any other verb under /api/vcs falls through to the generic unknown-route answer.
     }
     if (path === '/api/agent' && method === 'GET') {
       // The composer refuses to submit when `local.agent.current()` is empty,

@@ -171,6 +171,11 @@ The `server.connected` frame is the handshake; the client treats its absence as
 | `POST /api/session/:id/revert/commit` | **409** — committing an undo; same |
 | `POST /api/session/:id/move` | 204 + `session.moved` — `/cd`. The target is validated like the official server (`Directory does not exist` / `Not a directory` → 400), the session is re-loaded over ACP with the new `cwd` (stable `session/load` takes one), and the event is what renders the "↳ Moved to" row and re-points the footer. **Durable**: the moved directory is written to the session map and read back on the next run's adoption, so a restart does not un-do it |
 | `GET /api/experimental/session/:id/export` | `{location, data:{info, messages}}` — `/copy` and `/export`; the whole transcript as one object |
+| `GET /api/vcs/status` | `{location, data:[{file, additions, deletions, status}]}` — `git status --porcelain` + `git diff --numstat`, so the web UI's file list carries real line counts; not a work tree → the spec's `LocationNotFoundError` (an empty list would claim "no changes") |
+| `GET /api/vcs/diff` | `{location, data:[{file, patch, additions, deletions, status}]}` — per-file unified patches (`mode=working\|branch\|committed`, `base`, `context`); the counts come from the patch itself |
+| `GET /api/vcs/branch` | `{location, data:[string]}` — `git branch -a`, `search`/`limit` applied |
+| `GET /api/vcs/base` | `{location, data:{name, ref, source}\|null}` — `origin/HEAD`, else the reflog's "Created from", else `main`/`master` |
+| `POST /api/vcs/init` | **501** `VcsInitNotSupportedError` — this bridge does not run `git init` in a user's directory |
 | `POST /api/location/reload` | 204 — `/reload`; the bridge's configuration is its process arguments, nothing to reload |
 | `GET /api/skill` | `{location, data:[Skill.Info]}` — real skills scanned from config `.config/opencode/skill(s)`, workspace `.opencode/skill(s)`, and cross-agent `.agents/skills` + `.claude/skills` (following directory symlinks), so the `/skills` picker offers them; an attached skill is inlined ahead of the prompt as `<skill_content>` |
 | `GET /api/fs/list` | `{location, data:[{path, type}]}` — real entries; the TUI's `/cd` completion lists directories through this, and an empty answer made Enter never submit |
