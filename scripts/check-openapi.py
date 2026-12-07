@@ -283,6 +283,13 @@ def main() -> int:
         # The web/desktop file panel and the composer's file mentions read BYTES through this
         # route (`application/octet-stream`); a missing file answers the spec's JSON
         # `FileNotFoundError`. It is probed twice because both shapes are part of the contract.
+        # The git panel (web/desktop only; the TUI has no such surface). Whether this directory is a
+        # work tree decides the answer, and the gate runs from a `git archive` (no `.git`) while a
+        # developer's checkout is one — so BOTH statuses are accepted and validated against their own
+        # schema. `init` must refuse: this bridge does not create repositories in a user's directory.
+        for git_path in ["/api/vcs/status", "/api/vcs/diff", "/api/vcs/branch", "/api/vcs/base"]:
+            probe("GET", git_path, status_expect=(200, 404))
+        probe("POST", "/api/vcs/init", status_expect=(501,))
         probe("GET", "/api/fs/read/package.json")
         probe("GET", "/api/fs/read/no-such-file-conformance.txt", status_expect=(404,))
         if message_id:

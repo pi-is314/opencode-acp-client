@@ -37,6 +37,12 @@ configuration, no CORS origin, nothing. **The page and the API must share an ori
 and the bundle strips the parameter once it has read it. Nothing in the exchange is origin-bound
 except the page's own `fetch` calls, which are same-origin by construction.
 
+★ **The git panel is real git, not a mirror.** `vcs.status` / `vcs.diff` / `vcs.branch` /
+`vcs.base` run `git` in the session's directory (`src/vcs.ts`), and a directory that is not a work tree
+answers the spec's `LocationNotFoundError` — the panel says "not a repository" instead of "no changes".
+`vcs.init` refuses (`VcsInitNotSupportedError`): creating a repository in a user's directory is not this
+bridge's decision to make.
+
 ★ **The page's file panel reads bytes, not JSON.** The right-hand file panel and the composer's
 file mentions call `GET /api/fs/read/<path>?location[directory]=…` and decode the response as a
 `Uint8Array` (`workspaces/files/model.tsx` → `fileContentFromBytes`); a media element takes its `src`

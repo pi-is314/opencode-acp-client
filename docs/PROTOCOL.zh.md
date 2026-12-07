@@ -135,6 +135,11 @@ data: {"id":"evt_connected","type":"server.connected","data":{}}\n\n
 | `POST /api/session/:id/revert/commit` | **409** —— 提交一次 undo；同上 |
 | `POST /api/session/:id/move` | 204 + `session.moved` —— `/cd`。目标目录按官方规则校验（`Directory does not exist` / `Not a directory` → 400），会话用新 `cwd` 重新走 ACP `session/load`（stable 方法本就带 cwd），事件本身就会渲染 "↳ Moved to" 行并更新页脚。**持久**：新目录写入会话映射表，下次启动认领时读回，重启不会撤销切换 |
 | `GET /api/experimental/session/:id/export` | `{location, data:{info, messages}}` —— `/copy` 与 `/export`；整份转录作为单个对象 |
+| `GET /api/vcs/status` | `{location, data:[{file, additions, deletions, status}]}` —— `git status --porcelain` + `git diff --numstat`，web UI 的文件列表带真实行数；不是 work tree 时回规范的 `LocationNotFoundError`（空列表等于撒谎说"没有改动"）|
+| `GET /api/vcs/diff` | `{location, data:[{file, patch, additions, deletions, status}]}` —— 逐文件 unified patch（`mode=working\|branch\|committed`、`base`、`context`）；行数取自 patch 本身 |
+| `GET /api/vcs/branch` | `{location, data:[string]}` —— `git branch -a`，应用 `search`/`limit` |
+| `GET /api/vcs/base` | `{location, data:{name, ref, source}\|null}` —— 优先 `origin/HEAD`，否则 reflog 的 "Created from"，再否则 `main`/`master` |
+| `POST /api/vcs/init` | **501** `VcsInitNotSupportedError` —— 本桥不会在用户目录里执行 `git init` |
 | `POST /api/location/reload` | 204 —— `/reload`；桥的配置就是进程参数，没有可重载的东西 |
 | `GET /api/skill` | `{location, data:[Skill.Info]}` —— 从配置 `.config/opencode/skill(s)`、工作区 `.opencode/skill(s)` 及跨智能体 `.agents/skills` + `.claude/skills` 目录（遵循目录软链）扫描真实技能，`/skills` 选择器才有内容可列；被附加的技能会在提示词前内联为 `<skill_content>` |
 | `GET /api/fs/list` | `{location, data:[{path, type}]}` —— 真实条目；TUI 的 `/cd` 补全靠它列目录，答空会让 Enter 永远提交不了 |

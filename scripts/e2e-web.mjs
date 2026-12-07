@@ -556,6 +556,35 @@ async function main() {
       ? ok(`the page reads a file's exact bytes through /api/fs/read (${probeBody.length} bytes, ${fsReadResult.type})`)
       : bad(`the page could not read a file through /api/fs/read: ${String(fsRead)}`);
 
+    // ---- the git panel's routes, from the PAGE's own context (same origin, real browser).
+    //
+    // `vcs.status` and `vcs.diff` are called by the web bundle and the TUI has no git panel, so a
+    // missing route reads as "no changes" — a silent lie rather than an error. The probe directory is
+    // a temp dir (not a repository), so the honest answer here is the spec's LocationNotFoundError;
+    // what matters is that the page reaches the route and gets a well-shaped answer.
+    const vcsProbe = await cdp.evaluate(`
+      return (async () => {
+        const out = {};
+        for (const name of ['status', 'diff', 'branch', 'base']) {
+          const response = await fetch('/api/vcs/' + name + '?location[directory]=' + encodeURIComponent(${JSON.stringify(workDir)}));
+          out[name] = { status: response.status, body: (await response.text()).slice(0, 120) };
+        }
+        return JSON.stringify(out);
+      })();
+    `);
+    let vcs = {};
+    try {
+      vcs = JSON.parse(String(vcsProbe));
+    } catch {
+      /* reported below */
+    }
+    const vcsOk = ['status', 'diff', 'branch', 'base'].every(
+      (name) => vcs[name]?.status === 404 && String(vcs[name]?.body).includes('LocationNotFoundError'),
+    );
+    vcsOk
+      ? ok('the page gets the spec\'s LocationNotFoundError from every /api/vcs route outside a repository')
+      : bad(`the page could not reach the /api/vcs routes: ${String(vcsProbe)}`);
+
     // ---- a conversation, driven the way a person drives it.
     const openProject = `
       const row = [...document.querySelectorAll('a,button,[role=button]')]

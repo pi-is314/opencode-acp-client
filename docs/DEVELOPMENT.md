@@ -267,7 +267,7 @@ pnpm e2e:tui       # the REAL opencode v2 TUI in tmux, against a fake agent, dri
 know what it actually covers. Green means: the types check; the unit test suite passes with 0 skipped (the ACP
 translation layer, the HTTP surface's shapes, the capability gate, the version policy,
 cancellation semantics, and the SSE flows); every route we implement answers the shape
-opencode v2's **published OpenAPI** describes (54 probes, with deliberate differences
+opencode v2's **published OpenAPI** describes (59 probes, with deliberate differences
 recorded in `scripts/check-openapi.py`'s `ALLOWED` table rather than ignored); the
 20-scenario smoke suite and the single-entry suite pass; and the **real** opencode v2 TUI,
 driven in tmux, reopens a session and renders it.
