@@ -738,6 +738,19 @@ async function main() {
     } catch {
       /* gone */
     }
+    // ★ Kill the browser's PROCESS GROUP, not just its parent. Chrome is spawned detached (its own
+    // group) so it survives this script; a plain `chrome.kill()` leaves every renderer/GPU helper
+    // behind, and they accumulate: measured on this machine after a day of web-UI runs — **462**
+    // orphaned Chrome helpers, enough to push the load average past 300 and make other gates flaky.
+    try {
+      if (chrome?.pid) process.kill(-chrome.pid, 'SIGKILL');
+    } catch {
+      try {
+        chrome?.kill('SIGKILL');
+      } catch {
+        /* gone */
+      }
+    }
     // The helper's children (the server it forks) outlive a plain kill.
     killPids(new RegExp(`opencode serve .*--port ${String(helper?.spawnargs?.[4] ?? 'none')}`));
     await sleep(1500);
