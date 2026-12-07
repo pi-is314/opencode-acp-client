@@ -1,6 +1,6 @@
 {
   "name": "opencode-acp-client",
-  "version": "0.4.0-alpha.1",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -28,7 +28,7 @@
     "access": "public"
   },
   "scripts": {
-"build": "tsc -p tsconfig.json && node scripts/build-info.mjs && node -e \"try{require('fs').chmodSync('dist/index.js',0o755)}catch{}\"",
+    "build": "tsc -p tsconfig.json && node scripts/build-info.mjs && node -e \"try{require('fs').chmodSync('dist/index.js',0o755)}catch{}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

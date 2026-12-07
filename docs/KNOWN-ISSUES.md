@@ -6,6 +6,14 @@
 > defects are not recorded in this repository; they live in a local, version-control-excluded
 > document together with their reproductions and causes.
 
+
+## The web UI and the desktop are experimental (v0.4.0)
+
+Status: **declared, not hidden.** The bridge serves the conversation API they need and can serve
+the compiled web page; the surfaces they have and the TUI does not (file tree, git/diff panels,
+terminal tab, settings/account screens) are incomplete — 89 of the published 161 routes are not
+matched. The list, by domain, and the order to take it, are in [ROADMAP.md](ROADMAP.md) §4.
+Do not treat these clients as supported for panel-level work until that section is done.
 ## A round of messages disappears while you type 🟡 (observed, not reproduced, not located)
 
 **Symptom.** While typing in the composer, the **most recent completed exchange** (the last user

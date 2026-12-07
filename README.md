@@ -96,6 +96,14 @@ agent's models" came from. So the TUI's tab layout is isolated per agent
 (`~/.opencode-acp-client/opencode/<agent-slug>/`), and a session belonging to another agent is
 refused (`404`). `--` is for a **new** session only.
 
+> ★ **The web UI and the desktop are EXPERIMENTAL in this release.** The bridge serves the HTTP API
+> they need for the conversation itself (sessions, prompts, streaming, permissions, forms), and it can
+> serve the compiled web UI from its own origin. It does **not** yet implement every surface those
+> clients have and the TUI does not — the file tree, the git/diff panels, the terminal tab, and the
+> settings/account screens are **incomplete** (some routes exist, most do not). Use them to talk to
+> your agent; do not expect panel-for-panel parity with the TUI. **The next version is the one that
+> completes those surfaces** (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+
 ### Using the opencode web UI
 
 The same interface is also a web page, served by `serve` from its own origin:

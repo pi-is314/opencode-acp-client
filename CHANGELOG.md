@@ -9,7 +9,86 @@ know what changed.
 ---
 ---
 
-## Unreleased
+## v0.4.0 — 2026-12-07
+
+> **First stable release of the resident bridge.** Everything v0.4.0-alpha.1 introduced is now
+> covered by the gate on two platforms, and the parts the TUI does not use are declared
+> **experimental** rather than implied to be finished.
+
+### Highlights
+
+#### One bridge, four ways to run it
+
+The same `BridgeServer` serves the TUI (default: attach to the resident service), `serve`
+(foreground), `--standalone` (private, in-process) and `service` (one process, one bridge per agent,
+each on its own port, registered in `service.json`). One implementation, one session map, one
+agent-binding rule — a session created by the TUI is the session the desktop or a browser sees, and
+closing a terminal does not kill it.
+
+#### Session semantics that match native opencode
+
+A failed `session/load` or `session/resume` **never creates a conversation**: the tab stays
+remembered but unbound, its title is untouched, and a notice says why; the first prompt is the only
+thing that materialises it. Per-frame ownership on the pooled ACP connection means an unbound tab
+cannot take another session's replay; deleting one session releases only that session (the pooled
+client stays alive for its siblings); and loading a transcript no longer restamps its
+`time.updated` to "now", so `/resume` keeps real dates.
+
+#### A transcript that renders while it streams
+
+`session.text.*` / `session.reasoning.*` now carry the protocol's `ordinal`, so intermediate prose
+appears as it streams instead of at the end of the turn. Open text and reasoning parts are flushed
+before a permission or form dialog opens (the prose above the modal is visible), and out-of-turn
+wakeups (background tasks, timers) settle on their own instead of being folded into a finished
+message. Child sessions are real `SessionRecord`s: `<Subagent>` cards, the SubagentsTab, a child's
+transcript and its tool calls, per-child interrupt and Back-to-parent all work.
+
+#### The HTTP surface grew where a real client needed it
+
+`GET /api/fs/read/*` (the web/desktop file panel and the composer's file mentions read bytes through
+it) and `GET /api/vcs/{status,diff,branch,base}` plus `POST /api/vcs/init` (real `git` data for the
+git panel). Both are groundwork for the next version; see the experimental note below.
+
+#### Verification you can read
+
+The unit suite is **764 tests / 59 files / 0 skipped**; the real-TUI step drives **23 modes**
+(screen-level, opencode v2.4.1) including `delete`, `cancel`, `subagent`, `restore-tab`,
+`restore-turn`, `cd`, `epilogue` and `patrol`; the service step runs **17 checks** (two agents on two
+ports in one process, a second client seeing the first's session, killing one agent's ACP child and
+proving the other still answers); the web UI is exercised in headless Chrome (**17 checks**). Spec
+conformance is 59 probes: **38 pass / 21 note / 0 fail** on this line.
+
+### Two more real agents in the verification matrix
+
+`hermes acp` (Hermes Agent) and `kiro-cli acp` (Kiro CLI) are now cells in both real-agent
+matrices — the screen-based `scripts/e2e-agent-matrix.sh` and the cross-TUI
+`scripts/e2e-matrix-real.mjs`. Both were driven end to end: three turns each through the bridge,
+history intact, and the real model recorded on every row. The README and
+[docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md) carry their setup notes: Hermes reads its
+provider from `~/.hermes`, Kiro reuses `kiro-cli login` (or `KIRO_API_KEY`), and a signed-out Kiro
+may hang on `initialize` rather than answer an auth error.
+
+Both are **privately installable** in the verification harness (`OAC_VERIFY_INSTALLER_AGENTS`), and
+the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME`.
+
+### Experimental: the web UI and the desktop
+
+They can talk to your agent — sessions, prompts, streaming, permissions, forms — but the surfaces
+they have and the TUI does not (file tree, git/diff panels, terminal tab, settings/account screens)
+are **incomplete**. This release says so instead of implying parity.
+**The next version completes them**, with the missing routes enumerated in
+[docs/ROADMAP.md](docs/ROADMAP.md).
+
+### Test infrastructure
+
+The scenario suite was split into four parallel domain files (155 tests, ~25s instead of ~75s); a
+written **sleep policy** replaced the last "wait for a duration" assertions that had cost six gate
+runs; every parallel gate slot gets its own HOME and state root; and three harness defects were
+fixed that the load exposed (a readiness probe that accepted a foreign server's 404, an epilogue
+capture that raced the rewrite, and a headless Chrome that leaked 462 process groups).
+
+---
+
 
 ### Two more real agents in the verification matrix
 

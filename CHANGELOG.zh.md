@@ -8,7 +8,69 @@
 ---
 ---
 
-## Unreleased
+## v0.4.0 — 2026-12-07
+
+> **常驻桥的首个稳定版。** v0.4.0-alpha.1 引入的东西现在在两个平台上都有门控覆盖；TUI 用不到的部分
+> 明确标注为**实验性**，而不是暗示已经完成。
+
+### 要点
+
+#### 一个桥，四种运行方式
+
+同一个 `BridgeServer` 服务 TUI（默认：附加到常驻 service）、`serve`（前台）、`--standalone`（进程内私有）
+和 `service`（一个进程、每个 agent 一个桥、各自端口、登记在 `service.json`）。一套实现、一张会话映射表、
+一条 agent 绑定规则 —— TUI 建的会话就是 desktop/浏览器看到的会话，关终端不会杀掉它。
+
+#### 与原生 opencode 一致的会话语义
+
+`session/load` / `session/resume` 失败**绝不新建会话**：tab 保持"记得但未绑定"，标题不动，用一条 notice
+说明原因，只有第一次 prompt 才会真正创建立；池化 ACP 连接上的逐帧所有权保证未绑定的 tab 不会吃别的会话的
+回放；删除一个会话只释放它自己（同 agent 的其他标签页继续可用）；仅仅"读取"转录不再把 `time.updated`
+刷成现在，`/resume` 的日期因此是真实日期。
+
+#### 边流边渲染的转录
+
+`session.text.*` / `session.reasoning.*` 现在带上协议要求的 `ordinal`，中间文字在流式过程中就出现，而不是
+等到回合结束。权限/表单弹窗打开前会先 flush 开着的文本与思考片段（弹窗上方的说明可见），出 turn 的唤醒
+（后台任务、定时器）会自行结算，不再被折进已完成的消息。子会话是真正的 `SessionRecord`：`<Subagent>` 卡、
+SubagentsTab、子转录与其工具调用、按子会话中断、返回父级都可用。
+
+#### HTTP 面在真实客户端需要的地方补齐
+
+`GET /api/fs/read/*`（web/desktop 文件面板与输入框的文件引用按字节读取）和
+`GET /api/vcs/{status,diff,branch,base}` 与 `POST /api/vcs/init`（git 面板的真实数据）。两者都是下一版的
+地基；见下面的实验性说明。
+
+#### 可复核的验证
+
+单测 **764 / 59 文件 / 0 skipped**；真实 TUI **23 个模式**（屏幕级，opencode v2.4.1），含 `delete`、
+`cancel`、`subagent`、`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`；service 步骤 **17 项**
+（一个进程里两个 agent 两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；
+web UI 用 headless Chrome 跑 **17 项**。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。
+
+### 验证矩阵新增两个真实 agent
+
+`hermes acp` 与 `kiro-cli acp` 现在同时出现在两个真实 agent 矩阵里（屏幕级的 `e2e-agent-matrix.sh` 与
+跨 TUI 的 `e2e-matrix-real.mjs`）。两者都端到端跑过：各三轮、历史完整、每行都记录了真实模型。配置说明在
+README 与 [docs/AGENT-CAPABILITIES.zh.md](docs/AGENT-CAPABILITIES.zh.md)：Hermes 从 `~/.hermes` 读 provider，
+Kiro 复用 `kiro-cli login`（或 `KIRO_API_KEY`），未登录的 Kiro 可能在 `initialize` 上挂住而不是回认证错误。
+两者都可在验证器里**私有安装**（`OAC_VERIFY_INSTALLER_AGENTS`），矩阵用临时的 `HERMES_HOME` / `KIRO_HOME`
+隔离状态。
+
+### 实验性：web UI 与 desktop
+
+它们能和你的 agent 对话 —— 会话、prompt、流式、权限、表单 —— 但它们有、TUI 没有的那些面（文件树、
+git/diff 面板、终端标签、设置/账号页）**还不完整**。本版如实标注，而不是暗示已经对齐。
+**下一个版本完善它们**，缺失的路由清单见 [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)。
+
+### 测试基础设施
+
+场景测试拆成四个可并行的域文件（155 个测试，约 25s，原 ~75s）；把"等时长"的断言换成了成文的**等待策略**
+（这类断言此前让门控红了六次）；并行门控的每个槽位有自己的 HOME 与状态根；并修掉负载暴露的三个 harness
+缺陷（就绪探针接受了外来服务器的 404、epilogue 截图抢在改写前、headless Chrome 泄漏了 462 个进程组）。
+
+---
+
 
 ### 真 agent 验证矩阵多了两个 agent
 

@@ -63,42 +63,41 @@ agent 选择器、plan 面板、终端面板、审批对话框）。怎么跑一
 
 ---
 
-## 3. 实现常驻桥进程
+## 3. ~~实现常驻桥进程~~ —— v0.4.0 已交付
 
-**现在是什么状态**：**桥随 TUI 生、随 TUI 死**。默认模式下一个进程同时管桥和 TUI；
-`serve` 可以让桥单独跑，但**它是前台的**，常驻要靠用户自己 `&`。
+**现状**：常驻 service 已经存在。`oc-acp-client -- <agent>` 把 TUI 接到后台 `service`（一个进程、每个 agent
+一个桥、各自端口、登记在 `service.json`）；`service start|stop|status|restart` 与 `pair` 管理它；版本变更会
+重启整棵树，service 装了进程级守卫，agent 崩溃不会带走它。运维说明见 [DAEMON.zh.md](DAEMON.zh.md)。
 
-**已经查清 opencode 怎么做**（源码 `packages/client/src/service-contender.ts`）：
+当初难在哪（保留下来，因为它解释了设计）：注册是**按 agent** 的（一条 ACP 连接对应一个 agent 程序）、
+创建会话时用的 agent 命令是会话身份的一部分、目录按会话固定 —— 见 DAEMON.zh.md 的"What runs"与
+SESSION-LIFECYCLE.zh.md。
 
-| 机制 | opencode 的做法 |
-|---|---|
-| 独立进程 | `spawn(..., { detached: true })` + `child.unref()`，与父进程彻底脱钩 |
-| 找到它 | 一个**注册文件**（XDG state 目录）：`{ id, version, url, pid, password }` |
-| **更新怎么办** | `Service.ensure()` 比较注册文件里的 `version` 与本进程的版本，**不一致就杀掉重启** |
-| 安全停止 | `StopOptions.pty: "clear" \| "handoff"`——持久终端可以交接，不是硬杀 |
+## 4. 下一个版本：完善 web/desktop 的面
 
-**为什么现在不做**（不是"没想到"，是**代价明确**）：
+**这一节的规则**：TUI 完全支持；web UI 与 desktop 在"它们有、TUI 没有的那些面"实现**并**在它们自己的页面上
+验收通过之前，一律是**实验性**。已测得的差距（2026-12-07 对已发布 OpenAPI 的审计，161 条路径）是
+**89 条路由未被匹配**；下面按域列出有意义的那些，以及各自让用户缺什么。
 
-1. **更新语义更复杂**：opencode 只需比它自己的版本；我们要比**两个**——
-   桥的版本 **和**它 spawn 的 agent 命令。agent 换了怎么办？
-2. **一个常驻桥只驱动一个 agent**（架构决定：一条 ACP 连接对应一个 agent 程序）。
-   换 agent 就得换桥 ⇒ 注册文件不能只有一份，或者要按 agent 分文件。
-3. **配置与目录固定**：桥绑在一个目录 + 一个 agent 上，所有连它的客户端都得接受这一点。
-4. **安全**：agent 能跑任意命令，常驻等于"一直在跑"，退出策略必须明确（空闲超时？手动 stop？）。
-5. **停不下来就是灾难**：需要 `service start/stop/restart/status` 一整套子命令。
+| 组 | 缺失路由 | 用户代价 |
+|---|---|---|
+| `vcs` | status、diff、branch、base、init | v0.4.0 **已完成**（真 git）；剩下的是面板 UI 侧的打磨 |
+| `file` | `fs/read/*` | v0.4.0 **已完成** |
+| `credential` | list、get、update、remove、activate | 账号/设置页空白 |
+| `plugin` | check、update、gui | 插件管理器不可用 |
+| `websearch` | provider 列表 | 搜索设置空 |
+| `project` | `{projectID}` get/update | 项目重命名/详情 |
+| `integration` | `{id}` 与 `connect/*` 流程 | 账号连接 |
+| `config` | `/api/config/shell` | shell 设置 |
+| `pty` / `persistent-pty` / `session/{id}/terminal*` | 全部 | desktop 的终端标签 |
+| `experimental/*` 实验面 | artifacts、automation、blob、client-mcp、generate、job、machine、media、push、space、voice、fs watch/write、skill file | 只有 lab/desktop/移动端功能用 |
+| `permission/saved`、`pair`、`debug/*` | 全部 | 设置与诊断 |
 
-**一个顺带的相关事实**：
-**桥退出时 agent 子进程一起退出**，所以任何"关掉 TUI 之后还要继续跑"的 agent 能力
-（定时任务、后台 subagent、长任务）都不会继续。这不是 bug，是当前架构的边界。
+**建议顺序**：先 credential/plugin/websearch/project/integration/config（设置页 —— 多数只需如实回答：空、
+404 或声明状态），再 pty/terminal，最后 lab 面。每加一条路由都要配规范探针、单测、web 页面断言 ——
+`fs/read` 与 `vcs` 已是这个规矩。
 
-**动手前要先答的问题：**
-
-1. 注册文件里放什么？至少要有**桥版本**和**agent 命令的指纹**。
-2. `ensure` 的规则：版本/agent 不一致时是**杀掉重启**还是**并存**？
-3. TUI 怎么连上一个既有的桥？需要 `--attach <url>` 之类的入口（当前**没有**）。
-4. 空闲多久退出？谁来回收崩溃留下的注册文件？
-
----
+**不做**：重新实现 opencode 自己的产品功能（推送、共享空间、云会话）—— 那属于 agent/服务端，不属于本桥。
 
 ## 4. 支持 ACP 的 HTTP transport
 

@@ -90,6 +90,12 @@ tab 混在一个 TUI 里，正是「新 tab 显示成另一个 agent 的模型�
 agent 隔离（`~/.opencode-acp-client/opencode/<agent-slug>/`），属于其它 agent 的会话会被拒绝
 （`404`）。`--` 只用于**新建**会话。
 
+> ★ **本版的 web UI 与 desktop 是实验性支持。** 桥提供了它们"对话本身"需要的 HTTP 接口
+> （会话、prompt、流式、权限、表单），也能从自己的 origin 把编译好的 web UI 服务出去。但它**还没有**
+> 实现这两个客户端有、TUI 没有的那些面 —— 文件树、git/diff 面板、终端标签、设置/账号页都**不完整**
+> （少数路由有，多数没有）。把它们当作"能连上、能对话"，不要期待与 TUI 面板级对齐。
+> **完善这些面是下一个版本的事**（见 [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)）。
+
 ### 使用 opencode web UI
 
 同一套界面也是一个网页，由 `serve` 从自己的 origin 发出来：
