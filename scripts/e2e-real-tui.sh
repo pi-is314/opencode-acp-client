@@ -43,6 +43,31 @@
 # rendered, and so the release watcher leaves the evidence behind.
 set -uo pipefail
 
+# ---------------------------------------------------------------------------
+# Sleep policy (read before adding a `sleep` to any e2e script).
+#
+# A fixed sleep is a guess about how long the product takes. Six gate runs in a row were red on such
+# guesses, each while the product did the right thing in the same run's log:
+#
+#   · waiting for a session-list ROW that the Home screen's recents strip already shows → Enter landed
+#     before the dialog painted and the prompt was typed into its search box (`open_session_list`);
+#   · capturing the epilogue pane after `sleep 2` → the frame was still blank (`EXPECT_PANE`);
+#   · a 10 s default hook timeout for a teardown that disposes agents (SIGTERM → 3 s → SIGKILL);
+#   · reading a log array immediately after an RPC whose fixture logs to stderr (different pipe);
+#   · `MODE=cancel` asserting the footer after 3 s, after a double-submitted prompt had queued a turn;
+#   · `MODE=delete` counting the pane once right after the prompt POST, before the row rendered.
+#
+# So: a `sleep` is allowed for exactly three things, and each must say which it is in a comment —
+#   (1) POLL INTERVAL — inside a loop that waits for a condition (`until`/`wait_for_pane`/…);
+#   (2) KEYSTROKE PACING — a short pause so the TUI can consume a key before the next one (send-keys
+#       is asynchronous; the pause is about the input protocol, not about the product's state);
+#   (3) TEARDOWN DRAIN — letting an SSE stream or a browser flush before it is killed.
+# Anything else is a bug: wait for the pane text, the bridge log line, the HTTP condition, or the
+# file, with a deadline. A negative assertion ("X must not appear") still needs a POSITIVE anchor
+# (wait for the request/row that would carry X) — never a bare sleep.
+# ---------------------------------------------------------------------------
+
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # ★ Resolve the client from PATH when the home-relative default is absent.
 #
@@ -806,7 +831,9 @@ if [ "$MODE" = "tool-stages" ]; then
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer' 180 || fail "the TUI never became ready for input"
   send_prompt "go"
   wait_for_pane "$REPLY_TEXT" 'the reply' 60 || fail "the turn never finished"
-  sleep 2
+  # ★ Wait for the ROW, not for two seconds: the capture is what the assertions below read, and a
+  # fixed sleep is a guess about the paint (this file has paid for that guess six times).
+  wait_for_pane '\$ (cd /tmp && )?echo hello' 'the shell row with its command' 30 || true
   PANE="$(tmux capture-pane -p -S -400 -t "$CLIENT")"
   save_pane tool-stages "$PANE"
   printf '%s' "$PANE" | grep -qE '\$ (cd /tmp && )?echo hello' && ok "the shell row names its command" \
@@ -1077,13 +1104,15 @@ if [ "$MODE" = "form" ]; then
   send_prompt "ask me again"
   wait_for_pane 'conservative' 'the second form' 45 || fail "the second form never rendered"
   tmux send-keys -t "$CLIENT" Escape
-  sleep 3
+  # ★ The dismissal is the condition: wait for the form to leave the screen, THEN read the pane for
+  # the red Error. A fixed three seconds both guessed (too early on a loaded gate) and delayed the
+  # real assertion that follows.
+  wait_for_pane_absent 'Which strategy should I use' 20 && ok "Esc closed the form" \
+    || fail "Esc did not close the form"
   PANE="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane form-cancelled "$PANE"
   printf '%s' "$PANE" | grep -q 'Error' \
     && fail "the form dismiss showed a red Error (the DELETE was not served)"
-  wait_for_pane_absent 'Which strategy should I use' 20 && ok "Esc closed the form" \
-    || fail "Esc did not close the form"
   # Which spelling the client uses is the client's business: v2.0.28+ sends
   # `DELETE /api/session/:id/form/:fid`, 2.0.0 sends `POST …/form/:fid/cancel`. The
   # bridge serves both; requiring one made 2.0.0 look broken (measured: 2 ✗ while the
@@ -1408,7 +1437,10 @@ if [ "$MODE" = "unsupported-verb" ]; then
   # pressing it too early produced "No matching commands" instead of running anything.
   sleep 3
   tmux send-keys -t "$CLIENT" Enter
-  sleep 5
+  # ★ A negative assertion ("no UnexpectedStatus") needs a point in time, and five seconds was a
+  # guess. The request the bridge answers IS that point; variants that do not offer /compact at all
+  # simply time out and the negative check still holds.
+  wait_for_log 'compact' 'the /compact request to reach the bridge' 30 || true
   PANE="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane unsupported-verb "$PANE"
 
