@@ -397,6 +397,18 @@ open_session_list() {  # $1 = what to call the dialog, $2 = seconds
   return 1
 }
 
+# ★ "Ready" must mean THIS bridge answered, not "something answered".
+#
+# The probe used to be `curl -s -o /dev/null "$URL/api/info"`, which succeeds on ANY HTTP response —
+# including a 404 from a foreign server that happens to hold the port. Measured on a loaded box: an
+# nginx answered 404 on the slot's port, the harness reported "✓ the bridge restarted", and six
+# downstream assertions failed with `can't find pane` because the TUI had been pointed at that
+# server (its own log: "did not provide a compatible V2 health response: UnexpectedStatus: 404").
+# `-f` rejects 4xx/5xx, and the JSON marker proves the body is ours.
+bridge_ready() {
+  curl -sf -m 2 "$URL/api/info" 2>/dev/null | grep -q '"version"'
+}
+
 send_prompt() {  # $1 = text
   # ★ Confirm the SUBMISSION, not a screen string. Two earlier versions of this helper guessed:
   # first a fixed 1.6s sleep, then "wait until the text appears anywhere on screen". The
@@ -572,9 +584,9 @@ fi
 
 for _ in $(seq 1 40); do
   sleep 0.5
-  curl -s -m 2 -o /dev/null "$URL/api/info" && break
+  bridge_ready && break
 done
-curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the adapter never came up"; exit 1; }
+bridge_ready || { fail "the adapter never came up (or the port is held by another server)"; exit 1; }
 ok "adapter is up"
 
 # ---------------------------------------------------------------------------
@@ -803,8 +815,8 @@ if [ "$MODE" = "rich-tools" ]; then
 
   tmux new-session -d -s "$BRIDGE" -x 140 -y 50 \
     "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
 
   tmux new-session -d -s "$CLIENT" -x 140 -y 70 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
   wait_for_pane 'REPLAY_TOOLS_DONE' 'the replayed transcript' 90 || fail "replayed rich-tools transcript never rendered"
@@ -922,8 +934,8 @@ if [ "$MODE" = "plan" ]; then
 
   tmux new-session -d -s "$BRIDGE" -x 160 -y 42 \
     "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
 
   tmux new-session -d -s "$CLIENT" -x 160 -y 42 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"
   wait_for_pane 'REPLAY_PLAN_DONE' 'the replayed transcript' 90 || fail "replayed plan transcript never rendered"
@@ -1869,8 +1881,8 @@ if [ "$MODE" = "cd" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "the bridge restarted"
   tmux new-session -d -s "$CLIENT" -x 130 -y 40 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer after restart' 180 \
@@ -1947,8 +1959,8 @@ if [ "$MODE" = "restore-turn" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "the bridge restarted"
 
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
@@ -2033,8 +2045,8 @@ if [ "$MODE" = "restore-tab" ]; then
       "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
        --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
   fi
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "the bridge restarted"
 
   tmux new-session -d -s "$CLIENT" -x 110 -y 34 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
@@ -2150,8 +2162,8 @@ EOF
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the bridge never came up for multi-tab-resume"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the bridge never came up for multi-tab-resume (or the port is held by another server)"; exit 1; }
   ok "bridge ready for multi-tab-resume"
 
   tmux new-session -d -s "$CLIENT" -x 140 -y 40 \
@@ -2229,8 +2241,8 @@ if [ "$MODE" = "mode" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
     "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "restarted the bridge"
 
   tmux new-session -d -s "$CLIENT" -x 110 -y 34 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
@@ -2555,8 +2567,8 @@ if [ "$MODE" = "variant" ]; then
   tmux new-session -d -s "$BRIDGE" -x 120 -y 36 \
     "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
-  for _ in $(seq 1 40); do sleep 0.5; curl -s -m 2 -o /dev/null "$URL/api/info" && break; done
-  curl -s -m 2 -o /dev/null "$URL/api/info" || { fail "the restarted bridge never came up"; exit 1; }
+  for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
+  bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "restarted the bridge"
 
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL --session $SESSION_ID"

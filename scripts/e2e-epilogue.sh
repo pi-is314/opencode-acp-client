@@ -303,7 +303,11 @@ EOF
   for _ in $(seq 1 60); do
     sleep 0.5
     tmux capture-pane -p -t "$session" >"$ART/$name-after.txt" 2>/dev/null
-    grep -qE '^ *Continue ' "$ART/$name-after.txt" 2>/dev/null && break
+    # ★ Wait for OUR line, not for any `Continue`. The native line (`Continue opencode -s …`) also
+    # matches `^ *Continue `, so the loop broke on it and the rewrite — which lands a moment later —
+    # was never seen: measured on a loaded box as `epilogue rewritten: Continue node …/dist/index.js`
+    # in the bridge log while the captured screen still showed the native wordmark (2 of 4 cases).
+    grep -qE '^ *Continue .*(dist/index\.js|oc-acp-client|opencode-acp-client)' "$ART/$name-after.txt" 2>/dev/null && break
     tmux has-session -t "$session" 2>/dev/null || break
   done
   for _ in $(seq 1 30); do
@@ -320,11 +324,11 @@ EOF
   fi
   # The decision line is written after the rewrite; take a second look now that it is there,
   # in case the first capture raced the bridge's own output flush.
-  if ! grep -qE '^ *Continue ' "$ART/$name-after.txt" 2>/dev/null; then
-    for _ in $(seq 1 10); do
+  if ! grep -qE '^ *Continue .*(dist/index\.js|oc-acp-client|opencode-acp-client)' "$ART/$name-after.txt" 2>/dev/null; then
+    for _ in $(seq 1 20); do
       sleep 0.5
       tmux capture-pane -p -t "$session" >"$ART/$name-after.txt" 2>/dev/null
-      grep -qE '^ *Continue ' "$ART/$name-after.txt" && break
+      grep -qE '^ *Continue .*(dist/index\.js|oc-acp-client|opencode-acp-client)' "$ART/$name-after.txt" && break
       tmux has-session -t "$session" 2>/dev/null || break
     done
   fi
