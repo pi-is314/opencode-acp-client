@@ -160,7 +160,6 @@ interface ParsedArgs {
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
   /** `pair --remote`: print the tunnel address instead of the local one. */
-  pairRemote?: boolean;
   /** `pair --url <base>`: build the links against this origin instead of the server's own. */
   pairUrl?: string;
   /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
@@ -425,7 +424,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let serviceMode = false;
   /** `pair --url <base>`. */
   let pairUrl: string | undefined;
-  let pairRemote = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
@@ -473,7 +471,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let continueSession = false;
   let bridgeCommand: 'sessions' | 'upgrade' | 'service' | 'pair' | undefined;
   /** The next bare word after `service` is its subcommand. */
-  let lastWasService = false;
   /** `session` was typed, so its next word (`list`) belongs to it. */
   let sawSessionWord = false;
   /** `service start|stop|status`. */
@@ -574,7 +571,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
       serviceAction = arg;
-      lastWasService = false;
       continue;
     }
     if (!arg.startsWith('-') && arg !== '' && !lastWasForwardedFlag) {
@@ -639,7 +635,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         if (arg === 'service') {
           bridgeCommand = 'service';
           lastWasForwardedFlag = false;
-          lastWasService = true;
           continue;
         }
         if (arg === 'pair') {
@@ -764,10 +759,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     //   `-y` need a tunnel service this project has no counterpart for, so they are refused BY NAME
     //   with the reason rather than swallowed — a flag that silently does nothing is worse than one
     //   that says it cannot.
-    if (bridgeCommand === 'pair' && arg === '--remote') {
-      pairRemote = true;
-      continue;
-    }
     if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
       pairUrl = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
       continue;
@@ -990,6 +981,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     printHelp();
     throw new Error('missing agent command (put it after --)');
   }
+  // ★ `service` is the one subcommand whose meaning is entirely its action, so an absent or
+  // mistyped one is refused HERE — before any process, port or state file is touched. It used to be
+  // accepted (and `service bogus` was even claimed as a directory), with the failure surfacing later
+  // inside `runServiceCommand`; a parser that accepts a word it cannot honour is the same defect
+  // class as `pair --remote`: the user reads success until something else breaks.
+  if (bridgeCommand === 'service' && !serviceAction) {
+    throw new Error('`service` needs an action: start, stop, restart, status');
+  }
   return {
     port,
     host,
@@ -1016,7 +1015,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     stdinLease,
     serviceMode,
     pairUrl,
-    pairRemote,
     serverUrl,
     serveCommand,
     standalone,
@@ -2235,8 +2233,6 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   const base = args.pairUrl ? args.pairUrl.replace(/\/+$/, '') : undefined;
   // ★ `pair --remote` answers the tunnel address. It is not `--url`'s job: this address is derived
   // (salt + agent), not typed, and it only exists when `service set remote true` ran.
-  const remote = readServiceConfig().remote;
-  const remoteOn = remote !== undefined && remote !== false;
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
     const endpointPath = join(serviceDir(), 'agents');
@@ -2249,8 +2245,7 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
           port?: number;
         };
         if (endpoint.agent !== agent || !endpoint.port) continue;
-        const tunnel = remoteOn && args.pairRemote ? (readSupervisedEndpoints().find((e) => e.agent === agent)?.remoteUrl ?? undefined) : undefined;
-        const origin = base ?? tunnel ?? `http://${endpoint.host}:${endpoint.port}`;
+        const origin = base ?? `http://${endpoint.host}:${endpoint.port}`;
         process.stdout.write(`    ${agent}: ${origin}/?auth_token=${token}\n`);
       } catch {
         /* a half-written record is not worth failing the whole command for */

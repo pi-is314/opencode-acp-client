@@ -370,6 +370,12 @@ else
 step "e2e: service (one process, one bridge per agent, several clients)"
 node scripts/e2e-service.mjs || fail "e2e-service"
 
+# ★ The COMMAND SURFACE, not the service internals: `service start|stop|status|restart` idempotency,
+# `pair`'s password/URL, the refusals (`pair --remote`, a dead registration, `service bogus`). It is a
+# NODE script with no bash/tmux, so the Windows gate runs the same file.
+step "e2e: commands (service/pair surface, refusals, dead registrations)"
+node scripts/e2e-commands.mjs || fail "e2e-commands"
+
 # ★ The web UI, in a headless browser. It needs an `opencode` binary that ships the web bundle AND a
 # Chrome to drive; the script SKIPs (exit 0) and says why when either is missing, so a clean machine
 # does not turn into a red gate — what it must not do is pass quietly, and it does not.

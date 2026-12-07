@@ -167,6 +167,12 @@ must('e2e: protocol (ready line → session → turn → catalog → model → i
   join('scripts', 'e2e-protocol.mjs'),
 ]);
 
+// ★ The command surface (`service`, `pair`, their refusals). Node-only by construction, so it is the
+// same file the bash gate runs — this is how the words a user types get three-platform coverage.
+must('e2e: commands (service/pair surface, refusals, dead registrations)', 'node', [
+  join('scripts', 'e2e-commands.mjs'),
+]);
+
 // ★ The web UI is NOT a step here yet, and the reason is a measurement rather than a judgement.
 //
 // What is established: `node scripts/e2e-web.mjs` **passes 15/15 on this VM** with the private
