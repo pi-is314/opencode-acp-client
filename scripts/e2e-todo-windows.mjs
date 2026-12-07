@@ -186,7 +186,21 @@ try {
   screen.includes('run the tests') ? ok('the in-progress todo is rendered') : bad('the in-progress todo is missing');
   screen.includes('ship it') ? ok('the pending todo is rendered') : bad('the pending todo is missing');
 } finally {
-  term?.kill();
+  // ★ `term.kill()` is the polite way out, and on Windows it forks node-pty's
+  // `conpty_console_list_agent`, which calls `AttachConsole` — a call that FAILS in a session with
+  // no console (SSH, or the gate's `spawnSync`) and CRASHES the helper:
+  //
+  //     Error: AttachConsole failed
+  //         at Object.<anonymous> (…/node-pty/lib/conpty_console_list_agent.js:13)
+  //
+  // Measured: the assertions had already printed `7 passed, 0 failed`, and the crash still turned
+  // the step red (`✗ windows gate failed`). Kill the child directly instead, and never let cleanup
+  // decide the exit code.
+  try {
+    if (term?.pid) process.kill(term.pid);
+  } catch {
+    /* already gone */
+  }
   bridge.kill();
   try {
     rmSync(work, { recursive: true, force: true });
