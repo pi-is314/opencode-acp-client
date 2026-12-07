@@ -17,6 +17,10 @@
 # Usage:  bash scripts/e2e-smoke.sh
 set -euo pipefail
 
+# Sleep policy: see `scripts/e2e-real-tui.sh`'s header. Here every `sleep` is a poll interval (inside
+# an `until`/ready-line loop) or an SSE drain before the stream is killed — never a wait for state.
+
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 

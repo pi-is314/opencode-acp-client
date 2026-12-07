@@ -517,6 +517,11 @@ async function main() {
       body: JSON.stringify({ directory: workDir }),
     });
     created.ok ? ok('a session exists for the page to show') : bad(`POST /api/session answered ${created.status}`);
+    // Pacing, not a state wait: `Page.reload` returns before the new execution context exists, so an
+    // immediate `Runtime.evaluate` throws "cannot find context" rather than observing a half-painted
+    // page (measured while trying to turn this into a condition wait — the polling never recovered).
+    // A real condition here would have to subscribe to `Page.loadEventFired`; the budget is not worth
+    // it for a step that has been 15/15 in every gate, so this stays, labelled.
     await cdp.send('Page.reload');
     await sleep(8000);
 
@@ -581,7 +586,7 @@ async function main() {
         ok(`selected ${chosen.providerID}/${chosen.modelID ?? chosen.id} on the session`);
         // The page reads the selection at load time, so it has to see it once more.
         await cdp.send('Page.reload');
-        await sleep(8000);
+        await sleep(8000); // same pacing reason as above
         await cdp.evaluate(openProject);
         await waitFor(async () => {
           const count = await cdp.evaluate(
@@ -651,7 +656,7 @@ async function main() {
       // It reads the history from `/api/session/:id/message`, so a bridge that stores nothing is
       // caught here and nowhere else.
       await cdp.send('Page.reload');
-      await sleep(6000);
+      await sleep(6000); // same pacing reason as above
       await cdp.evaluate(openProject);
       const survived = await waitFor(async () => {
         const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
