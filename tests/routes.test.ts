@@ -16,6 +16,7 @@
  *    and — for the assistant — `agent`/`model`/`content`), not our internal row;
  *  - the single-message read is one typed message, not an `{info, parts}` pair.
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,11 +28,15 @@ import { BridgeServer, displayAgentCommand } from '../src/server.js';
 const FAKE_AGENT = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url));
 const servers: BridgeServer[] = [];
 
-async function start(env: Record<string, string> = {}, clientVersion?: string): Promise<string> {
+async function start(
+  env: Record<string, string> = {},
+  clientVersion?: string,
+  directory: string = process.cwd(),
+): Promise<string> {
   const server = new BridgeServer({
     command: process.execPath,
     args: [FAKE_AGENT],
-    directory: process.cwd(),
+    directory,
     port: 0,
     env,
     ...(clientVersion ? { clientVersion } : {}),
@@ -350,29 +355,75 @@ describe('reading a file for the web/desktop file panel', () => {
 
 describe('the vcs surface the web panel reads', () => {
   // The TUI has no git panel, so these routes were never reachable before the web UI; a missing one
-  // reads as "no changes", which is a silent lie. The bridge's directory here is this repository —
-  // a real work tree — so the assertions are about real git output.
-  it('serves status, diff, branch and base from the real repository', async () => {
-    const url = await start();
-    const status = await fetch(`${url}/api/vcs/status`);
-    expect(status.status).toBe(200);
-    const statusBody = (await status.json()) as { location: { directory: string }; data: unknown[] };
-    expect(statusBody.location.directory).toBe(process.cwd());
-    expect(Array.isArray(statusBody.data)).toBe(true);
+  // reads as "no changes", which is a silent lie.
+  //
+  // ★ The test owns the repository instead of assuming its own checkout is one. It used to start the
+  // bridge with `process.cwd()` and assert 200, which passes in a developer's clone and FAILS in the
+  // gate, where the tree comes from `git archive` (no `.git`): the honest answer there is
+  // `LocationNotFoundError`, and the gate went red for a correct route. A test must not depend on
+  // how the harness produced the tree (measured on the Linux host, run #1 of the v6 gate).
+  function git(directory: string, args: string[]): void {
+    const result = spawnSync('git', ['-C', directory, ...args], { encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  }
 
-    const diff = await fetch(`${url}/api/vcs/diff?mode=working`);
-    expect(diff.status).toBe(200);
-    expect(Array.isArray(((await diff.json()) as { data: unknown[] }).data)).toBe(true);
+  it('serves status, diff, branch and base from a real repository', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-routes-vcs-'));
+    try {
+      git(dir, ['init', '-q', '-b', 'main']);
+      git(dir, ['config', 'user.email', 'test@example.com']);
+      git(dir, ['config', 'user.name', 'Test']);
+      writeFileSync(join(dir, 'tracked.txt'), 'one\ntwo\n', 'utf8');
+      git(dir, ['add', '.']);
+      git(dir, ['commit', '-q', '-m', 'first']);
+      writeFileSync(join(dir, 'tracked.txt'), 'one\nchanged\n', 'utf8');
+      writeFileSync(join(dir, 'untracked.txt'), 'new\n', 'utf8');
 
-    const branch = await fetch(`${url}/api/vcs/branch`);
-    expect(branch.status).toBe(200);
-    const branches = (await branch.json()) as { data: string[] };
-    expect(Array.isArray(branches.data)).toBe(true);
-    expect(branches.data.length).toBeGreaterThan(0);
+      const url = await start({}, undefined, dir);
+      const query = `?location[directory]=${encodeURIComponent(dir)}`;
 
-    const base = await fetch(`${url}/api/vcs/base`);
-    expect(base.status).toBe(200);
-    expect((await base.json()) as { data: unknown }).toHaveProperty('data');
+      const status = await fetch(`${url}/api/vcs/status${query}`);
+      expect(status.status).toBe(200);
+      const statusBody = (await status.json()) as {
+        location: { directory: string };
+        data: Array<{ file: string; status: string; additions: number; deletions: number }>;
+      };
+      expect(statusBody.location.directory).toBe(dir);
+      const tracked = statusBody.data.find((row) => row.file === 'tracked.txt');
+      expect(tracked).toMatchObject({ status: 'modified', additions: 1, deletions: 1 });
+      expect(statusBody.data.find((row) => row.file === 'untracked.txt')?.status).toBe('added');
+
+      const diff = await fetch(`${url}/api/vcs/diff?mode=working&location[directory]=${encodeURIComponent(dir)}`);
+      expect(diff.status).toBe(200);
+      const diffBody = (await diff.json()) as { data: Array<{ file: string; patch: string }> };
+      expect(diffBody.data.find((row) => row.file === 'tracked.txt')?.patch).toContain('+changed');
+
+      const branch = await fetch(`${url}/api/vcs/branch${query}`);
+      expect(branch.status).toBe(200);
+      const branches = (await branch.json()) as { data: string[] };
+      expect(branches.data).toContain('main');
+
+      const base = await fetch(`${url}/api/vcs/base${query}`);
+      expect(base.status).toBe(200);
+      expect(((await base.json()) as { data: { name: string } }).data.name).toBe('main');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers LocationNotFoundError outside a work tree', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-routes-plain-'));
+    try {
+      const url = await start({}, undefined, dir);
+      const query = `?location[directory]=${encodeURIComponent(dir)}`;
+      for (const route of ['status', 'diff', 'branch', 'base']) {
+        const response = await fetch(`${url}/api/vcs/${route}${query}`);
+        expect(response.status, route).toBe(404);
+        expect(((await response.json()) as { _tag: string })._tag, route).toBe('LocationNotFoundError');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('refuses to create a repository with the spec error', async () => {
