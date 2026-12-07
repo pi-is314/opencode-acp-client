@@ -37,6 +37,13 @@ configuration, no CORS origin, nothing. **The page and the API must share an ori
 and the bundle strips the parameter once it has read it. Nothing in the exchange is origin-bound
 except the page's own `fetch` calls, which are same-origin by construction.
 
+★ **The page's file panel reads bytes, not JSON.** The right-hand file panel and the composer's
+file mentions call `GET /api/fs/read/<path>?location[directory]=…` and decode the response as a
+`Uint8Array` (`workspaces/files/model.tsx` → `fileContentFromBytes`); a media element takes its `src`
+from the same route when the server has a password. The TUI never calls it, so the bridge can serve
+every other route the panel needs and still show an empty pane — the route is part of "a real web UI
+from its origin", not an optional extra.
+
 Together: **the bridge has to serve the page from its own origin, and it has to forward the
 credentials it is given.** That is what it does.
 

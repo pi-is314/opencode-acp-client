@@ -51,7 +51,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSyn
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
   AcpClient,
@@ -1500,6 +1500,46 @@ export class BridgeServer {
         this.log(`[bridge] fs/list: cannot read ${askedPath}`);
       }
       json({ location: { directory: askedPath }, data: entries });
+      return;
+    }
+    // `GET /api/fs/read/*` — the web/desktop file panel and the composer's file mentions read a
+    // file's BYTES through here (`packages/app/src/workspaces/files/model.tsx`: `file.read(...)`
+    // → `fileContentFromBytes`), and a media element's `src` comes from the same route when the
+    // server has a password (a credential never goes into a DOM URL). The TUI never calls it —
+    // which is why every route the sidebar needs answered except this one, and the pane stayed
+    // empty. Spec shape: `path` is a wildcard of percent-encoded segments (spaces, `#`, `?`),
+    // 200 is `application/octet-stream`, 404 is the JSON `FileNotFoundError` envelope.
+    if (path.startsWith('/api/fs/read/')) {
+      const root = envelopeDirectory;
+      let rel: string;
+      try {
+        rel = decodeURIComponent(path.slice('/api/fs/read/'.length));
+      } catch {
+        json({ _tag: 'InvalidRequestError', message: `malformed path: ${path}` }, 400);
+        return;
+      }
+      const target = resolve(root, rel);
+      // ★ Scoped to the location directory: `..` must not escape it. The spec's "no such file"
+      // answer is the honest one for an escape too — it does not confirm what exists outside.
+      const back = relative(resolve(root), target);
+      if (back.startsWith('..') || isAbsolute(back)) {
+        json({ _tag: 'FileNotFoundError', path: rel, message: `outside the session directory: ${rel}` }, 404);
+        return;
+      }
+      try {
+        const bytes = readFileSync(target);
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': String(bytes.length),
+          // A file the user is editing changes under the same URL; a cached copy would show stale
+          // bytes after a save.
+          'cache-control': 'no-store',
+        });
+        res.end(bytes);
+        this.log(`[bridge] fs/read ${rel} (${bytes.length} bytes)`);
+      } catch {
+        json({ _tag: 'FileNotFoundError', path: rel, message: `cannot read ${join(root, rel)}` }, 404);
+      }
       return;
     }
     // `GET /api/fs/find?query=…[&type=file|directory][&limit=n]` — the TUI's `@`

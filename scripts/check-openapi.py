@@ -154,9 +154,19 @@ def main() -> int:
     # Match on shape, not on parameter names: the spec calls the shell id `{id}`
     # while a probe naturally says `{shellID}`, and a name mismatch is not a
     # conformance finding.
+    # A wildcard route takes arbitrary segments; the probes below name a real file, so anything
+    # under a `/*` route has to map onto that template. Without this the conformance run called
+    # `GET /api/fs/read/package.json` "NOT IN SPEC" — the spec's template is `/api/fs/read/*`, so
+    # the probe was the thing that was wrong, not the route.
+    wildcard_paths = [p for p in spec["paths"] if p.endswith("/*")]
+
     def normalise(path: str) -> str:
         path = re.sub(r"\{[^}]+\}", "{}", path)
-        return re.sub(r"/(ses|msg|frm|perm|sh)_[A-Za-z0-9]+", "/{}", path)
+        path = re.sub(r"/(ses|msg|frm|perm|sh)_[A-Za-z0-9]+", "/{}", path)
+        for wildcard in wildcard_paths:
+            if path.startswith(wildcard[:-1]) and path != wildcard:
+                return wildcard
+        return path
 
     paths = {normalise(path): ops for path, ops in spec["paths"].items()}
 
@@ -270,6 +280,11 @@ def main() -> int:
             f"/api/session/{session_id}/diff", f"/api/session/{session_id}/terminal",
         ]:
             probe("GET", path)
+        # The web/desktop file panel and the composer's file mentions read BYTES through this
+        # route (`application/octet-stream`); a missing file answers the spec's JSON
+        # `FileNotFoundError`. It is probed twice because both shapes are part of the contract.
+        probe("GET", "/api/fs/read/package.json")
+        probe("GET", "/api/fs/read/no-such-file-conformance.txt", status_expect=(404,))
         if message_id:
             probe("GET", f"/api/session/{session_id}/message/{message_id}")
         if form_id:

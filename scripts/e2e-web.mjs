@@ -19,7 +19,7 @@
  *      absent value — the helper below reports `ERR:` instead of swallowing it.
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -524,6 +524,37 @@ async function main() {
     // it for a step that has been 15/15 in every gate, so this stays, labelled.
     await cdp.send('Page.reload');
     await sleep(8000);
+
+    // ---- the file panel's one missing route, exercised from the PAGE's own context.
+    //
+    // The right-hand file panel (and the composer's file mentions) read a file's bytes through
+    // `GET /api/fs/read/<path>`, a route the TUI never calls — so it went unnoticed while every
+    // other call the panel makes answered and the pane stayed empty. Asking from the page (same
+    // origin, real browser) is the check that matters: it is the page's fetch that was failing.
+    const probeFile = 'webui-probe.txt';
+    const probeBody = 'the file panel reads these bytes\nsecond line\n';
+    writeFileSync(join(workDir, probeFile), probeBody, 'utf8');
+    // `cdp.evaluate` wraps the body in an async IIFE (see the module header), so `await` is legal at
+    // the top level here and a returned value is what the helper sees.
+    // `cdp.evaluate` wraps the body in a plain (non-async) IIFE, so the work is returned as a promise
+    // (`awaitPromise: true` in the helper resolves it). An expression statement alone returns
+    // `undefined`, and top-level `await` is a SyntaxError — measured both.
+    const fsRead = await cdp.evaluate(`
+      return (async () => {
+        const response = await fetch('/api/fs/read/${probeFile}?location[directory]=' + encodeURIComponent(${JSON.stringify(workDir)}));
+        const text = await response.text();
+        return JSON.stringify({ status: response.status, type: response.headers.get('content-type'), text });
+      })();
+    `);
+    let fsReadResult = { status: 0, type: '', text: '' };
+    try {
+      fsReadResult = JSON.parse(String(fsRead));
+    } catch {
+      /* reported below */
+    }
+    fsReadResult.status === 200 && fsReadResult.text === probeBody
+      ? ok(`the page reads a file's exact bytes through /api/fs/read (${probeBody.length} bytes, ${fsReadResult.type})`)
+      : bad(`the page could not read a file through /api/fs/read: ${String(fsRead)}`);
 
     // ---- a conversation, driven the way a person drives it.
     const openProject = `

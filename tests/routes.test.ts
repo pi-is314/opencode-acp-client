@@ -16,6 +16,9 @@
  *    and — for the assistant — `agent`/`model`/`content`), not our internal row;
  *  - the single-message read is one typed message, not an `{info, parts}` pair.
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -289,5 +292,58 @@ describe('a shell event id', () => {
     expect(id.replace(/^evt_/, 'msg_')).toBe('msg_sh_probe');
     // Already-prefixed ids are left alone.
     expect((server as unknown as { eventIdForShell(id: string): string }).eventIdForShell('evt_sh_x')).toBe('evt_sh_x');
+  });
+});
+
+describe('reading a file for the web/desktop file panel', () => {
+  // The panel and the composer's file mentions read bytes through `GET /api/fs/read/<path>`
+  // (`packages/app/src/workspaces/files/model.tsx`). The TUI never calls it, so it was the one
+  // route a working sidebar still needed — measured: every other call answered, the pane stayed
+  // empty.
+  it('serves the exact bytes of a file under the session directory', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-fsread-'));
+    const name = 'hello with space#and?mark.txt';
+    const body = 'first line\nsecond line — ünïcode\n';
+    writeFileSync(join(dir, name), body, 'utf8');
+    try {
+      const url = await start();
+      const response = await fetch(
+        `${url}/api/fs/read/${encodeURIComponent(name)}?location[directory]=${encodeURIComponent(dir)}`,
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('application/octet-stream');
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.text()).toBe(body);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('answers the spec\'s FileNotFoundError for a missing file and for an escape', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-fsread-'));
+    try {
+      const url = await start();
+      const missing = await fetch(
+        `${url}/api/fs/read/no-such-file.txt?location[directory]=${encodeURIComponent(dir)}`,
+      );
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({
+        _tag: 'FileNotFoundError',
+        path: 'no-such-file.txt',
+        message: expect.stringContaining('cannot read'),
+      });
+
+      // `..` must not read outside the location; the answer is the same 404 shape, so the route
+      // does not confirm what exists elsewhere.
+      const escape = await fetch(
+        `${url}/api/fs/read/${encodeURIComponent('../package.json')}?location[directory]=${encodeURIComponent(dir)}`,
+      );
+      expect(escape.status).toBe(404);
+      const shape = (await escape.json()) as { _tag: string; path: string };
+      expect(shape._tag).toBe('FileNotFoundError');
+      expect(shape.path).toBe('../package.json');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
