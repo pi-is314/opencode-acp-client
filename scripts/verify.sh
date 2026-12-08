@@ -367,8 +367,11 @@ else
   # bridge must re-attach the agent on the same port and replay the session, and a prompt after the
   # restart must run), and `--standalone` (a private bridge inside the launcher that dies with the
   # TUI, leaves no service.json, and still writes the shared map so `-s` resumes later).
-  add_case "service-restart"  "a TUI attached to the daemon survives `service restart` and runs again"
-  add_case "standalone"       "--standalone is a private bridge that dies with the TUI, and its session resumes via the service"
+  # ★ Single quotes: the label contains backticks, and inside double quotes bash EXECUTES them —
+  # measured on Linux: `service restart` ran during argument construction and the label printed as
+  # "survives  and runs again" with a stray "service: command not found".
+  add_case "service-restart"  'a TUI attached to the daemon survives `service restart` and runs again'
+  add_case "standalone"       '--standalone is a private bridge that dies with the TUI, and its session resumes via the service'
 
   total="${#CASE_SLUGS[@]}"
   # ★ The service has its own step because nothing else in this file goes near it. Every real-TUI

@@ -655,7 +655,7 @@ if [ "$MODE" = "standalone" ]; then
   mkdir -p "$ST_STATE"
   echo "▸ standalone TUI in tmux:$CLIENT, state $ST_STATE"
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 \
-    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$ST_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$ST_MAP OPENCODE_ACP_CLIENT_LOG=$ST_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js --standalone -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$ST_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$ST_MAP OPENCODE_ACP_CLIENT_LOG=$ST_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js --standalone $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   wait_for_pane 'Ask anything|Fake-Acp' 'the composer (standalone)' 240 || fail "the standalone TUI never became ready"
   LOG="$ST_LOG"
   send_prompt "standalone turn"
@@ -666,19 +666,38 @@ if [ "$MODE" = "standalone" ]; then
   ok "no service.json: the bridge is private to this process"
 
   PANE_PID="$(tmux list-panes -t "$CLIENT" -F '#{pane_pid}' 2>/dev/null | head -1)"
-  LAUNCHER="$(pgrep -P "$PANE_PID" -f 'dist/index.js --standalone' 2>/dev/null | head -1)"
-  [ -n "$LAUNCHER" ] || LAUNCHER="$(pgrep -f "dist/index.js --standalone .*$WORK" | head -1)"
+  # ★ Two shapes, measured on both platforms: macOS's tmux runs the command through `bash -c`, so
+  # the launcher is a CHILD of the pane; Debian's `dash -c` EXECs it, so the pane pid IS the
+  # launcher. Check the pane itself first, then its children, then fall back to a full scan.
+  # ★ The pane's command line CONTAINS the launcher's text (`bash -c cd WORK && … node dist/index.js
+  # --standalone …`), so `grep` on it is not enough — that matched the wrapper and produced a green
+  # line with the wrong pid. The pane counts only when the process really IS node (Debian's `dash -c`
+  # execs, macOS's `bash -c` does not); otherwise take the node child; the scan is scoped to this
+  # run's directory because `entry-shell` also launches `--standalone` and the gate runs modes in
+  # parallel.
+  LAUNCHER=""
+  if [ "$(ps -o comm= -p "${PANE_PID:-0}" 2>/dev/null | sed 's#.*/##')" = "node" ] \
+     && ps -o command= -p "${PANE_PID:-0}" 2>/dev/null | grep -q 'dist/index.js --standalone'; then
+    LAUNCHER="$PANE_PID"
+  fi
+  [ -n "$LAUNCHER" ] || LAUNCHER="$(pgrep -P "$PANE_PID" -f 'dist/index.js --standalone' 2>/dev/null | head -1)"
+  [ -n "$LAUNCHER" ] || LAUNCHER="$(ps -axo pid=,command= | awk -v w="$WORK" '$2 ~ /(^|\/)node$/ && /dist\/index.js --standalone/ && index($0, w) { print $1; exit }')"
   [ -n "$LAUNCHER" ] || fail "could not find the standalone launcher process"
   # The bridge's own answer names its pid: it must be the launcher, not a daemon.
   # ★ A private bridge does not register a daemon endpoint (that registry is for the service's
   # children), so the address comes from the TUI's own argv, which is where it was handed over.
-  TUI_PID="$(pgrep -P "$LAUNCHER" -f ' --server ' 2>/dev/null | head -1)"
+  # ★ `pgrep -f '--server'` is not usable: the pattern starts with `--` and pgrep reads it as an
+  # option ("illegal option -- -"), so the lookup silently fell through to a GLOBAL scan — which
+  # adopted the owner's TUI and, through it, the owner's service pid (measured: INFO_PID was the
+  # machine's real service). Read the launcher's own children instead, and nothing else.
+  TUI_PID="$(ps -axo pid=,ppid=,command= | awk -v p="$LAUNCHER" '$2 == p && /--server/ { print $1; exit }')"
   URL_ST="$(ps -o command= -p "${TUI_PID:-0}" 2>/dev/null | sed -n 's/.*--server \([^ ]*\).*/\1/p' | head -1)"
-  [ -n "$URL_ST" ] || fail "could not read the standalone bridge URL from the TUI's arguments"
+  [ -n "$URL_ST" ] || fail "could not read the standalone bridge URL from the TUI's arguments (tui pid '${TUI_PID:-none}')"
   INFO_PID="$(curl -s -m 2 "$URL_ST/api/info" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("pid"))' 2>/dev/null)"
-  [ "$INFO_PID" = "$LAUNCHER" ] \
+  # ★ Both empty must NOT compare equal: that printed a green line with an empty pid on Linux.
+  [ -n "$INFO_PID" ] && [ -n "$LAUNCHER" ] && [ "$INFO_PID" = "$LAUNCHER" ] \
     && ok "the bridge runs inside the launcher (pid $LAUNCHER), not in a daemon" \
-    || fail "the bridge's pid ($INFO_PID) is not the launcher's ($LAUNCHER)"
+    || fail "the bridge's pid ('${INFO_PID:-empty}') is not the launcher's ('${LAUNCHER:-empty}')"
 
   # Quit the way a person does, then the launcher (and the bridge, and the agent) must be gone.
   tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
@@ -699,8 +718,22 @@ if [ "$MODE" = "standalone" ]; then
   python3 -c "import json,sys; a=json.load(open('$WORK/st-args.json')); sys.exit(0 if '$SID' in a and '--session' in a else 1)" 2>/dev/null \
     && ok "the standalone session resumes through the service (-s passes --session $SID)" \
     || fail "the standalone session did not resume through the service"
+  # ★ The `-s` relaunch starts a service; stopping it must wait for the registration to exist and
+  # for the pid to die, or the gate ends with an orphaned `serve --service` (measured on Linux:
+  # `service stop` raced the start).
+  for _ in $(seq 1 30); do [ -f "$ST_STATE/service.json" ] && break; sleep 0.5; done
+  RESUME_PID="$(python3 -c "import json;print(json.load(open('$ST_STATE/service.json'))['pid'])" 2>/dev/null || true)"
   env OPENCODE_ACP_CLIENT_STATE="$ST_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$ST_MAP" \
     node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 || break; sleep 0.5; done
+  if ps -p "${RESUME_PID:-0}" >/dev/null 2>&1; then
+    kill -TERM "$RESUME_PID" 2>/dev/null || true
+    sleep 1
+    ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 && kill -KILL "$RESUME_PID" 2>/dev/null || true
+  fi
+  ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 \
+    && fail "the resume service (pid $RESUME_PID) is still running after the mode" \
+    || ok "the resume service is gone (no orphan left behind)"
   exit "$FAILED"
 fi
 
