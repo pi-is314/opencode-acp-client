@@ -806,7 +806,11 @@ describe('permission reply payloads', () => {
 });
 
 describe('rich permission prompts', () => {
-  it('emits rich Permission.Request across SSE, GET routes, source linkage, save, and bridge logs', async () => {
+  // ★ 60 s, not the suite's 20 s: this test opens an SSE stream, drives several HTTP routes and a
+  // permission round trip. On the Windows VM under a loaded gate it crossed 20 s and failed as
+  // "Test timed out" while every assertion passed on the next run — measured once in the 106ab5c
+  // gate (the only failure in 784 tests).
+  it('emits rich Permission.Request across SSE, GET routes, source linkage, save, and bridge logs', { timeout: 60_000 }, async () => {
     const logs: string[] = [];
     const server = new BridgeServer({
       command: process.execPath,

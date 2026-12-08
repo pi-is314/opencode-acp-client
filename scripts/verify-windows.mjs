@@ -36,6 +36,7 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SPEC = process.env.OPENCODE_SPEC ?? join(REPO, '.cache', 'openapi.json');
 const SPEC_URL = 'https://opencode.ai/v2/openapi.json';
 const PY = process.env.PYTHON ?? 'python';
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 
 /** Git for Windows' bash, in the two places it installs to. */
@@ -248,19 +249,30 @@ if (process.env.VERIFY_SKIP_TODO === '1') {
 // for the processes this product would have started and failing if one survived.
 step('e2e: nothing from this run is still alive (bridges, agents, fake TUIs)');
 {
-  const listing = spawnSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-Command',
-      "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'fake-acp-agent|fake-opencode-tui|dist\\\\index\\.js' } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
-    ],
-    { encoding: 'utf8', timeout: 30_000 },
-  );
-  const strays = (listing.stdout ?? '')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && /^\d+ /.test(line));
+  // ★ The patterns are ASSEMBLED at runtime and the query is restricted to `node.exe`: a literal
+  // regex inside the powershell command line matches the powershell process running it, so the first
+  // version of this check reported itself as a stray (`! stray: 4308 powershell -NoProfile …`) next
+  // to a real one.
+  const query = [
+    "\$p1='fake-acp'+'-agent'; \$p2='fake-opencode'+'-tui'; \$p3='dist'+'\\index.js';",
+    "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'node.exe' -and \$_.CommandLine -match (\$p1+'|'+\$p2+'|'+\$p3) } | ForEach-Object { \"\$([char]36)(\$_.ProcessId) \$($_.CommandLine)\" }",
+  ].join(' ');
+  const strayPids = () => {
+    const listing = spawnSync('powershell', ['-NoProfile', '-Command', query], {
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    return (listing.stdout ?? '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && /^\d+ /.test(line));
+  };
+  // A service another step asked to stop may take a moment to exit; look twice before failing.
+  let strays = strayPids();
+  if (strays.length > 0) {
+    await sleep(2000);
+    strays = strayPids();
+  }
   if (strays.length > 0) {
     process.stdout.write(strays.map((line) => `  ! stray: ${line}\n`).join(''));
     fail('e2e: stray processes after the PTY modes');
