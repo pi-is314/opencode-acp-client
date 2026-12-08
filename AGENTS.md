@@ -279,6 +279,11 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   Have a subagent run `bash scripts/verify.sh > /tmp/verify.log 2>&1` and report
   the tail plus the exit code; the main session only reads the verdict.
   - When unsure, lean towards asking rather than guessing.
+
+- ★★ **Release actions wait for one word from the owner: 发版.** Creating or pushing a `git tag`,
+  `npm publish`, a GitHub release, and any deployment happen **only after the owner says "发版"**
+  in that turn. Until then the job is to prepare and verify — a green gate is a prerequisite, never
+  a permission. (A `v0.4.0` tag was once created and had to be deleted for exactly this reason.)
 - **If you changed the shape of the HTTP surface, run the spec conformance check**: `pnpm verify` runs it; to run it on its own use
   `python3 scripts/check-openapi.py --spec .cache/openapi.json`. Its `ALLOWED` table is the register of "we deliberately differ",
   and every entry states why. Current baseline: **38 pass / 21 notes, each informed / 0 fail** (59 probes).

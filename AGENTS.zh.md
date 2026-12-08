@@ -247,6 +247,10 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ 真 agent 全功能验收�
     前台会卡住交互。让子智能体跑 `bash scripts/verify.sh > /tmp/verify.log 2>&1`，
     把结果（末尾几十行 + EXIT 码）回报；主会话只读结论。
   - 判断拿不准时，倾向问一句而不是猜。
+
+- ★★ **发版动作只听 owner 一句「发版」。** 创建/推送 `git tag`、`npm publish`、GitHub release、
+  任何部署，都必须在 owner 明确说「发版」之后才做；在那之前只准备和验证 —— 门控全绿是前提，
+  不是许可。（已经有过一次 `v0.4.0` tag 打完又删除的教训。）
 - **改了 HTTP 面的形状，就跑规范一致性检查**：`pnpm verify` 会跑；单独跑用
   `python3 scripts/check-openapi.py --spec .cache/openapi.json`。它的 `ALLOWED` 表就是"我们故意不一样"的登记册，
   每条都写了原因。当前基线：**32 pass / 20 各自知情的 note / 0 fail**（52 探针）。
