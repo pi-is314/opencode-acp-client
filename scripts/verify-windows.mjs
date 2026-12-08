@@ -258,7 +258,12 @@ step('e2e: nothing from this run is still alive (bridges, agents, fake TUIs)');
     // text left `-match` THROWING — stdout empty, and the check printed a green line while a real
     // bridge was alive after both Windows runs. Escape the path with the engine's own helper.
     "\$p1='fake-acp'+'-agent'; \$p2='fake-opencode'+'-tui'; \$p3=[regex]::Escape('dist' + [IO.Path]::DirectorySeparatorChar + 'index.js');",
-    "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'node.exe' -and \$_.CommandLine -match (\$p1+'|'+\$p2+'|'+\$p3) } | ForEach-Object { \"\$([char]36)(\$_.ProcessId) \$($_.CommandLine)\" }",
+    // ★ Emit `"<pid> <command line>"` with plain `$($_.ProcessId)`. The previous form wrapped a
+    // literal `$` around the OBJECT (`$([char]36)($_.ProcessId)`), which renders as
+    // `$(Win32_Process: node.exe (Handle = "3592").ProcessId) …` — no line starts with a number, so
+    // the JS filter dropped every match and the step was green no matter what. Measured on the VM:
+    // the query matched a real leftover and the string was unusable.
+    "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'node.exe' -and \$_.CommandLine -match (\$p1+'|'+\$p2+'|'+\$p3) } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
   ].join(' ');
   const strayPids = () => {
     const listing = spawnSync('powershell', ['-NoProfile', '-Command', query], {
