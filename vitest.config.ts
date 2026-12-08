@@ -10,7 +10,12 @@ import { defineConfig } from 'vitest/config';
  */
 export default defineConfig({
   test: {
-    testTimeout: 20_000,
+    // ★ 60 s, not 20 s. The suite runs 60 files in parallel and several cases open a real socket,
+    // drive HTTP + SSE and a permission round trip; on the Windows VM under a loaded gate two
+    // different cases hit the 20 s wall with NO failed assertion (the same tests passed on the
+    // very next run, and in isolation). A timeout is a failure-latency knob, not a hang licence:
+    // 60 s only changes how long a genuinely stuck test takes to report.
+    testTimeout: 60_000,
     // ★ The HOOKS need the same headroom, and they did not have it.
     //
     // `testTimeout` covers the body only: vitest keeps its own 10 s default for `beforeEach` /
