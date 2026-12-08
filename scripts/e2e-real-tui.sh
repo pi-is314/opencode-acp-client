@@ -641,6 +641,20 @@ if [ "$MODE" = "service-restart" ]; then
   printf '%s' "$PANE_SVC" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus after service restart"
   printf '%s' "$PANE_SVC" | grep -q 'ServiceUnavailable' && fail "the UI showed ServiceUnavailable after the restart"
   ok "the reconnected TUI is on the session page with no status error"
+  # ★ The daemon is DETACHED, so the gate's tmux cleanup cannot reap it: measured, this mode left a
+  # `serve --service` orphan (with its agent) after every run. Stop it here, and wait for the pid.
+  SVC_PID="$(python3 -c "import json;print(json.load(open('$SVC_STATE/service.json'))['pid'])" 2>/dev/null || true)"
+  env OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
+    node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do ps -p "${SVC_PID:-0}" >/dev/null 2>&1 || break; sleep 0.5; done
+  if ps -p "${SVC_PID:-0}" >/dev/null 2>&1; then
+    kill -TERM "$SVC_PID" 2>/dev/null || true
+    sleep 1
+    ps -p "${SVC_PID:-0}" >/dev/null 2>&1 && kill -KILL "$SVC_PID" 2>/dev/null || true
+  fi
+  ps -p "${SVC_PID:-0}" >/dev/null 2>&1 \
+    && fail "the service this mode started (pid $SVC_PID) is still running" \
+    || ok "the mode's daemon is gone (no orphan left behind)"
   exit "$FAILED"
 fi
 
@@ -699,6 +713,7 @@ if [ "$MODE" = "standalone" ]; then
     && ok "the bridge runs inside the launcher (pid $LAUNCHER), not in a daemon" \
     || fail "the bridge's pid ('${INFO_PID:-empty}') is not the launcher's ('${LAUNCHER:-empty}')"
 
+  save_pane standalone "$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
   # Quit the way a person does, then the launcher (and the bridge, and the agent) must be gone.
   tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
   for _ in $(seq 1 40); do ps -p "$LAUNCHER" >/dev/null 2>&1 || break; sleep 0.5; done
