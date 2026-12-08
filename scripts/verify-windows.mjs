@@ -254,7 +254,10 @@ step('e2e: nothing from this run is still alive (bridges, agents, fake TUIs)');
   // version of this check reported itself as a stray (`! stray: 4308 powershell -NoProfile …`) next
   // to a real one.
   const query = [
-    "\$p1='fake-acp'+'-agent'; \$p2='fake-opencode'+'-tui'; \$p3='dist'+'\\index.js';",
+    // ★ .NET regex rejects `\i` ("unrecognized escape sequence"), so concatenating the pattern as
+    // text left `-match` THROWING — stdout empty, and the check printed a green line while a real
+    // bridge was alive after both Windows runs. Escape the path with the engine's own helper.
+    "\$p1='fake-acp'+'-agent'; \$p2='fake-opencode'+'-tui'; \$p3=[regex]::Escape('dist' + [IO.Path]::DirectorySeparatorChar + 'index.js');",
     "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'node.exe' -and \$_.CommandLine -match (\$p1+'|'+\$p2+'|'+\$p3) } | ForEach-Object { \"\$([char]36)(\$_.ProcessId) \$($_.CommandLine)\" }",
   ].join(' ');
   const strayPids = () => {

@@ -985,7 +985,18 @@ describe('out-of-turn wakeups', () => {
 
       await stream.until((types) => types.includes('session.execution.interrupted'), 4_000);
       expect(stream.events.some((e) => e.type === 'session.execution.interrupted')).toBe(true);
-      const active = (await (await fetch(`${url}/api/session/active`)).json()) as { data: Record<string, unknown> };
+      // ★ Poll rather than read once: the interrupted event reaches SSE a moment before the bridge
+      // clears its `active` entry, and on a loaded Windows VM the one-shot read saw `running`
+      // (1 failure in 785, green in isolation three times). The assertion is still "the interrupt
+      // cleared it", only with a deadline.
+      let active: { data: Record<string, unknown> } = { data: {} };
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        active = (await (await fetch(`${url}/api/session/active`)).json()) as {
+          data: Record<string, unknown>;
+        };
+        if (Object.keys(active.data).length === 0) break;
+        await new Promise((done) => setTimeout(done, 125));
+      }
       expect(active.data).toEqual({});
     } finally {
       stream.close();
