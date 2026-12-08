@@ -360,14 +360,20 @@ export function killTree(proc) {
 }
 
 /**
- * The bridge in server-only mode (`--no-tui --bridge-port`, the spelling this client has), with
+ * The bridge in server-only mode (`serve --port <n>`, the spelling this client has), with
  * stdout+stderr captured: in server-only mode the `[http]` lines are the other oracle ("did the
  * TUI really send the interrupt / the permission reply / a `/message` read?").
  */
 export function startBridge({ work, port, env, tag = 'bridge' }) {
   const proc = spawn(
     process.execPath,
-    [ENTRY, '--no-tui', '--bridge-port', String(port), work, '--', process.execPath, AGENT],
+    // ★ `serve`, not the removed `--no-tui --bridge-port`: those flags went away with the CLI
+    // alignment (`serve` replaced them), and these four Windows PTY modes kept the old spelling —
+    // so once `node-pty` was installed they failed with
+    //     `--no-tui` is gone: `serve` replaced it
+    // at the very first line. Measured on the VM: permission/cancel/restore-tab were 0 passed,
+    // 1 failed ("the bridge never came up") and had been unable to run at all since the rename.
+    [ENTRY, 'serve', '--port', String(port), work, '--', process.execPath, AGENT],
     {
       cwd: ROOT,
       env: { ...process.env, OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'), ...env },

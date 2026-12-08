@@ -193,42 +193,52 @@ must('e2e: commands (service/pair surface, refusals, dead registrations)', 'node
 // script resolves `@opencode/cli/bin/opencode.exe` itself since 2026-12-02, and the harness exports
 // that image as `OPENCODE_BIN` on Windows.
 
-if (process.env.VERIFY_SKIP_TODO === '1') {
-  process.stdout.write('\n! e2e: todo SKIPPED (VERIFY_SKIP_TODO=1)\n');
-} else {
-  // ★ node-pty needs a CONSOLE, and a non-interactive SSH session has none: the helper dies with
-  // `AttachConsole failed` before the TUI starts. That is the transport's limit, not the product's,
-  // so the run says so and skips the step instead of failing it — the same honesty
-  // `VERIFY_SKIP_TUI=1` follows on the bash side, and the reason this step is worth running from a
-  // console on the VM.
-  step('e2e: todo (a real TUI through node-pty; asserts the v2.1 todo sidebar)');
-  // ★ A TIMEOUT, because the console-less failure is not always the tidy `AttachConsole failed`
-  // this branch knows how to read: measured on the VM over SSH, node-pty instead sat there for
-  // twenty minutes with the step producing no output at all. A gate that hangs is worse than one
-  // that skips and says why, so the step gets a ceiling of its own.
-  const todo = spawnSync('node', [join('scripts', 'e2e-todo-windows.mjs')], {
+// ★ The PTY-driven modes. Windows has no tmux, so these four drive a REAL TUI through node-pty
+// (`scripts/lib/windows-pty.mjs`) and assert on the captured screen — the same four gestures the
+// bash gate covers with `MODE=`. They share one vocabulary this gate has to classify:
+//
+//   0        passed
+//   2        `node-pty` is not installed (a native addon this project deliberately does not
+//            depend on) → SKIP with the command to add it
+//   killed   no console (SSH, or this gate's own pipes): node-pty dies with `AttachConsole failed`
+//            before the TUI starts → SKIP with the reason
+//   other    a real failure
+//
+// ★ Why a timeout: over SSH the console-less failure is not always the tidy error — measured
+// earlier, node-pty instead sat for twenty minutes with no output, and a gate that hangs is worse
+// than one that skips and says why.
+function ptyMode(title, script, env = {}) {
+  step(title);
+  const result = spawnSync('node', [join('scripts', script)], {
     cwd: REPO,
     encoding: 'utf8',
-    env: process.env,
+    env: { ...process.env, ...env },
     timeout: Number(process.env.OPENCODE_TODO_TIMEOUT_MS ?? 240_000),
   });
-  const output = `${todo.stdout ?? ''}${todo.stderr ?? ''}`;
-  if (todo.status === 0) {
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
+  if (result.status === 0) {
     process.stdout.write(output);
-    process.stdout.write('  ✓ todo mode passed\n');
-  } else if (todo.status === 2) {
-    // Exit 2 is the script's own "node-pty is not installed" — a native addon this project does
-    // not depend on, needed by this mode alone. The step is skipped with the command to add it.
+    process.stdout.write(`  ✓ ${script} passed\n`);
+  } else if (result.status === 2) {
     process.stdout.write(output);
     process.stdout.write('  ! skipped: node-pty is not installed in this checkout\n');
-  } else if (/AttachConsole failed/.test(output) || todo.signal === 'SIGTERM') {
+  } else if (/AttachConsole failed/.test(output) || result.signal === 'SIGTERM') {
     process.stdout.write(output);
     process.stdout.write('  ! skipped: this session has no console (run the gate from a console on\n');
     process.stdout.write('  ! the VM to cover it) — node-pty cannot attach a ConPTY over SSH\n');
   } else {
     process.stdout.write(output);
-    fail('e2e: todo');
+    fail(`e2e: ${script}`);
   }
+}
+
+if (process.env.VERIFY_SKIP_TODO === '1') {
+  process.stdout.write('\n! the PTY-driven modes SKIPPED (VERIFY_SKIP_TODO=1)\n');
+} else {
+  ptyMode('e2e: todo (a real TUI through node-pty; asserts the v2.1 todo sidebar)', 'e2e-todo-windows.mjs');
+  ptyMode('e2e: permission (the permission footer, answered and proven by the option id on screen)', 'e2e-permission-windows.mjs');
+  ptyMode('e2e: cancel (Escape twice reaches the bridge as an interrupt that settles the turn)', 'e2e-cancel-windows.mjs');
+  ptyMode('e2e: restore-tab (restart the bridge, reopen the session from the TUI list, replay it)', 'e2e-restore-tab-windows.mjs');
 }
 
 process.stdout.write(
