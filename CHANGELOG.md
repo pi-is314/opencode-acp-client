@@ -49,6 +49,19 @@ transcript and its tool calls, per-child interrupt and Back-to-parent all work.
 it) and `GET /api/vcs/{status,diff,branch,base}` plus `POST /api/vcs/init` (real `git` data for the
 git panel). Both are groundwork for the next version; see the experimental note below.
 
+#### `service get | set | unset`, aligned with opencode v2.4.6
+
+The configuration half of the `service` command now behaves like upstream's: `service get` prints
+pretty JSON **without the password** (the remote route is redacted to `{}`), `get remote` answers
+`true`/`false`, `get env NAME` prints one variable, `set env KEY VALUE` takes the three positionals
+upstream takes (`--env-value` remains an alias), `cors` only accepts http(s) origins, and `set` /
+`unset` **stop the running service** before writing so the next start uses the value — a changed
+`port` used to be written while the old service kept serving the old one. The password in
+`service-config.json` is now the one the service itself uses, so `pair`, `get password` and the
+bridges cannot disagree. Registered differences: `disabled` is refused (no auto-start switch),
+`ports` pins several agents, `port` is the default **agent** port, and `remote` stores a per-agent
+salt.
+
 #### Verification you can read
 
 The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **25 modes**

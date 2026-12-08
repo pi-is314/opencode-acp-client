@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { inferServerUrl, parseArgs, parseServerUrl } from '../src/index.js';
+import { inferServerUrl, parseArgs, parseServerUrl, parseServiceConfigInvocation } from '../src/index.js';
 
 describe('service: start | stop | status | restart', () => {
   for (const action of ['start', 'stop', 'status', 'restart'] as const) {
@@ -124,5 +124,39 @@ describe('the server URL rules (mirrored from opencode v2.4.6)', () => {
   it('`pair --url` uses that rule, so a printed link cannot carry credentials', () => {
     expect(parseArgs(['pair', '--url', 'https://bridge.example/']).pairUrl).toBe('https://bridge.example');
     expect(() => parseArgs(['pair', '--url', 'https://user:pass@bridge.example'])).toThrow(/--url https:\/\/user:pass/);
+  });
+});
+
+describe('service get | set | unset (upstream v2.4.6 forms)', () => {
+  it('accepts `get env NAME`, and refuses a second word on any other key', () => {
+    expect(parseServiceConfigInvocation(['service', 'get', 'env', 'FOO'])).toEqual({
+      action: 'get',
+      key: 'env',
+      name: 'FOO',
+    });
+    expect(() => parseServiceConfigInvocation(['service', 'get', 'port', '1'])).toThrow(
+      /Usage: .*service get port/,
+    );
+  });
+
+  it('takes `set env KEY VALUE` positionally, and keeps --env-value as an alias', () => {
+    const positional = parseServiceConfigInvocation(['service', 'set', 'env', 'FOO', 'bar']);
+    expect(positional).toMatchObject({ action: 'set', key: 'env', name: 'FOO', envValue: 'bar' });
+    const flagged = parseServiceConfigInvocation(['service', 'set', 'env', 'FOO', '--env-value', 'bar']);
+    expect(flagged).toMatchObject({ action: 'set', key: 'env', name: 'FOO', envValue: 'bar' });
+    expect(() => parseServiceConfigInvocation(['service', 'set', 'env', 'FOO'])).toThrow(
+      /Usage: .*service set env/,
+    );
+  });
+
+  it('refuses a second word on `unset` for every key but env', () => {
+    expect(parseServiceConfigInvocation(['service', 'unset', 'env', 'FOO'])).toMatchObject({
+      action: 'unset',
+      key: 'env',
+      name: 'FOO',
+    });
+    expect(() => parseServiceConfigInvocation(['service', 'unset', 'port', '1'])).toThrow(
+      /Usage: .*service unset port/,
+    );
   });
 });

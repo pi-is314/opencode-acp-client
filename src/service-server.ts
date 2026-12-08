@@ -838,6 +838,14 @@ export async function ensureService(options: {
     }
   }
 
+  // ★ The service's password is `service-config.json`'s, and on first use it is written there —
+  // the same value `service get password` prints, `pair` hands out and the bridges check. Before
+  // this, the service generated its own random password at start while `get password` generated a
+  // *different* one on demand: the two disagreed, and a client using one could not authenticate to
+  // the other. Upstream keeps one password in the service configuration; so do we.
+  const { readServiceConfig, ensureServicePassword } = await import('./service-config.js');
+  const configuredPassword =
+    options.webPassword ?? readServiceConfig().password ?? ensureServicePassword();
   const port = await freePort();
   // ★ `serve --service`, which is opencode's own spelling for exactly this: its service
   //   configuration builds the command as `[...selfCommand(), "serve", "--service"]`
@@ -849,7 +857,7 @@ export async function ensureService(options: {
       'serve',
       '--service',
       '--service-port', String(port),
-      ...(options.webPassword ? ['--web-password', options.webPassword] : []),
+      '--web-password', configuredPassword,
       ...(options.opencodeBinary ? ['--opencode-bin', options.opencodeBinary] : []),
     ],
     { detached: true, stdio: 'ignore' },

@@ -41,6 +41,16 @@ SubagentsTab、子转录与其工具调用、按子会话中断、返回父级�
 `GET /api/vcs/{status,diff,branch,base}` 与 `POST /api/vcs/init`（git 面板的真实数据）。两者都是下一版的
 地基；见下面的实验性说明。
 
+#### `service get | set | unset` 与 opencode v2.4.6 对齐
+
+`service` 的配置半边现在与上游一致：`service get` 输出**去掉 password** 的漂亮 JSON（remote 路由脱敏为
+`{}`），`get remote` 输出 `true`/`false`，`get env NAME` 输出单个变量，`set env KEY VALUE` 用上游的三个
+位置参数（`--env-value` 保留为别名），`cors` 只接受 http(s) origin，`set` / `unset` 会**先停掉运行中的
+service** 再写配置，下次启动生效 —— 以前改 `port` 只是写文件，旧服务仍在旧端口上跑。`service-config.json`
+里的 password 现在就是 service 自己用的那一个，`pair`、`get password` 与各 agent 桥不会再互相矛盾。登记差异：
+`disabled` 带原因拒绝（没有"不自动启动"开关）、`ports` 可钉多个 agent 的端口、`port` 指**agent** 默认端口、
+`remote` 存每个 agent 的 salt。
+
 #### 可复核的验证
 
 单测 **785 / 60 文件 / 0 skipped**；真实 TUI **25 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、

@@ -76,7 +76,7 @@ opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来
 | `upgrade` / `update` | ✅ | 对齐 | — |
 | `serve` | ✅ | 对齐 | 含 `--service`，opencode 就是这样起自己的后台 server 的 |
 | `service start` / `restart` / `status` / `stop` | ✅ | 对齐 | `restart` 就是 stop 再 start |
-| `service get` / `set` / `unset` | ❌ 拒绝 | 不实现 | 它们读写的是 **opencode 的** service 配置，这里没有对应物 |
+| `service get` / `set` / `unset` | ✅ | 对齐（三处登记扩展）| 形式与输出对齐上游 v2.4.6：`get` 无 key 输出**去掉 password**、`remote` 脱敏为 `{}` 的 JSON；`get remote` 输出 `true`/`false`；`get env NAME` 输出该变量；`set env KEY VALUE` 三个位置参数（`--env-value` 保留为别名）；`cors` 只接受 http(s) origin；**`set`/`unset` 会先停掉运行中的 service**，下次启动生效。有意差异：`disabled` 带原因拒绝（本产品没有"不自动启动"开关）；`ports` 是额外键（`agent=port,…`，可钉多个 agent 的端口）；`port` 指**agent 桥的默认端口**（service 控制端口保持 loopback、每次启动分配）；`remote` 存每个 agent 的 `{salt}`，不是上游的单一 `{route}`。`remote true` 同样会停服务。 |
 | `session list` | ✅ | 对齐 | — |
 | `session delete` / `export` / `import` | ❌ 拒绝 | 不实现 | 它们管理的是 **opencode 的**会话存储，不是 agent 的 |
 | `pair` | ✅ | 对齐 | 每个 agent 打印一个链接，因为我们服务多个 |

@@ -55,6 +55,17 @@ describe('the service configuration', () => {
     expect(() => setServiceConfig('env', 'FOO', { env: e })).toThrow(/--env-value/);
     expect(readServiceConfig(e)).toEqual({});
   });
+
+  it('accepts only http(s) origins for cors, as upstream does', () => {
+    const e = env();
+    // A CORS match compares ORIGINS: a path, a trailing slash or another scheme never matches what
+    // a browser sends, so storing one would be a setting that cannot work.
+    for (const bad of ['not-a-url', 'https://a.test/', 'https://a.test/path', 'ftp://a.test', 'a.test']) {
+      expect(() => setServiceConfig('cors', bad, { env: e }), bad).toThrow(/HTTP\(S\) origins/);
+    }
+    setServiceConfig('cors', 'https://a.test, http://b.test:8080', { env: e });
+    expect(readServiceConfig(e).cors).toEqual(['https://a.test', 'http://b.test:8080']);
+  });
 });
 
 describe('reading and removing settings', () => {
@@ -63,11 +74,28 @@ describe('reading and removing settings', () => {
     setServiceConfig('hostname', '0.0.0.0', { env: e });
     setServiceConfig('port', '4123', { env: e });
     setServiceConfig('env', 'FOO', { envValue: 'bar', env: e });
+    setServiceConfig('password', 'secret', { env: e });
+    setServiceConfig('cors', 'https://a.test', { env: e });
     const config = readServiceConfig(e);
+
+    // Upstream's shapes, key by key (v2.4.6 `ServiceConfig.get`).
     expect(formatServiceConfig(config, 'port')).toBe('4123');
-    expect(formatServiceConfig(config, 'env')).toBe('FOO=bar');
-    expect(formatServiceConfig(config, 'password')).toBe('');
-    expect(formatServiceConfig(config)).toBe('hostname=0.0.0.0\nport=4123\nenv FOO=bar');
+    expect(formatServiceConfig(config, 'hostname')).toBe('0.0.0.0');
+    expect(formatServiceConfig(config, 'password')).toBe('secret');
+    expect(formatServiceConfig(config, 'disabled')).toBe('false');
+    expect(formatServiceConfig(config, 'remote')).toBe('false');
+    expect(formatServiceConfig(config, 'env')).toBe(JSON.stringify({ FOO: 'bar' }, null, 2));
+    expect(formatServiceConfig(config, 'env', 'FOO')).toBe('bar');
+    expect(formatServiceConfig(config, 'env', 'MISSING')).toBe('');
+    expect(formatServiceConfig(config, 'cors')).toBe(JSON.stringify(['https://a.test'], null, 2));
+
+    // No key: pretty JSON, **without the password** — and the routes redacted to `{}`.
+    const all = JSON.parse(formatServiceConfig(config)) as Record<string, unknown>;
+    expect(all).not.toHaveProperty('password');
+    expect(all.port).toBe(4123);
+    expect(all.env).toEqual({ FOO: 'bar' });
+    const withRemote = formatServiceConfig({ ...config, remote: { salt: 's', route: 'r' } });
+    expect(JSON.parse(withRemote).remote).toEqual({});
   });
 
   it('unsets one variable, then the whole key, then removes the file', () => {

@@ -1322,6 +1322,7 @@ export function printHelp(): void {
         ['session list', 'History: conversations this tool remembers, newest first'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['service <a>', 'start | restart | stop | status the background server'],
+        ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
         ['pair', 'Print the service password and a tokenised link for each running agent'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
@@ -2136,8 +2137,10 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   }
   // status
   if (!running) {
+    // ★ Upstream prints `stopped` and exits **0** (`service/status.ts`: `found?.url ?? "stopped"`).
+    // Ours used to exit 1 like `systemctl is-active`, which is a different contract: a script that
+    // asks "what is the URL?" must not treat "stopped" as a command failure.
     process.stdout.write('stopped\n');
-    process.exitCode = 1;
     return;
   }
   // ★ The first line is opencode's, byte for byte, and nothing is added to it: a script that runs
@@ -2899,7 +2902,7 @@ async function probeExistingBridge(url: string): Promise<{ version?: string }> {
  * exactly where a lexing bug hides a whole branch (this repo has been bitten twice). A recogniser
  * that only fires on `service get|set|unset` cannot affect any launch path.
  */
-interface ServiceConfigInvocation {
+export interface ServiceConfigInvocation {
   action: 'get' | 'set' | 'unset';
   key?: string;
   value?: string;
@@ -2907,7 +2910,7 @@ interface ServiceConfigInvocation {
   envValue?: string;
 }
 
-function parseServiceConfigInvocation(argv: readonly string[]): ServiceConfigInvocation | undefined {
+export function parseServiceConfigInvocation(argv: readonly string[]): ServiceConfigInvocation | undefined {
   if (argv[0] !== 'service') return undefined;
   const action = argv[1];
   if (action !== 'get' && action !== 'set' && action !== 'unset') return undefined;
@@ -2927,25 +2930,61 @@ function parseServiceConfigInvocation(argv: readonly string[]): ServiceConfigInv
     words.push(word);
   }
   if (action === 'get') {
-    if (words.length > 1) throw new Error('`service get` takes at most one setting name');
-    return { action, ...(words[0] ? { key: words[0] } : {}) };
+    // `service get env NAME` is upstream's form — only `env` takes a second word.
+    if (words.length > 1 && words[0] !== 'env') {
+      throw new Error(`Usage: oc-acp-client service get ${words[0]}`);
+    }
+    return { action, ...(words[0] ? { key: words[0] } : {}), ...(words[1] ? { name: words[1] } : {}) };
   }
   if (action === 'set') {
     if (words.length === 0) throw new Error('`service set` needs a setting name');
-    // `env` is opencode's two-part form: the first word is the KEY, the second its name, and the
-    // value travels in --env-value.
-    if (words[0] === 'env') return { action, key: 'env', name: words[1], value: words[1], ...(envValue !== undefined ? { envValue } : {}) };
+    if (words[0] === 'env') {
+      // ★ Upstream's form is three positionals: `service set env <key> <value>`. `--env-value` is
+      // kept as an alias because this CLI accepted it before the alignment; the positional form
+      // is what `opencode` users type and what the help now shows.
+      const name = words[1];
+      const value = words[2] ?? envValue;
+      if (name === undefined || value === undefined) {
+        throw new Error('Usage: oc-acp-client service set env <key> <value>');
+      }
+      return { action, key: 'env', name, value: name, envValue: value };
+    }
     if (words.length < 2) throw new Error(`\`service set ${words[0]}\` needs a value`);
     return { action, key: words[0], value: words.slice(1).join(' ') };
   }
   if (words.length === 0) throw new Error('`service unset` needs a setting name');
+  // `unset env NAME` removes one variable; every other key takes no second word.
+  if (words.length > 1 && words[0] !== 'env') {
+    throw new Error(`Usage: oc-acp-client service unset ${words[0]}`);
+  }
   return { action, key: words[0], ...(words[1] ? { name: words[1] } : {}) };
 }
 
 async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Promise<void> {
-  const { readServiceConfig, setServiceConfig, unsetServiceConfig, formatServiceConfig } = await import(
-    './service-config.js'
-  );
+  const {
+    readServiceConfig,
+    setServiceConfig,
+    unsetServiceConfig,
+    formatServiceConfig,
+    ensureServicePassword,
+  } = await import('./service-config.js');
+
+  /**
+   * Stop the running service before a setting changes — upstream does exactly this (`Service.stop`
+   * before every `write` in `service-config.ts`), because the service reads its configuration at
+   * start: without the stop, `service set port 49374` would write the file and leave the old service
+   * on the old port, and the next `service start` would return the running one. A hint goes to
+   * stderr; stdout stays what the command promises.
+   */
+  const stopForSetting = async (): Promise<void> => {
+    const { findService } = await import('./service.js');
+    const running = findService();
+    if (!running) return;
+    const { stopService } = await import('./service-server.js');
+    await stopService(running.record, 'a setting changed');
+    process.stderr.write('  the running service was stopped; the new setting applies on the next start\n');
+  };
+
   if (invocation.action === 'set') {
     if (invocation.key === 'remote') {
       const { ensureTunnel, newSalt } = await import('./remote.js');
@@ -2962,14 +3001,18 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
       }
       process.stderr.write('  setting up remote access; this can take a minute...\n');
       const hostname = await ensureTunnel((stage) => process.stderr.write(`  ${stage}\n`));
+      // Upstream stops the service before writing `remote`; the tunnel is attached when the next
+      // service starts, so an already-running one would sit there without it.
+      await stopForSetting();
       const { patchServiceConfig } = await import('./service-config.js');
       const existing = read().remote;
       const salt = (typeof existing === 'object' && existing?.salt) || newSalt();
       patchServiceConfig({ remote: { salt } });
       process.stdout.write(`  ${hostname}\n`);
-      process.stderr.write('  restart the service to attach it: `oc-acp-client service restart`\n');
+      process.stderr.write('  the tunnel attaches on the next start: `oc-acp-client service start`\n');
       return;
     }
+    await stopForSetting();
     if (invocation.key === 'env') {
       // The variable NAME is the second word; `value` holds it from the recogniser above.
       setServiceConfig('env', invocation.name, {
@@ -2978,14 +3021,20 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
     } else {
       setServiceConfig(invocation.key!, invocation.value);
     }
-    // opencode prints nothing on success; a changed setting restarts the service on next start.
+    // opencode prints nothing on success; the service was stopped above, so the next start uses it.
     return;
   }
   if (invocation.action === 'unset') {
+    await stopForSetting();
     unsetServiceConfig(invocation.key!, invocation.name);
     return;
   }
-  const printed = formatServiceConfig(readServiceConfig(), invocation.key);
+  if (invocation.key === 'password') {
+    // `service get password` returns (and on first use, generates) the password, as upstream does.
+    process.stdout.write(`${ensureServicePassword()}\n`);
+    return;
+  }
+  const printed = formatServiceConfig(readServiceConfig(), invocation.key, invocation.name);
   if (printed.length > 0) process.stdout.write(`${printed}\n`);
 }
 

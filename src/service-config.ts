@@ -19,6 +19,7 @@
  *   - The service's own control port (the one `service start` prints) stays loopback: it is the
  *     supervisor's, not a client surface.
  */
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -114,12 +115,34 @@ function coerce(key: ServiceConfigKey, value: string): unknown {
       }
       return ports;
     }
-    case 'cors':
-      // opencode stores a list; a comma-separated word is the shell's way of writing one.
-      return value
+    case 'cors': {
+      // opencode stores a list; a comma-separated word is the shell's way of writing one. Each entry
+      // must be an origin — http(s), no path, no trailing slash — because a CORS match compares
+      // origins, and `https://x/` or `https://x/a` would never match what a browser sends.
+      const cors = value
         .split(',')
         .map((entry) => entry.trim())
         .filter(Boolean);
+      for (const origin of cors) {
+        let url: URL | undefined;
+        try {
+          url = new URL(origin);
+        } catch {
+          url = undefined;
+        }
+        if (
+          !url ||
+          (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+          url.origin !== origin
+        ) {
+          fail(
+            `CORS must be a comma-separated list of HTTP(S) origins without paths or trailing ` +
+              `slashes, not "${origin}"`,
+          );
+        }
+      }
+      return cors;
+    }
     case 'hostname':
     case 'password':
       return value;
@@ -204,35 +227,71 @@ export function unsetServiceConfig(key: string, name?: string, env: NodeJS.Proce
   return config;
 }
 
-/** What `service get [key]` prints: the value opencode prints, one per line. */
-export function formatServiceConfig(config: ServiceConfigInfo, key?: string): string {
+/**
+ * A password, generated on first read — opencode's `service get password` does the same.
+ *
+ * The password is what `pair` hands out and what the bridge checks; generating it lazily means a
+ * user can ask for it before the service has ever run, and the value they copy is the one the next
+ * start will use.
+ */
+export function ensureServicePassword(env: NodeJS.ProcessEnv = process.env): string {
+  const config = readServiceConfig(env);
+  if (config.password) return config.password;
+  const password = randomBytes(16).toString('hex');
+  writeServiceConfig({ ...config, password }, env);
+  return password;
+}
+
+/**
+ * What `service get [key] [name]` prints, following opencode v2.4.6's `ServiceConfig.get`:
+ *
+ *   no key    → pretty JSON of the configuration **without the password**, `remote` shown as `{}`
+ *               (the route is the unguessable half of the URL; the password is not printed at all)
+ *   disabled  → `false` when unset
+ *   remote    → `true` / `false`
+ *   hostname  → "" when unset
+ *   port      → "" when unset
+ *   cors      → pretty JSON
+ *   env       → pretty JSON, or the one variable when a name is given
+ *
+ * `password` is handled by the caller with `ensureServicePassword`, so this stays a pure formatter.
+ */
+export function formatServiceConfig(config: ServiceConfigInfo, key?: string, name?: string): string {
   if (key !== undefined) {
     if (!SERVICE_CONFIG_KEYS.includes(key as ServiceConfigKey)) {
       fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
     }
     const value = (config as Record<string, unknown>)[key];
-    if (value === undefined) return '';
-    if (key === 'ports' && value && typeof value === 'object') {
-      return Object.entries(value as Record<string, number>)
-        .map(([name, port]) => `${name}=${port}`)
-        .join(',');
+    switch (key) {
+      case 'disabled':
+        return String(config.disabled ?? false);
+      case 'remote':
+        return String(value !== undefined);
+      case 'hostname':
+        return config.hostname ?? '';
+      case 'port':
+        return config.port === undefined ? '' : String(config.port);
+      case 'password':
+        return config.password ?? '';
+      case 'cors':
+        return JSON.stringify(config.cors ?? [], null, 2);
+      case 'env': {
+        const env = config.env ?? {};
+        return name === undefined ? JSON.stringify(env, null, 2) : (env[name] ?? '');
+      }
+      case 'ports':
+        // Our extension: pinned ports per agent. `name=port,…` is the same spelling `set` takes.
+        if (value && typeof value === 'object') {
+          return Object.entries(value as Record<string, number>)
+            .map(([agent, port]) => `${agent}=${port}`)
+            .join(',');
+        }
+        return '';
+      default:
+        return value === undefined ? '' : String(value);
     }
-    if (key === 'env' && value && typeof value === 'object') {
-      return Object.entries(value as Record<string, string>)
-        .map(([name, v]) => `${name}=${v}`)
-        .join('\n');
-    }
-    return Array.isArray(value) ? value.join(',') : String(value);
   }
-  const lines: string[] = [];
-  for (const setting of SERVICE_CONFIG_KEYS) {
-    const value = (config as Record<string, unknown>)[setting];
-    if (value === undefined) continue;
-    if (setting === 'env' && value && typeof value === 'object') {
-      for (const [name, v] of Object.entries(value as Record<string, string>)) lines.push(`env ${name}=${v}`);
-      continue;
-    }
-    lines.push(`${setting}=${Array.isArray(value) ? value.join(',') : String(value)}`);
-  }
-  return lines.join('\n');
+  // No key: the safe copy, exactly as upstream builds it.
+  const { password: _password, ...safe } = config;
+  return JSON.stringify(safe.remote === undefined ? safe : { ...safe, remote: {} }, null, 2);
 }

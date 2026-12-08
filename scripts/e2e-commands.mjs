@@ -146,6 +146,96 @@ try {
   const pairUrl = run(['pair', '--url', 'https://bridge.example']);
   check('`pair --url <base>` is accepted (links built against your own address)', pairUrl.code === 0, pairUrl.text.trim());
 
+  // ── service get | set | unset, upstream's forms ──────────────────────────
+  const all = run(['service', 'get']);
+  let allJson = {};
+  try {
+    allJson = JSON.parse(all.stdout || '{}');
+  } catch {
+    /* reported below */
+  }
+  check(
+    '`service get` prints JSON without the password (upstream redacts it)',
+    all.code === 0 && typeof allJson === 'object' && !('password' in allJson),
+    all.text.trim(),
+  );
+  const remoteGet = run(['service', 'get', 'remote']);
+  check('`service get remote` answers true/false', remoteGet.code === 0 && /^(true|false)$/.test(remoteGet.text.trim()), remoteGet.text.trim());
+  const passwordGet = run(['service', 'get', 'password']);
+  check(
+    '`service get password` returns the password the service really uses',
+    passwordGet.code === 0 && Boolean(record) && passwordGet.text.trim() === record.password,
+    passwordGet.text.trim(),
+  );
+
+  // `set env KEY VALUE` is three positionals upstream; `--env-value` remains an alias.
+  const envSet = run(['service', 'set', 'env', 'OAC_E2E_KEY', 'value-1']);
+  const envGet = run(['service', 'get', 'env', 'OAC_E2E_KEY']);
+  check(
+    '`service set env KEY VALUE` writes the variable and `get env KEY` reads it back',
+    envSet.code === 0 && envGet.code === 0 && envGet.text.trim() === 'value-1',
+    `set=${envSet.code} get=${envGet.text.trim()}`,
+  );
+  const envAlias = run(['service', 'set', 'env', 'OAC_E2E_KEY', '--env-value', 'value-2']);
+  const envGet2 = run(['service', 'get', 'env', 'OAC_E2E_KEY']);
+  check(
+    '`--env-value` still works as the alias',
+    envAlias.code === 0 && envGet2.text.trim() === 'value-2',
+    envGet2.text.trim(),
+  );
+
+  const badCors = run(['service', 'set', 'cors', 'not-a-url']);
+  check(
+    '`service set cors` refuses a value that is not an http(s) origin',
+    badCors.code !== 0 && /HTTP\(S\) origins/.test(badCors.text),
+    badCors.text.trim(),
+  );
+  const goodCors = run(['service', 'set', 'cors', 'https://example.test']);
+  const corsGet = run(['service', 'get', 'cors']);
+  check(
+    'a real origin is stored and printed as upstream prints it (JSON list)',
+    goodCors.code === 0 && JSON.parse(corsGet.stdout || '[]')[0] === 'https://example.test',
+    corsGet.text.trim(),
+  );
+
+  // ★ A setting change stops the running service, exactly as upstream's `Service.stop` before every
+  // write: otherwise the new port is written and the old service keeps serving the old one.
+  const portBefore = run(['service', 'get', 'port']);
+  const setPort = run(['service', 'set', 'port', '51234']);
+  const stillRegistered = existsSync(servicePath());
+  check(
+    '`service set port` stops the running service (the setting applies on the next start)',
+    setPort.code === 0 && !stillRegistered && portBefore.text.trim() !== '51234',
+    `registered=${stillRegistered}`,
+  );
+  const restarted = run(['service', 'start']);
+  const portNow = run(['service', 'get', 'port']);
+  // ★ `port` in this product is the AGENT bridge's default port, not the service's control port
+  // (registered delta: the control port stays loopback and is allocated per start). Prove it where
+  // it applies — attach an agent and read the bridge URL from the registration.
+  const attach = spawnSync(
+    process.execPath,
+    [ENTRY, '--', process.execPath, join(ROOT, 'tests', 'fake-acp-agent.mjs')],
+    {
+      encoding: 'utf8',
+      timeout: 60_000,
+      cwd: WORK,
+      env: { ...process.env, OPENCODE_BIN: join(ROOT, 'tests', 'fake-opencode-tui.mjs'), FAKE_TUI_EXIT: '0' },
+    },
+  );
+  const attachedPorts = Object.values(serviceRecord()?.agents ?? {}).map((url) => {
+    try {
+      return Number(new URL(url).port);
+    } catch {
+      return 0;
+    }
+  });
+  check(
+    'the configured `port` is the agent port the restarted service binds',
+    restarted.code === 0 && portNow.text.trim() === '51234' && attachedPorts.includes(51234),
+    `attach=${attach.status} ports=${attachedPorts.join(',')} config=${portNow.text.trim()}`,
+  );
+
   // ── a dead registration is cleaned, not trusted ─────────────────────────
   const stopped = run(['service', 'stop']);
   check('`service stop` removes the registration', stopped.code === 0 && !existsSync(servicePath()), stopped.text.trim());
@@ -167,8 +257,8 @@ try {
   // answer for a service that is not running, and the dead record must be gone afterwards (an old
   // registration that is trusted once is how `pair` prints a password nobody listens to).
   check(
-    '`service status` cleans a dead registration and reports stopped with a non-zero exit',
-    staleStatus.code !== 0 &&
+    '`service status` cleans a dead registration and reports stopped, exiting 0 like upstream',
+    staleStatus.code === 0 &&
       /stopped/.test(staleStatus.text) &&
       !existsSync(servicePath()) &&
       !/http:\/\/127\.0\.0\.1:1/.test(staleStatus.text),
