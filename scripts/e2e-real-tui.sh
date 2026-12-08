@@ -519,7 +519,16 @@ cleanup() {
   if [ "$FAILED" = "0" ] && [ "$KEEP" = "0" ]; then
     rm -rf "$WORK"
   else
-    echo "  (kept for post-mortem: $WORK — pane1-live.txt, pane2-reload.txt, bridge.log)"
+    # ★ List what is ACTUALLY there. The old line named `pane1-live.txt, pane2-reload.txt` — files
+    # only the default history mode writes — so on most failures it pointed at files that did not
+    # exist and hid the ones that did (measured on Linux: a kept post-mortem dir with `bridge.log`,
+    # `sessions.json` and the XDG roots, and no pane1/pane2; the panes live in $ARTIFACTS_DIR).
+    local kept
+    kept="$(ls -1 "$WORK" 2>/dev/null | tr '\n' ' ')"
+    echo "  (kept for post-mortem: $WORK — ${kept:-empty})"
+    if [ -d "$ARTIFACTS_DIR" ]; then
+      echo "  (panes/artifacts: $ARTIFACTS_DIR — $(ls -1 "$ARTIFACTS_DIR" 2>/dev/null | wc -l | tr -d ' ') file(s))"
+    fi
   fi
 }
 trap cleanup EXIT
