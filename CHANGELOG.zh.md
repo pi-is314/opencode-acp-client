@@ -43,10 +43,16 @@ SubagentsTab、子转录与其工具调用、按子会话中断、返回父级�
 
 #### 可复核的验证
 
-单测 **764 / 59 文件 / 0 skipped**；真实 TUI **23 个模式**（屏幕级，opencode v2.4.1），含 `delete`、
-`cancel`、`subagent`、`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`；service 步骤 **17 项**
-（一个进程里两个 agent 两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；
-web UI 用 headless Chrome 跑 **17 项**。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。
+单测 **785 / 60 文件 / 0 skipped**；真实 TUI **23 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
+`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`；service 步骤 **17 项**（一个进程里两个 agent
+两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；web UI 用 headless
+Chrome 跑 **17 项**；命令面单独一步 **21 项**（`service start|stop|status|restart` 幂等、`pair`、各类拒绝、
+死注册恢复）。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。
+
+门控在**三个平台**都是绿的 —— macOS（顺序跑两次）、Debian 12、Windows 11；另外在 macOS 上**对
+opencode v2.4.6**也跑通了完整门控（`pnpm verify:version 2.4.6`：同样 785 个单测、23 个 TUI 模式全部在
+2.4.6 自己的屏幕上通过，含 `/usage`）。Windows 跑 14 步：上面除 tmux 专属外的步骤，加 `protocol`、
+四个 PTY 模式（`todo`、`permission`、`cancel`、`restore-tab`），以及"本次运行没有留下任何桥/agent/假 TUI"。
 
 ### 验证矩阵新增两个真实 agent
 

@@ -51,12 +51,19 @@ git panel). Both are groundwork for the next version; see the experimental note 
 
 #### Verification you can read
 
-The unit suite is **764 tests / 59 files / 0 skipped**; the real-TUI step drives **23 modes**
-(screen-level, opencode v2.4.1) including `delete`, `cancel`, `subagent`, `restore-tab`,
-`restore-turn`, `cd`, `epilogue` and `patrol`; the service step runs **17 checks** (two agents on two
-ports in one process, a second client seeing the first's session, killing one agent's ACP child and
-proving the other still answers); the web UI is exercised in headless Chrome (**17 checks**). Spec
-conformance is 59 probes: **38 pass / 21 note / 0 fail** on this line.
+The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **23 modes**
+(screen-level) including `delete`, `cancel`, `subagent`, `restore-tab`, `restore-turn`, `cd`,
+`epilogue` and `patrol`; the service step runs **17 checks** (two agents on two ports in one process, a
+second client seeing the first's session, killing one agent's ACP child and proving the other still
+answers); the web UI is exercised in headless Chrome (**17 checks**); the command surface has its own
+step (**21 checks**: `service start|stop|status|restart` idempotency, `pair`, the refusals, a dead
+registration). Spec conformance is 59 probes: **38 pass / 21 note / 0 fail** on this line.
+
+The gate is green on **all three platforms** — macOS (twice, sequentially), Debian 12 and Windows 11 —
+and, separately, **against opencode v2.4.6** on macOS (`pnpm verify:version 2.4.6`: same 785 unit
+tests, all 23 TUI modes on 2.4.6's own screens, `/usage` included). Windows runs 14 steps: the eleven
+above minus tmux-only ones, plus `protocol`, the four PTY modes (`todo`, `permission`, `cancel`,
+`restore-tab`) and a check that no bridge, agent or fake TUI from the run is still alive.
 
 ### Two more real agents in the verification matrix
 
