@@ -335,12 +335,26 @@ export function prepareWork(prefix) {
 export function killTree(proc) {
   if (!proc || !proc.pid) return;
   if (typeof proc.exitCode === 'number') return;
-  // A node-pty handle has no `exitCode` at all. Its own `kill()` asks the ConPTY helper for the
-  // console process list and terminates the tree; calling taskkill first makes that helper's
-  // AttachConsole fail (the shell is already gone) and prints a stack trace into the gate log.
+  // ★ A node-pty handle has no `exitCode`. Its `kill()` asks the ConPTY helper for the console's
+  // process list (`conpty_console_list_agent` → `getConsoleProcessList`), and with NO console (SSH,
+  // or this gate's pipes) that helper dies with `AttachConsole failed` — the PTY's child tree is
+  // then never reaped. Measured on the VM: the three modes printed `✓ … passed` and each leaked its
+  // `serve --service` bridge; the gate's classifier cannot see it because the mode exited 0, and the
+  // orphan kept a port (and an agent) alive after the run.
+  //
+  // With a console, node-pty's own kill is the right call (it knows the tree). Without one, kill the
+  // shell's tree with taskkill and never invoke the helper.
   if (proc.exitCode === undefined) {
+    if (process.stdout.isTTY) {
+      try {
+        proc.kill();
+      } catch {
+        /* already gone */
+      }
+      return;
+    }
     try {
-      proc.kill();
+      spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
     } catch {
       /* already gone */
     }

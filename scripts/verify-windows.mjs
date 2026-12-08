@@ -241,6 +241,34 @@ if (process.env.VERIFY_SKIP_TODO === '1') {
   ptyMode('e2e: restore-tab (restart the bridge, reopen the session from the TUI list, replay it)', 'e2e-restore-tab-windows.mjs');
 }
 
+// ★ The PTY modes end by killing a ConPTY, and a teardown that cannot reach the console can leave
+// the bridge (and its agent) alive while the mode itself exits 0 — measured: after fixing
+// `killTree`, but before this check, permission/cancel/restore-tab each passed AND each leaked a
+// `serve --service` bridge. A green step must not mean a dirty machine, so the run ends by looking
+// for the processes this product would have started and failing if one survived.
+step('e2e: nothing from this run is still alive (bridges, agents, fake TUIs)');
+{
+  const listing = spawnSync(
+    'powershell',
+    [
+      '-NoProfile',
+      '-Command',
+      "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'fake-acp-agent|fake-opencode-tui|dist\\\\index\\.js' } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }",
+    ],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  const strays = (listing.stdout ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && /^\d+ /.test(line));
+  if (strays.length > 0) {
+    process.stdout.write(strays.map((line) => `  ! stray: ${line}\n`).join(''));
+    fail('e2e: stray processes after the PTY modes');
+  } else {
+    process.stdout.write('  ✓ no bridge, agent or fake TUI from this run is still alive\n');
+  }
+}
+
 process.stdout.write(
   '\n! not run here: the eleven `MODE=` real-TUI modes and the exit epilogue —\n' +
     '! both are tmux sessions with captured panes, and Windows has no tmux.\n' +
