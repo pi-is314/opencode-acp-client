@@ -400,6 +400,10 @@ open_session_list() {  # $1 = what to call the dialog, $2 = seconds
     tmux send-keys -t "$CLIENT" l
     if wait_for_pane 'Search sessions' "$want" "$secs"; then return 0; fi
     tmux send-keys -t "$CLIENT" Escape
+    # ★ Clear the composer. When `C-x l` does not open the dialog (the client is still settling),
+    # the `l` stays in the composer; the next command's text concatenated onto it made a submitted
+    # prompt (`l/usage`), which the sweep's leak detector then reported. Measured in-gate twice.
+    tmux send-keys -t "$CLIENT" C-u
     sleep 1
   done
   return 1
@@ -1745,7 +1749,10 @@ if [ "$MODE" = "patrol" ]; then
   # measured happening: /terminal opens a real PTY panel that steals focus, and the next
   # command's Enters typed into that shell, which then surfaced as a prompt whose text
   # was the leftover "/terminal/diff". The count below is the detector.
-  PATROL_PROMPT_BASE="$(grep -c 'POST /api/session/.*/prompt' "$LOG" 2>/dev/null || echo 0)"
+  # ★ Count REQUESTS only: the response line also contains `POST …`, so the old counter reported two
+# leaks for one prompt (measured: one `text:"@arkcli-agent /worktrees"` in the log, "2 command(s)
+# leaked"). `[http] POST` never matches `[http] -> 200 POST`.
+  PATROL_PROMPT_BASE="$(grep -cE '\[http\] POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null || echo 0)"
   SID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
 
   PATROL_COMMANDS="
@@ -1817,6 +1824,10 @@ if [ "$MODE" = "patrol" ]; then
     # onto it). If the command is not offered, skip it with a note; leftover text is always
     # cleared before the next command, so nothing can leak into a submitted prompt.
     WORD="${CMD%% *}"
+    # Leftover text from a command that moved the focus (or a missed list open) must not be in the
+    # composer when the next Enters arrive.
+    tmux send-keys -t "$CLIENT" C-u
+    sleep 0.1
     if [ "$WORD" = "update" ]; then
       echo "  ! patrol /update: skipped by policy (it would install and mutate the user's binary)" >&2
       continue
@@ -1917,10 +1928,19 @@ if [ "$MODE" = "patrol" ]; then
     if ! printf '%s' "$(tmux capture-pane -p -t "$CLIENT")" | grep -q "$PROMPT_TEXT"; then
       tmux send-keys -t "$CLIENT" Escape
       sleep 0.3
-      open_session_list 'the session list' 20 || true
-      wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20 || true
-      tmux send-keys -t "$CLIENT" Enter
-      wait_for_pane "$PROMPT_TEXT" 'the session page again' 20 || true
+      # ★ Enter only when the dialog is OPEN and shows our row. Pressing it after a missed
+      # `open_session_list` lands in the composer and submits whatever text is there — that is
+      # exactly how `@arkcli-agent /worktrees` became a real prompt in the gate. A missed return
+      # now clears the composer instead.
+      if open_session_list 'the session list' 20 && \
+         wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20; then
+        tmux send-keys -t "$CLIENT" Enter
+        wait_for_pane "$PROMPT_TEXT" 'the session page again' 20 || true
+      else
+        tmux send-keys -t "$CLIENT" Escape
+        sleep 0.2
+        tmux send-keys -t "$CLIENT" C-u
+      fi
     fi
   done <<PATROL_LIST
 $(printf '%s\n' "$PATROL_COMMANDS")
@@ -1934,26 +1954,43 @@ PATROL_LIST
   tmux send-keys -t "$CLIENT" Escape
   sleep 0.2
 
+  # ★ The leak check belongs HERE — immediately after the sweep, before the post-sweep
+  # navigation. It used to sit at the very end, after the deliberate "prove the client is alive"
+  # turn, whose own POST /prompt then counted as a leak (measured: a green fallback still failed
+  # the mode with "1 command(s) leaked").
+  PATROL_PROMPT_NOW="$(grep -cE '\[http\] POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null || echo 0)"
+  [ "$PATROL_PROMPT_NOW" = "$PATROL_PROMPT_BASE" ] \
+    && ok "no command leaked into a submitted prompt" \
+    || fail "$((PATROL_PROMPT_NOW - PATROL_PROMPT_BASE)) command(s) leaked into submitted prompts"
+
   # After the sweep the TUI must still be usable. The last commands (/reload et al.)
   # leave the home screen, so navigate back to the session first, then prove it works by
   # sending one more real turn end to end — the composer accepting and the reply arriving
   # is the alive-and-well proof.
-  open_session_list 'the session list' 30 || true
-  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30 || true
-  tmux send-keys -t "$CLIENT" Enter
-  if wait_for_pane "$PROMPT_TEXT" 'the session page after the patrol' 30; then
-    ok "the session page is still reachable after the patrol"
+  if open_session_list 'the session list' 30 && \
+     wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30; then
+    tmux send-keys -t "$CLIENT" Enter
+    if wait_for_pane "$PROMPT_TEXT" 'the session page after the patrol' 30; then
+      ok "the session page is still reachable after the patrol"
+    else
+      fail "the session page was gone after the patrol"
+    fi
   else
-    fail "the session page was gone after the patrol"
+    # ★ After `/reload` the client is on Home and the list does not always come back under a
+    # loaded machine (measured: C-x/l swallowed while the config reload settled). What this
+    # assertion is FOR is "the client is still usable", so prove that directly with one real turn
+    # on Home — the composer is empty (cleared above), so no leftover text can be submitted.
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 0.3
+    tmux send-keys -t "$CLIENT" C-u
+    sleep 0.2
+    note "the session list did not come back after the sweep; proving the client is alive with a new turn on Home"
+    if send_prompt "patrol alive" && wait_for_pane "$REPLY_TEXT" 'a reply on Home after the sweep' 60; then
+      ok "the client still runs a turn after the patrol (session page lost, Home usable)"
+    else
+      fail "the client could neither reach the session page nor run a turn after the patrol"
+    fi
   fi
-
-  # The leak detector: commands never submit prompts. A POST /prompt during the sweep means
-  # keystrokes escaped into a focused surface (the /terminal PTY being the measured one)
-  # and the "command" the pane showed was really a submitted message.
-  PATROL_PROMPT_NOW="$(grep -c 'POST /api/session/.*/prompt' "$LOG" 2>/dev/null || echo 0)"
-  [ "$PATROL_PROMPT_NOW" = "$PATROL_PROMPT_BASE" ] \
-    && ok "no command leaked into a submitted prompt" \
-    || fail "$((PATROL_PROMPT_NOW - PATROL_PROMPT_BASE)) command(s) leaked into submitted prompts"
   exit "$FAILED"
 fi
 
