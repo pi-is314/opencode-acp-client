@@ -43,8 +43,11 @@ SubagentsTab、子转录与其工具调用、按子会话中断、返回父级�
 
 #### 可复核的验证
 
-单测 **785 / 60 文件 / 0 skipped**；真实 TUI **23 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
-`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`；service 步骤 **17 项**（一个进程里两个 agent
+单测 **785 / 60 文件 / 0 skipped**；真实 TUI **25 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
+`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`，以及 daemon 的两条生命周期：`service-restart`
+（另一个 shell 里 `service restart`，已连接的 TUI 会重连、新桥在同一端口重新接上 agent、经 ACP 回放会话、
+之后还能继续发 prompt）和 `standalone`（`--standalone` 是 launcher 内的私有桥：没有 `service.json`、
+桥的 pid 就是 launcher 的、退出 TUI 端口即关闭，而会话仍因共享 map 能通过 service 恢复）；service 步骤 **17 项**（一个进程里两个 agent
 两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；web UI 用 headless
 Chrome 跑 **17 项**；命令面单独一步 **21 项**（`service start|stop|status|restart` 幂等、`pair`、各类拒绝、
 死注册恢复）。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。

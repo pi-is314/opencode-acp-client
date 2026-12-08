@@ -362,6 +362,13 @@ else
   add_case "todo"             "v2.1's todo list is fed by a todowrite call"
   add_case "stale-prompt"     "a stale active prompt is cancelled and retried"
   add_case "shell"            "!command renders its output in the card"
+  # ★ The daemon's two lifecycles, both measured end to end rather than argued from code:
+  # `service restart` typed in ANOTHER shell while a TUI is attached (it must reconnect, the new
+  # bridge must re-attach the agent on the same port and replay the session, and a prompt after the
+  # restart must run), and `--standalone` (a private bridge inside the launcher that dies with the
+  # TUI, leaves no service.json, and still writes the shared map so `-s` resumes later).
+  add_case "service-restart"  "a TUI attached to the daemon survives `service restart` and runs again"
+  add_case "standalone"       "--standalone is a private bridge that dies with the TUI, and its session resumes via the service"
 
   total="${#CASE_SLUGS[@]}"
   # ★ The service has its own step because nothing else in this file goes near it. Every real-TUI

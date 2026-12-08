@@ -210,6 +210,14 @@ elif [ "$MODE" = "multi-tab-resume" ]; then
   #    (must serialize single-flight instead of returning a cached 200 []).
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LIST_SESSIONS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_DELAY_SESSION_LOAD_MS=1800}"
   REPLAY_TEXT="${REPLAY_TEXT:-replayed-from-agent}"
+elif [ "$MODE" = "service-restart" ]; then
+  # The replay after the restart needs an agent that advertises `session/load`; the reply is the
+  # harness's standard one so the mode needs no private string.
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_REPLY=PONG_FROM_AGENT}"
+  REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
+elif [ "$MODE" = "standalone" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_REPLY=PONG_FROM_AGENT}"
+  REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
 else
   # The default history run uses the interleaved scenario on purpose: text before a tool and
   # text after it is the shape that once made the turn-end event overwrite the final text with
@@ -565,6 +573,134 @@ if [ "${ENTRY:-0}" = "1" ]; then
     fail "single-entry !command showed no output"
   fi
   save_pane shell-entry "$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null)"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=service-restart` — a TUI attached to the daemon, and `service restart` typed in
+# ANOTHER shell. The point is the recovery, not the restart: the client must reconnect, the
+# new bridge must re-attach the agent on the SAME port and replay the session, and a prompt
+# after the restart must run. The bridge's own comment claims "clients already on screen
+# reconnect by themselves"; this mode is what makes that a measurement.
+#
+# ★ Two prerequisites measured on the way, both real:
+#   • the session's map row must already exist (it is written when a prompt is accepted), or
+#     the new bridge has nothing to load the session from;
+#   • the restart caller's environment becomes the new service's environment, so any env the
+#     agent needs (API keys, a fixture's switches) must be present in THAT shell.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "service-restart" ]; then
+  SVC_STATE="$WORK/state"; SVC_MAP="$WORK/sessions.json"; SVC_LOG="$WORK/service.log"; SVC_REPLY="$REPLY_TEXT"
+  mkdir -p "$SVC_STATE"
+  echo "▸ service-attached TUI in tmux:$CLIENT, state $SVC_STATE"
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 \
+    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$SVC_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$SVC_MAP OPENCODE_ACP_CLIENT_LOG=$SVC_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js -- node $REPO/tests/fake-acp-agent.mjs"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer (service-attached)' 240 || fail "the service-attached TUI never became ready"
+  # ★ The bridge lives in the SERVICE, so its log is the newest file under the state dir's log/,
+  # not the launcher's `OPENCODE_ACP_CLIENT_LOG` (that one belongs to the launcher process).
+  # `send_prompt` greps for the POST the client makes, so it has to look at the right file.
+  for _ in $(seq 1 40); do LOG="$(ls -t "$SVC_STATE"/log/*.log 2>/dev/null | head -1)"; [ -n "$LOG" ] && break; sleep 0.25; done
+  [ -n "$LOG" ] || fail "the service wrote no log, so the prompt cannot be observed"
+  send_prompt "before the service restart"
+  wait_for_pane "$SVC_REPLY" 'the first reply' 60 || fail "the first turn never rendered"
+  ok "the service-attached TUI ran a turn"
+
+  SID="$(python3 -c "import json;print(next(iter(json.load(open('$SVC_MAP'))), ''))" 2>/dev/null)"
+  [ -n "$SID" ] || fail "the session map has no row after a turn, so a restarted bridge cannot know the session"
+
+  env $FAKE_ENV OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
+    node "$REPO/dist/index.js" service restart > "$WORK/restart.out" 2>&1 \
+    || fail "service restart failed: $(tail -2 "$WORK/restart.out" | tr '\n' ' ')"
+  grep -q "already on screen reconnect" "$WORK/restart.out" \
+    && ok "service restart put the agent back on the port the TUI is retrying" \
+    || fail "service restart did not report a restored agent: $(tail -3 "$WORK/restart.out" | tr '\n' ' ')"
+
+  # The new bridge must receive the TUI's re-read and answer it from the agent's own replay.
+  # `wait_for_log_after` is a mode-local helper elsewhere in this file (different signature), so the
+  # wait here is the plain contract: the NEW bridge's log names the ACP load.
+  for _ in $(seq 1 90); do LOG="$(ls -t "$SVC_STATE"/log/*.log 2>/dev/null | head -1)"; grep -q 'history: asking the agent to load' "$LOG" 2>/dev/null && break; sleep 1; done
+  grep -q 'history: asking the agent to load' "$LOG" 2>/dev/null \
+    && ok "the restarted bridge loaded the session over ACP for the reconnected TUI" \
+    || fail "the restarted bridge never loaded the session (no ACP load in its log)"
+
+  send_prompt "after the service restart"
+  wait_for_pane 'after the service restart' 'the second prompt row' 30 \
+    && ok "the reconnected TUI still accepts a prompt" \
+    || fail "the reconnected TUI did not accept a prompt"
+  # The NEW log only ever contains post-restart turns (a fresh service, a fresh bridge), so one
+  # settled prompt there is the proof that the reconnected TUI's prompt really ran.
+  for _ in $(seq 1 60); do
+    [ "$(grep -c 'prompt settled stopReason' "$LOG" 2>/dev/null || echo 0)" -ge 1 ] && break
+    sleep 0.5
+  done
+  [ "$(grep -c 'prompt settled stopReason' "$LOG" 2>/dev/null || echo 0)" -ge 1 ] \
+    && ok "the turn after the restart settled in the new bridge" \
+    || fail "no settled prompt after the restart"
+  PANE_SVC="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+  save_pane service-restart "$PANE_SVC"
+  printf '%s' "$PANE_SVC" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus after service restart"
+  printf '%s' "$PANE_SVC" | grep -q 'ServiceUnavailable' && fail "the UI showed ServiceUnavailable after the restart"
+  ok "the reconnected TUI is on the session page with no status error"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=standalone` — `--standalone` is "a private bridge owned by this process": the bridge
+# runs INSIDE the launcher, the TUI is its child, and quitting the TUI must take the bridge,
+# the agent and the port with it. The session map is still shared, so the same session can be
+# resumed later through the service.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "standalone" ]; then
+  ST_STATE="$WORK/state"; ST_MAP="$WORK/sessions.json"; ST_LOG="$WORK/standalone.log"; ST_REPLY="$REPLY_TEXT"
+  mkdir -p "$ST_STATE"
+  echo "▸ standalone TUI in tmux:$CLIENT, state $ST_STATE"
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 \
+    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$ST_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$ST_MAP OPENCODE_ACP_CLIENT_LOG=$ST_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js --standalone -- node $REPO/tests/fake-acp-agent.mjs"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer (standalone)' 240 || fail "the standalone TUI never became ready"
+  LOG="$ST_LOG"
+  send_prompt "standalone turn"
+  wait_for_pane "$ST_REPLY" 'the standalone reply' 60 || fail "the standalone turn never rendered"
+  ok "the standalone TUI ran a turn"
+
+  [ -f "$ST_STATE/service.json" ] && fail "--standalone registered a SHARED service (service.json exists)"
+  ok "no service.json: the bridge is private to this process"
+
+  PANE_PID="$(tmux list-panes -t "$CLIENT" -F '#{pane_pid}' 2>/dev/null | head -1)"
+  LAUNCHER="$(pgrep -P "$PANE_PID" -f 'dist/index.js --standalone' 2>/dev/null | head -1)"
+  [ -n "$LAUNCHER" ] || LAUNCHER="$(pgrep -f "dist/index.js --standalone .*$WORK" | head -1)"
+  [ -n "$LAUNCHER" ] || fail "could not find the standalone launcher process"
+  # The bridge's own answer names its pid: it must be the launcher, not a daemon.
+  # ★ A private bridge does not register a daemon endpoint (that registry is for the service's
+  # children), so the address comes from the TUI's own argv, which is where it was handed over.
+  TUI_PID="$(pgrep -P "$LAUNCHER" -f ' --server ' 2>/dev/null | head -1)"
+  URL_ST="$(ps -o command= -p "${TUI_PID:-0}" 2>/dev/null | sed -n 's/.*--server \([^ ]*\).*/\1/p' | head -1)"
+  [ -n "$URL_ST" ] || fail "could not read the standalone bridge URL from the TUI's arguments"
+  INFO_PID="$(curl -s -m 2 "$URL_ST/api/info" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("pid"))' 2>/dev/null)"
+  [ "$INFO_PID" = "$LAUNCHER" ] \
+    && ok "the bridge runs inside the launcher (pid $LAUNCHER), not in a daemon" \
+    || fail "the bridge's pid ($INFO_PID) is not the launcher's ($LAUNCHER)"
+
+  # Quit the way a person does, then the launcher (and the bridge, and the agent) must be gone.
+  tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
+  for _ in $(seq 1 40); do ps -p "$LAUNCHER" >/dev/null 2>&1 || break; sleep 0.5; done
+  ps -p "$LAUNCHER" >/dev/null 2>&1 \
+    && fail "the launcher survived the TUI exit, so its private bridge is still alive" \
+    || ok "quitting the TUI took the launcher (and its bridge) with it"
+  curl -sf -m 2 -o /dev/null "$URL_ST/api/info" \
+    && fail "the standalone bridge still answers after the TUI exited" \
+    || ok "the standalone port is closed"
+
+  SID="$(python3 -c "import json;print(next(iter(json.load(open('$ST_MAP'))), ''))" 2>/dev/null)"
+  [ -n "$SID" ] || fail "the standalone session was not written to the shared map"
+  rm -f "$WORK/st-args.json"
+  env OPENCODE_BIN="$REPO/tests/fake-opencode-tui.mjs" FAKE_TUI_ARGS="$WORK/st-args.json" \
+    OPENCODE_ACP_CLIENT_STATE="$ST_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$ST_MAP" \
+    node "$REPO/dist/index.js" -s "$SID" > "$WORK/st-resume.out" 2>&1 || true
+  python3 -c "import json,sys; a=json.load(open('$WORK/st-args.json')); sys.exit(0 if '$SID' in a and '--session' in a else 1)" 2>/dev/null \
+    && ok "the standalone session resumes through the service (-s passes --session $SID)" \
+    || fail "the standalone session did not resume through the service"
+  env OPENCODE_ACP_CLIENT_STATE="$ST_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$ST_MAP" \
+    node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
   exit "$FAILED"
 fi
 

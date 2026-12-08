@@ -51,9 +51,14 @@ git panel). Both are groundwork for the next version; see the experimental note 
 
 #### Verification you can read
 
-The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **23 modes**
+The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **25 modes**
 (screen-level) including `delete`, `cancel`, `subagent`, `restore-tab`, `restore-turn`, `cd`,
-`epilogue` and `patrol`; the service step runs **17 checks** (two agents on two ports in one process, a
+`epilogue`, `patrol`, and the daemon's two lifecycles: `service-restart` (a TUI attached to the
+daemon survives `service restart` from another shell — it reconnects, the new bridge re-attaches the
+agent on the same port, replays the session over ACP, and a prompt afterwards runs) and `standalone`
+(`--standalone` is a private bridge inside the launcher: no `service.json`, the bridge's pid is the
+launcher's, quitting the TUI closes the port, and the session still resumes through the service
+because the map is shared); the service step runs **17 checks** (two agents on two ports in one process, a
 second client seeing the first's session, killing one agent's ACP child and proving the other still
 answers); the web UI is exercised in headless Chrome (**17 checks**); the command surface has its own
 step (**21 checks**: `service start|stop|status|restart` idempotency, `pair`, the refusals, a dead
