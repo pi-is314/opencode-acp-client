@@ -49,6 +49,7 @@ import {
   type SessionListOptions,
 } from './sessions-command.js';
 import { launchSpec } from './acp/client.js';
+import { isLoopbackHost } from './web-proxy.js';
 import { BridgeServer } from './server.js';
 import {
   ENV_BIN,
@@ -524,7 +525,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // the TUI against it. It was refused while this tool WAS the server for every client; with
     // daemons that is no longer true, and refusing the flag would be refusing its own design.
     if (arg === '--server' || arg.startsWith('--server=')) {
-      serverUrl = arg === '--server' ? String(argv[++index]) : arg.slice('--server='.length);
+      const serverValue = arg === '--server' ? String(argv[++index] ?? '') : arg.slice('--server='.length);
+      // ★ Same rule as opencode v2.4.6: a bare host is accepted, and loopback gets http:// while
+      // anything else gets https:// — the guess goes towards TLS because the service password
+      // travels in this URL.
+      try {
+        serverUrl = inferServerUrl(serverValue);
+      } catch (error) {
+        throw new Error(`--server ${serverValue}: ${(error as Error).message}`);
+      }
       lastWasForwardedFlag = false;
       continue;
     }
@@ -760,7 +769,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     //   with the reason rather than swallowed — a flag that silently does nothing is worse than one
     //   that says it cannot.
     if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
-      pairUrl = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
+      const urlValue = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
+      // Mirrors opencode's `--url` rule: a printed link must not carry credentials, a query or a
+      // fragment (the browser would drop the last two), and trailing slashes are noise.
+      try {
+        pairUrl = parseServerUrl(urlValue);
+      } catch (error) {
+        throw new Error(`--url ${urlValue}: ${(error as Error).message}`);
+      }
       continue;
     }
     if (bridgeCommand === 'pair' && (arg === '--remote' || arg === '--yes' || arg === '-y')) {
@@ -1031,6 +1047,64 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     session,
     continueSession,
   };
+}
+
+/**
+ * The `--server` rule, mirrored from opencode v2.4.6 (`inferServerURL`, `packages/cli/src/services/
+ * service-urls.ts`): a bare host is accepted and its scheme is inferred — `http://` for loopback
+ * (a local server rarely has TLS), `https://` for anything else. Guessing `http://` for a remote
+ * host would send the service password in cleartext, which is why the guess goes the other way.
+ * An explicit scheme is kept as typed, but only http(s) is accepted.
+ *
+ * The message is upstream's own sentence, so a user who typed it into `opencode` reads the same
+ * answer here.
+ */
+export function inferServerUrl(value: string): string {
+  const invalid = new Error('Expected an http(s) server URL or a host such as example.com');
+  if (value.includes('://')) {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(value);
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) throw invalid;
+    // ★ Kept as typed: upstream returns the value unchanged on this branch (the trailing-slash
+    // normalisation belongs to `parseServerURL`, used by `--url`), and the TUI tolerates either.
+    return value;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${value}`);
+  } catch {
+    throw invalid;
+  }
+  return `${isLoopbackHost(parsed.hostname) ? 'http' : 'https'}://${value}`;
+}
+
+/**
+ * The `--url` rule, mirrored from the same file (`parseServerURL`): a full http(s) URL only, with
+ * no credentials, query or fragment, and trailing slashes removed. Used by `pair --url`, which puts
+ * this address in front of a link a user will click — a fragment or query there would be silently
+ * dropped by the browser, and credentials do not belong in a printed link.
+ */
+export function parseServerUrl(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Expected an HTTP(S) server URL without credentials, query parameters, or a fragment');
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error('Expected an HTTP(S) server URL without credentials, query parameters, or a fragment');
+  }
+  return parsed.href.replace(/\/+$/, '');
 }
 
 /**

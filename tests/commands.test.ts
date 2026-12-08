@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { parseArgs } from '../src/index.js';
+import { inferServerUrl, parseArgs, parseServerUrl } from '../src/index.js';
 
 describe('service: start | stop | status | restart', () => {
   for (const action of ['start', 'stop', 'status', 'restart'] as const) {
@@ -44,7 +44,8 @@ describe('pair', () => {
   it('builds the links against `--url <base>` when given one', () => {
     const args = parseArgs(['pair', '--url', 'https://bridge.example/']);
     expect(args.bridgeCommand).toBe('pair');
-    expect(args.pairUrl).toBe('https://bridge.example/');
+    // ★ Trailng slashes are stripped, mirroring opencode's `parseServerURL` for `--url`.
+    expect(args.pairUrl).toBe('https://bridge.example');
   });
 
   it('refuses `--remote` instead of accepting it and doing nothing', () => {
@@ -79,5 +80,47 @@ describe('where the bridge lives', () => {
     expect(parseArgs(['--server', 'http://127.0.0.1:4096', '--', 'qwen', '--acp']).serverUrl).toBe(
       'http://127.0.0.1:4096',
     );
+  });
+});
+
+describe('the server URL rules (mirrored from opencode v2.4.6)', () => {
+  it('infers http for loopback bare hosts and https for everything else', () => {
+    for (const loopback of ['127.0.0.1:4096', 'localhost:4096', 'foo.localhost:1', '[::1]:4096', '127.1.2.3:9']) {
+      expect(inferServerUrl(loopback), loopback).toBe(`http://${loopback}`);
+    }
+    // Remote gets HTTPS on purpose: the service password travels in this URL.
+    expect(inferServerUrl('bridge.example:8443')).toBe('https://bridge.example:8443');
+  });
+
+  it('keeps an explicit http(s) scheme as typed and refuses anything else', () => {
+    expect(inferServerUrl('http://127.0.0.1:4096/')).toBe('http://127.0.0.1:4096/');
+    expect(inferServerUrl('https://bridge.example')).toBe('https://bridge.example');
+    expect(() => inferServerUrl('ftp://bridge.example')).toThrow(/http\(s\) server URL/);
+    expect(() => inferServerUrl('http://')).toThrow(/http\(s\) server URL/);
+  });
+
+  it('`--server` stores the inferred URL, and a bad scheme names the flag', () => {
+    expect(parseArgs(['--server', '127.0.0.1:4096']).serverUrl).toBe('http://127.0.0.1:4096');
+    expect(parseArgs(['--server', 'bridge.example']).serverUrl).toBe('https://bridge.example');
+    expect(() => parseArgs(['--server', 'ftp://bridge.example'])).toThrow(/--server ftp:\/\/bridge\.example/);
+  });
+
+  it('`--url` accepts only a clean http(s) URL and strips trailing slashes', () => {
+    expect(parseServerUrl('https://bridge.example/')).toBe('https://bridge.example');
+    expect(parseServerUrl('http://127.0.0.1:4096')).toBe('http://127.0.0.1:4096');
+    for (const bad of [
+      'ftp://bridge.example',
+      'https://user:pass@bridge.example',
+      'https://bridge.example/?a=1',
+      'https://bridge.example/#frag',
+      'not a url',
+    ]) {
+      expect(() => parseServerUrl(bad), bad).toThrow(/HTTP\(S\) server URL without credentials/);
+    }
+  });
+
+  it('`pair --url` uses that rule, so a printed link cannot carry credentials', () => {
+    expect(parseArgs(['pair', '--url', 'https://bridge.example/']).pairUrl).toBe('https://bridge.example');
+    expect(() => parseArgs(['pair', '--url', 'https://user:pass@bridge.example'])).toThrow(/--url https:\/\/user:pass/);
   });
 });

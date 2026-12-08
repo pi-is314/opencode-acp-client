@@ -1565,6 +1565,7 @@ if [ "$MODE" = "patrol" ]; then
     diff
     timeline
     stats
+    usage
     share
     connect
     highlights
@@ -1581,6 +1582,10 @@ if [ "$MODE" = "patrol" ]; then
     pair
     reload
   "
+  # ★ `/usage` is opencode v2.4.6 (5-hour / weekly / monthly allowance windows). It is in the list
+  # unconditionally because the sweep is state-driven: on 2.4.1/2.4.2 the popup says "No matching
+  # commands" and the command is skipped with a snapshot, so the same list covers both releases.
+  #
   # Ordering is load-bearing, measured twice over: /pair opens the web-pairing screen and
   # /update its dialog, and both leave the session route — afterwards every session-route
   # command reads "No matching commands" (correctly: the session page is gone). So the
