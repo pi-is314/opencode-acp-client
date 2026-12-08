@@ -2632,16 +2632,24 @@ if [ "$MODE" = "variant" ]; then
     local before_footer
     before_footer="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 || true)"
     tmux send-keys -t "$CLIENT" C-t
-    for _ in $(seq 1 12); do
+    # ★ 40 attempts × 0.25 s ≈ 10 s for the dialog to appear, and 24 × 0.35 s ≈ 8 s of stepping after
+    # it does (was 3 s / 2 s). Measured on a loaded machine (Linux gate, 8 parallel modes): the dialog
+    # appeared, the highlight sat on `Default`, and EVERY Down was swallowed while the client was
+    # still settling — 8 presses in 2 s all dropped, so the picker timed out with `┃ ▪ Default` on
+    # screen while the same mode passed standalone in 30 s. The loop already re-presses whenever the
+    # target is not selected, so the fix is simply a window wide enough for the presses to land; the
+    # state check (`┃ … target`) is unchanged — two earlier "state-driven" rewrites changed what was
+    # compared and broke Home #2 instead.
+    for _ in $(seq 1 40); do
       if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q 'Select variant'; then
-        for _ in $(seq 1 8); do
+        for _ in $(seq 1 24); do
           if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qE "^[[:space:]]+┃.*$target([[:space:]]|$)"; then
             tmux send-keys -t "$CLIENT" Enter
             wait_for_pane_absent 'Select variant' 5 || true
             return 0
           fi
           tmux send-keys -t "$CLIENT" Down
-          sleep 0.25
+          sleep 0.35
         done
         echo "  ! select_variant '$target' missed in Select variant dialog:" >&2
         tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
