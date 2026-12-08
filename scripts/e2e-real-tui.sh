@@ -641,8 +641,15 @@ if [ "$MODE" = "service-restart" ]; then
   printf '%s' "$PANE_SVC" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus after service restart"
   printf '%s' "$PANE_SVC" | grep -q 'ServiceUnavailable' && fail "the UI showed ServiceUnavailable after the restart"
   ok "the reconnected TUI is on the session page with no status error"
+  # ★ Quit the TUI BEFORE stopping the daemon. The launcher re-ensures a service while it is
+  # attached, so a stop issued first is undone seconds later: measured on Linux — the pid the mode
+  # checked was dead and green, while a replacement service (started by the still-attached launcher)
+  # survived with its agent. Quit, wait for the launcher to go, then reap.
+  tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
+  for _ in $(seq 1 30); do tmux has-session -t "$CLIENT" 2>/dev/null || break; sleep 0.5; done
   # ★ The daemon is DETACHED, so the gate's tmux cleanup cannot reap it: measured, this mode left a
   # `serve --service` orphan (with its agent) after every run. Stop it here, and wait for the pid.
+  for _ in $(seq 1 20); do [ -f "$SVC_STATE/service.json" ] && break; sleep 0.5; done
   SVC_PID="$(python3 -c "import json;print(json.load(open('$SVC_STATE/service.json'))['pid'])" 2>/dev/null || true)"
   env OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
     node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
