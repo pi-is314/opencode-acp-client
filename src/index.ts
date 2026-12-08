@@ -290,7 +290,15 @@ function sameDirectory(a: string, b: string): boolean {
  */
 export function newestContinueEntry(
   entries: Array<
-    [string, { directory?: string; agent?: { command: string; args: string[] }; updatedAt: number }]
+    [
+      string,
+      {
+        directory?: string;
+        title?: string;
+        agent?: { command: string; args: string[] };
+        updatedAt: number;
+      },
+    ]
   >,
   directory: string,
 ): { visibleId: string; agent: { command: string; args: string[] } } | undefined {
@@ -302,7 +310,18 @@ export function newestContinueEntry(
         sameDirectory(entry.directory, directory),
     )
     .sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  const top = matches[0];
+  // ★ Prefer a conversation the user actually PROMPTED, not merely a fresher row.
+  //
+  // The bridge pre-creates a shell session for the agent catalog, and that shell is written to the
+  // map with `updatedAt = now` (a NEW row has to carry a date for the cap). So after any launch it
+  // outranks a conversation used yesterday, and `-c` opened a blank tab: measured end to end on the
+  // upgrade path (session created by 0.3.1 → upgrade to 0.4.0 → one launch → `-c` picked the blank
+  // shell). A prompted session always carries a title — our fallback title IS the first prompt, and
+  // an agent-provided one is a real title — while a shell never does. Fall back to every row when
+  // none is titled, so a fresh install still has something to continue.
+  const prompted = matches.filter(([, entry]) => (entry.title ?? '').trim().length > 0);
+  const pool = prompted.length > 0 ? prompted : matches;
+  const top = pool[0];
   return top ? { visibleId: top[0], agent: top[1].agent! } : undefined;
 }
 

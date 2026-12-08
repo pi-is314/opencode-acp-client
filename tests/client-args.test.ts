@@ -474,6 +474,26 @@ describe('which session -c continues', () => {
     expect(picked?.agent).toEqual(binding);
   });
 
+  it('prefers a conversation that was prompted over a fresher catalog shell', () => {
+    // ★ The upgrade hazard, measured: 0.3.1 created a session and prompted it (title "hello before
+    // upgrade"); upgrading to 0.4.0 and launching once wrote a shell session for the agent catalog
+    // with `updatedAt = now`; `-c` then chose the blank shell. A prompted row always has a title, a
+    // shell never does.
+    const entries: Array<
+      [string, { directory?: string; title?: string; agent?: { command: string; args: string[] }; updatedAt: number }]
+    > = [
+      ['ses_shell', { directory: '/work/project', agent: binding, updatedAt: 99 }],
+      ['ses_real', { directory: '/work/project', title: 'hello before upgrade', agent: binding, updatedAt: 1 }],
+    ];
+    expect(newestContinueEntry(entries, '/work/project')?.visibleId).toBe('ses_real');
+    // Newest WINS when both were prompted — the ranking is still by recency among real conversations.
+    entries.push(['ses_newer', { directory: '/work/project', title: 'a later prompt', agent: binding, updatedAt: 5 }]);
+    expect(newestContinueEntry(entries, '/work/project')?.visibleId).toBe('ses_newer');
+    // And with no titled row at all the old behaviour stands (a fresh install's only row).
+    const shellsOnly: typeof entries = [['ses_shell', { directory: '/work/project', agent: binding, updatedAt: 7 }]];
+    expect(newestContinueEntry(shellsOnly, '/work/project')?.visibleId).toBe('ses_shell');
+  });
+
   it('skips entries without an agent (they cannot be launched)', () => {
     const picked = newestContinueEntry([at('ses_legacy', undefined, 9), at('ses_ok', binding, 1)], '/work/project');
     expect(picked?.visibleId).toBe('ses_ok');
