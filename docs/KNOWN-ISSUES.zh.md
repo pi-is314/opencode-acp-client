@@ -5,6 +5,13 @@
 > 这一页只留**尚未解决**的问题与**已知限制**。已经修掉的记录不在仓库里。
 > 已修的部分连同复现与原因记在本地一份不纳入版本控制的文档里。
 
+
+## web UI 与 desktop 在 v0.4.0 是实验性支持
+
+状态：**已声明，未隐藏。** 桥提供了它们对话所需的 API，也能服务编译好的网页；但它们有、TUI 没有的面
+（文件树、git/diff 面板、终端标签、设置/账号页）不完整 —— 已发布的 161 条路由里有 89 条未被匹配。
+按域列的清单与建议顺序在 [ROADMAP.zh.md](ROADMAP.zh.md) §4。在这些面完成前，不要把这两个客户端
+当作面板级受支持。
 ## 打字途中，最近一次来回的消息会消失 🟡（观察中，未定位）
 
 **症状**：在输入框里打字的过程中，会话展示区里**已经回复过的那一次来回**（最后一条用户消息
@@ -183,3 +190,33 @@ Hypothesis (to verify, not yet measured): dsh's `tool_call` frame carries no usa
 name fallback chain (`update['name']` -> title -> kind -> 'tool') ends up on a value
 that stringifies to `{`, or the TUI's shell row takes `input.command` from an object.
 Measure with OPENCODE_ACP_CLIENT_TRACE=1 before changing anything.
+
+## kimi：它自己发起的 turn 在 ACP 上不可见 —— 上游 bug，修复在审
+
+**现象（owner 报告的两种，本地用 kimi-code 2.8.1 复现）。**
+
+1. 后台任务完成，kimi 自己起一个 turn 去汇报，屏幕上什么都没有。
+2. 在那个 turn 期间排队的一条 prompt 被立刻回以空的 `end_turn`，之后又作为自己的一轮在
+   不可见的地方跑掉，用户只看到自己那条消息、没有回复。
+
+**这是 kimi 的 bug，而且已经提了。** `MoonshotAI/kimi-code`：
+
+| # | 内容 | 状态 |
+|---|---|---|
+| **#4109** | *kimi 自己发起的 turn（后台任务结果、CronCreate）**不发 `session/update`*** —— "这样一个 turn 运行期间发出的 `session/prompt` 会立刻被回以 `stopReason: "end_turn"` 且没有内容" | open |
+| #5095 | 同一类问题，后台任务通知触发 | open |
+| **#4944** | *autonomous turn **丢掉输出**、提前结算排队的 prompt* —— "后续 prompt 立刻返回空的 `end_turn`" | open |
+| #5693 | `turn.ended` 带 `continuation: "turn"` 时 `session/prompt` 提前解决 | open |
+| **#5271**、**#5697** | #5095 与 #5693 的修复 | **open PR，未合** |
+
+★ **我们的实测与这些报告逐条吻合。** `kimi acp` + 一个 `run_in_background` 的 Bash 打这个桥：
+任务的 `output.log` 里有输出，kimi 的 `wire.jsonl` 里有一个 `origin.kind = "task"` 的 turn，
+产生了 `content.part` 文本和 `turn.ended reason=completed` —— 而 ACP 线上**只有 `usage_update`**，
+从来没有 `agent_message_chunk`。
+
+**桥没有丢这些。** kimi 的 `dispatchTurnEvent` 按 `driverFor` 把它们滤掉了（#4944 原话如此），
+而 kimi 自己的 ACP 文档写的是相反的 —— *"kimi acp sends the reply and tool calls to the IDE
+through `session/update`, even after the previous `session/prompt` has ended"*。
+**写了意图，没实现路径。**
+
+**不要在这里绕。** 一个客户端无法让"从没被告知过"的 turn 变得可见。盯 #5271 和 #5697。

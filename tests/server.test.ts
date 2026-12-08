@@ -194,6 +194,87 @@ describe('SSE-driven flows', () => {
     }
   });
 
+  it('broadcasts one turn to every client attached at the same time', async () => {
+    // ★ The TUI, a browser page and the desktop can all sit on one bridge at once — opencode's own
+    // server fans events out to a `Set` of subscribers (`packages/server/src/event-feed.ts`), and
+    // nothing about one client's presence is supposed to change what another one sees. Measured:
+    // two subscribers of one turn received identical event lists.
+    const { url } = await start({ FAKE_ACP_MODELS: '1', FAKE_ACP_REPLY: 'everyone-sees-this' });
+    const first = openStream(url);
+    const second = openStream(url);
+    try {
+      await first.ready;
+      await second.ready;
+      const session = await createSession(url);
+      await prompt(url, session, 'one turn, two clients');
+      await first.until((types) => types.includes('session.execution.succeeded'));
+      await second.until((types) => types.includes('session.execution.succeeded'));
+
+      // Both saw the creator event and the turn's end — not "whoever was listening first".
+      for (const stream of [first, second]) {
+        const types = stream.events.map((event) => event.type);
+        expect(types).toContain('session.created');
+        expect(types).toContain('session.execution.succeeded');
+      }
+    } finally {
+      first.close();
+      second.close();
+    }
+  });
+
+  it('does not leave a spinner running when the agent ends a turn with a tool open', async () => {
+    // ★ kimi's shape, measured against its own wire log: `Bash(detached: true)` reports the START as
+    // a completed action, answers `end_turn` immediately, and the real work keeps running with no
+    // channel to report back — ACP has no post-turn event and `session/prompt` answers once.
+    //
+    // We cannot invent that channel. What we must not do is hand the client a tool that stays
+    // `in_progress` forever: the person sees a spinner that will never stop, next to a turn that
+    // produced nothing, and only finds out by typing another message.
+    const { url } = await start({ FAKE_ACP_LEAVE_TOOL_OPEN: '1' });
+    const session = await createSession(url);
+    const stream = openStream(url);
+    try {
+      await stream.ready;
+      await prompt(url, session, 'start a background task');
+      await stream.until((types) => types.includes('session.execution.succeeded'), 20_000);
+      const messages = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+        data: Array<{ id?: string }>;
+      };
+      const statuses: string[] = [];
+      for (const info of messages.data ?? []) {
+        if (!info.id) continue;
+        const detail = (await (await fetch(`${url}/api/session/${session}/message/${info.id}`)).json()) as {
+          data?: { content?: Array<{ type?: string; state?: { status?: string } }> };
+        };
+        for (const part of detail.data?.content ?? []) {
+          if (part.type === 'tool' && part.state?.status) statuses.push(part.state.status);
+        }
+      }
+      // It must not be rewritten to a success either: the agent said the turn ended, and inventing
+      // "completed" for a task we know nothing about would be a lie the UI cannot take back.
+      expect(statuses).not.toContain('pending');
+      expect(statuses).not.toContain('in_progress');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('answers every client from the same session state', async () => {
+    // There is one copy of the state: whoever asks sees the same sessions, titles and models. That
+    // is what makes a browser page and a TUI the same conversation rather than two.
+    const { url } = await start({ FAKE_ACP_MODELS: '1', FAKE_ACP_REPLY: 'shared-state' });
+    const session = await createSession(url);
+    await prompt(url, session, 'same everywhere');
+    const [one, two] = await Promise.all([
+      (await fetch(`${url}/api/session`)).json(),
+      (await fetch(`${url}/api/session`)).json(),
+    ]);
+    // Two concurrent reads of a SETTLED session must be byte-identical — that is the claim, and
+    // `prompt()` above is what makes it hold (it waits for the turn, not for the HTTP response).
+    expect(JSON.stringify(one)).toBe(JSON.stringify(two));
+    expect((one as { data: Array<{ id: string }> }).data[0].id).toBe(session);
+  });
+
   it('replays a permission settlement and leaves no stale pending permission after reconnect', async () => {
     const { url } = await start({ FAKE_ACP_PERMISSION: 'allow', FAKE_ACP_REPLY: 'done' });
     const session = await createSession(url);
@@ -474,12 +555,33 @@ async function createSession(url: string): Promise<string> {
   return body.data.id;
 }
 
+/**
+ * Send a prompt and wait until the TURN is over, not just the HTTP response.
+ *
+ * The response to `POST …/prompt` is a placeholder that comes back when the turn starts — the
+ * agent is still working. Reading session state right after it therefore races the turn's own
+ * writes: `outcome` and `time.idle` appear a moment later, and two reads a few milliseconds apart
+ * disagree. Measured: "answers every client from the same session state" failed one run in three
+ * because one read landed before the turn closed and one after.
+ */
 async function prompt(url: string, sessionId: string, text: string): Promise<void> {
   await fetch(`${url}/api/session/${sessionId}/prompt`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ parts: [{ type: 'text', text }] }),
   });
+  // ★ A turn that stops for PERMISSION or a FORM never settles without help, and several tests
+  // here rely on exactly that — so this waits only briefly and never fails. It is enough for the
+  // case it exists for: a turn that runs to completion settles in milliseconds, and the tests that
+  // block on a dialog were already waiting on it through their own stream.
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const body = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+      data?: { outcome?: unknown };
+    };
+    if (body.data?.outcome !== undefined) return;
+    await new Promise((done) => setTimeout(done, 20));
+  }
 }
 
 describe('session.interrupt', () => {
@@ -704,7 +806,11 @@ describe('permission reply payloads', () => {
 });
 
 describe('rich permission prompts', () => {
-  it('emits rich Permission.Request across SSE, GET routes, source linkage, save, and bridge logs', async () => {
+  // ★ 60 s, not the suite's 20 s: this test opens an SSE stream, drives several HTTP routes and a
+  // permission round trip. On the Windows VM under a loaded gate it crossed 20 s and failed as
+  // "Test timed out" while every assertion passed on the next run — measured once in the 106ab5c
+  // gate (the only failure in 784 tests).
+  it('emits rich Permission.Request across SSE, GET routes, source linkage, save, and bridge logs', { timeout: 60_000 }, async () => {
     const logs: string[] = [];
     const server = new BridgeServer({
       command: process.execPath,
@@ -879,7 +985,18 @@ describe('out-of-turn wakeups', () => {
 
       await stream.until((types) => types.includes('session.execution.interrupted'), 4_000);
       expect(stream.events.some((e) => e.type === 'session.execution.interrupted')).toBe(true);
-      const active = (await (await fetch(`${url}/api/session/active`)).json()) as { data: Record<string, unknown> };
+      // ★ Poll rather than read once: the interrupted event reaches SSE a moment before the bridge
+      // clears its `active` entry, and on a loaded Windows VM the one-shot read saw `running`
+      // (1 failure in 785, green in isolation three times). The assertion is still "the interrupt
+      // cleared it", only with a deadline.
+      let active: { data: Record<string, unknown> } = { data: {} };
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        active = (await (await fetch(`${url}/api/session/active`)).json()) as {
+          data: Record<string, unknown>;
+        };
+        if (Object.keys(active.data).length === 0) break;
+        await new Promise((done) => setTimeout(done, 125));
+      }
       expect(active.data).toEqual({});
     } finally {
       stream.close();

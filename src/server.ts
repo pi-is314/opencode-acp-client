@@ -47,9 +47,9 @@ export function modelValueParts(value: string): { providerID?: string; modelID: 
 
 import http from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -62,6 +62,16 @@ import {
   parseModelValue,
   resolveAdvertisedModelValue,
 } from './acp/client.js';
+import {
+  AUTH_COOKIE,
+  authCookieHeader,
+  cookieMatches,
+  cookieValue,
+  forwardStatic,
+  isLoopback,
+  passwordAccepted,
+  passwordRequiredFor,
+} from './web-proxy.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { discoverSkills, formatSkillBlock } from './skills.js';
 import { vcsBase, vcsBranches, vcsDiff, vcsInitNotSupported, vcsStatus } from './vcs.js';
@@ -80,6 +90,7 @@ import type {
 } from './acp/types.js';
 import {
   EVENT,
+  FORM_KIND_ELICITATION,
   type FormAnswer,
   type FormField,
   type FormFieldOption,
@@ -88,14 +99,15 @@ import {
   type PermissionRequestInfo,
   type PromptBody,
   type ShellRecord,
-  FORM_KIND_ELICITATION,
 } from './contract.js';
+import { serviceDir } from './service.js';
 import { historyFromReplay } from './acp-replay.js';
 import type { HistoryEntry } from './acp-replay.js';
 import { projectMessage, specMessageId } from './project.js';
 import type { Message, TextPart } from './contract.js';
 import { BridgeState, type SessionRecord } from './state.js';
 import {
+  agentBindingKey,
   agentBindingLabel,
   normalizeVariant,
   SessionMap,
@@ -159,6 +171,17 @@ export function displayAgentCommand(command: string): string {
 export interface BridgeServerOptions {
   /** Command that launches the ACP agent, `my-agent`. */
   command: string;
+  /**
+   * The same command as the USER typed it, when it differs from `command` (`dsh` vs the
+   * `…/lib/bin.js` it resolves to).
+   *
+   * ★ Identity comes from this one, never from `command`. The map records which agent owns a
+   * session so a later `-s` can refuse a foreign id — and that comparison is only meaningful if
+   * both sides spell the agent the way the user does. Recording the resolved path is how one
+   * launch became two agents (`bin.js fish` vs `dsh fish`) and `-s` refused its own session.
+   * `command` stays what gets executed; this is what gets named.
+   */
+  typedCommand?: string;
   args?: string[];
   /** Working directory exposed to the client and passed to `session/new`. */
   directory: string;
@@ -214,16 +237,42 @@ export interface BridgeServerOptions {
    * its sessions are per-tab and start on the first message.
    */
   eagerCatalog?: boolean;
-  /** Override the `session/load` retry delay (default `2_000` ms) for tests. */
-  loadRetryDelayMs?: number;
+  /**
+   * Base URL of a running `opencode serve` whose web UI this bridge should serve from its own
+   * origin. Unset means no page at all — the default, because a person running the TUI did not ask
+   * for a browser UI on their port. See `docs/WEB-UI.md`.
+   */
+  webProxy?: string;
+  /**
+   * Resolve the web-UI helper on first use, instead of naming one up front.
+   *
+   * ★ Lazy because the helper is a second `opencode serve` (~150 MB measured) and most runs never
+   * open a browser. The first `GET /` is the signal that somebody wants the page; nothing pays for
+   * it before that. The daemon does not start the helper itself — the service owns it — so this
+   * is a resolver rather than a URL, keeping the whole feature "ask the parent".
+   */
+  webProxyResolver?: () => Promise<string | undefined>;
+  /**
+   * Password the web UI must present. Required whenever `webProxy` is set: the page is a URL a
+   * person bookmarks, and everything reachable through it can drive the agent.
+   */
+  webPassword?: string;
+  /**
+   * Secret behind the session cookie (default: created once in the state directory). Kept separate
+   * from `webPassword` on purpose: the cookie must survive a password rotation, or a cached page
+   * keeps presenting a stale one and every request it makes answers 401 — measured on the owner's
+   * host as `401 … cookie=yes` on a hard reload with a perfectly valid pairing token.
+   */
+  webCookieSecret?: string;
+  /** `serve --cors`: allowed origins; empty means `*`. */
+  corsOrigins?: string[];
   /** Override the stale active prompt retry delay (default `1_500` ms) for tests. */
   stalePromptRetryDelayMs?: number;
   /** Override the startup prefetch focus-gap window (default `1_000` ms) for tests. */
   focusGapMs?: number;
   /** Override the out-of-turn wakeup quiescence settle delay (default `300` ms) for tests. */
   outOfTurnIdleMs?: number;
-  onLog?: (line: string) => void;
-}
+  onLog?: (line: string) => void;}
 
 interface PendingPermission {
   sessionId: string;
@@ -298,8 +347,16 @@ export class BridgeServer {
   private static readonly OUT_OF_TURN_IDLE_MS = 300;
   private readonly loadingNoticesEmitted = new Set<string>();
   private readonly loadingNoticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private closing = false;
+  /**
+   * `record\0agent session` pairs whose foreign updates were already reported.
+   *
+   * One pooled `AcpClient` serves every record of one agent program, so a record with no binding
+   * sees other sessions' frames. Dropping them must be said out loud (the repo's "never degrade
+   * silently" rule), but a whole `session/load` replay is thousands of frames — so the line is
+   * emitted once per pair, which is enough to explain the tab.
+   */
+  private readonly foreignUpdatesReported = new Set<string>();
+  private readonly outOfTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();  private closing = false;
   /**
    * The session the client is looking at, for the model catalog.
    *
@@ -342,15 +399,30 @@ export class BridgeServer {
   /** Forms the TUI is showing and the agent is still waiting on, by form id. */
   private readonly pendingForms = new Map<string, PendingForm>();
   /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
-  private readonly discoveredSessionDirectories = new Set<string>();
-  private readonly discoveringSessionDirectories = new Map<string, Promise<void>>();
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
   private listenUrl = '';
   private readonly log: (line: string) => void;
   private readonly clientVersion: string;
 
-  constructor(private readonly options: BridgeServerOptions) {
+  /**
+   * The helper's base URL once resolved. `undefined` = not asked yet; `null` = asked and unavailable
+   * (so a broken helper does not cost a service round trip on every asset).
+   */
+  private resolvedWebProxy: string | null | undefined;
+
+  constructor(readonly options: BridgeServerOptions) {
+    // ★ Normalise the workspace once, at the boundary. On Windows a caller can pass
+    // `C:/Users/...` (Git Bash's `mktemp`, a config file, a hand-typed path) while Node's own APIs
+    // and the opencode web page speak `C:\\Users\\...`; the page keys its project list by exact
+    // string, so the two spellings never match and it renders an EMPTY main area while every request
+    // succeeds. Measured: `/api/location` answered `C:/Users/poet/...`, the page asked
+    // `/api/session` and never `/api/project`, and `<main>` stayed empty.
+    //
+    // `realpathSync` both canonicalises separators and resolves symlinks; a path it cannot resolve
+    // (an agent workspace that does not exist yet) keeps its own spelling, which is the honest
+    // fallback — inventing a normalisation for a path we cannot verify would be worse.
+    this.options = { ...options, directory: normaliseSeparators(options.directory) };
     this.clientVersion = options.clientVersion ?? CLIENT_VERSION_HINT;
     this.sessionMap = new SessionMap((line) => this.log(line));
     this.hub = new SseHub();
@@ -398,7 +470,10 @@ export class BridgeServer {
    * a restored tab is reattached with ITS agent instead.
    */
   private agentBinding(): AgentBinding {
-    return { command: this.options.command, args: this.options.args ?? [] };
+    return {
+      command: this.options.typedCommand ?? this.options.command,
+      args: this.options.args ?? [],
+    };
   }
 
   async listen(): Promise<{ host: string; port: number }> {
@@ -445,11 +520,12 @@ export class BridgeServer {
     }
     for (const shell of [...this.shells.values()]) this.killShell(shell);
     // One connection may back several sessions: dispose each pool once.
-    // ★ In PARALLEL, because `dispose()` waits up to 3 s for a child that ignores SIGTERM before it
-    // resorts to SIGKILL. Serially, a bridge holding N such agents cost N × 3 s on every close — and
-    // that is exactly what made an `afterEach` blow a hook timeout under the full suite's load, on a
-    // test that had passed three minutes earlier. Order does not matter: the pools are independent
-    // connections, and each connection's router is detached first so a disposal cannot re-enter.
+    // ★ In PARALLEL, because `dispose()` waits up to 3 s for a child that ignores SIGTERM before
+    // it resorts to SIGKILL. Serially, a bridge holding N such agents cost N × 3 s on every close —
+    // and that is exactly what made an `afterEach` in `tests/server.test.ts` blow a 20 s hook
+    // timeout under the full suite's load, on a test that had passed three minutes earlier.
+    // Nothing here depends on the order: the pools are independent connections, and each
+    // connection's router is detached first so a disposal cannot re-enter the bridge.
     await Promise.all(
       [...this.pools.values()].map((agent) => {
         this.detachAgentRouter(agent);
@@ -464,15 +540,47 @@ export class BridgeServer {
       if (!this.server) return resolve();
       const server = this.server;
       server.close(() => resolve());
-      // ★ Do not wait for connections that will never end on their own. `close()` only calls back
-      // once every socket is gone, and a client can hold a keep-alive connection — or an SSE stream
-      // it never closed — for as long as it likes. Measured as a teardown that blew a hook timeout in
-      // `tests/server.test.ts` on a test whose body had run in 0.4 s.
+      // ★ Do not wait for connections that will never end on their own.
+      //
+      // `close()` only calls back once every socket is gone, and a client can hold a keep-alive
+      // connection — or an SSE stream it never closed — for as long as it likes. Measured as a
+      // teardown that blew a 20 s hook timeout in `tests/server.test.ts` under the full suite's
+      // load, on a test whose body had run in 0.4 s. Closing the sockets makes teardown a function
+      // of what the bridge owns, not of what its clients do.
       server.closeAllConnections?.();
     });
   }
 
   // ---------------------------------------------------------------- routing
+
+  /**
+   * The secret behind the session cookie. Created once in the bridge's state directory, so the cookie
+   * OUTLIVES a password rotation — which is the difference between "reload works" and the measured
+   * `401 … cookie=yes` after a hard reload with a stale cookie.
+   */
+  private cookieSecret(): string {
+    if (this.options.webCookieSecret) return this.options.webCookieSecret;
+    try {
+      const path = join(serviceDir(), 'web-secret');
+      // ★ `existsSync` first: reading a file that is not there throws ENOENT, and the old `try`
+      // swallowed that into the per-process fallback — so the secret was never written and every
+      // restart invalidated every cookie, which is the very bug this change exists to remove.
+      if (existsSync(path)) {
+        const existing = readFileSync(path, 'utf8').trim();
+        if (existing.length >= 32) return existing;
+      }
+      const fresh = randomBytes(32).toString('hex');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, fresh, { mode: 0o600 });
+      return fresh;
+    } catch {
+      // A read-only state dir must not take the page down: a per-process secret still works for the
+      // life of this bridge, it simply does not survive a restart.
+      this.fallbackCookieSecret ??= randomBytes(32).toString('hex');
+      return this.fallbackCookieSecret;
+    }
+  }
+  private fallbackCookieSecret?: string;
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -487,6 +595,78 @@ export class BridgeServer {
       const qs = url.search && url.search !== '?' ? ` ${url.search}` : '';
       const summary = body === undefined ? '' : ` body=${JSON.stringify(body).slice(0, 120)}`;
       this.log(`[http] ${method} ${path}${qs}${summary}`);
+    }
+
+    // ★ A pairing link signs the browser in for one request; this hands it a cookie so the page's
+    // own `/api/*` fetches (and anything it opens next) do not re-prompt. Set before routing, so the
+    // page and the API both benefit.
+    if (this.options.webPassword && url.searchParams.has('auth_token') && passwordAccepted(req, this.options.webPassword)) {
+      res.setHeader(
+        'set-cookie',
+        authCookieHeader(req, cookieValue(this.cookieSecret())),
+      );
+      // ★ Say it out loud. In the owner's report — "typing the token URL works, a hard reload does
+      // not" — the decisive question is whether the answer to the token navigation actually carried
+      // `Set-Cookie`; with the service worker in play the navigation can be served from cache and
+      // never reach us at all. A line here separates "we did not mint it" from "the browser dropped
+      // it", which no amount of guessing at the client can.
+      this.log(`[web] minted the session cookie for ${req.socket.remoteAddress ?? '?'} (${method} ${path})`);
+    }
+
+    // ★★ The password guards `/api/*`, not just the page.
+    //
+    // Measured: with `--hostname 0.0.0.0` and a password set, a request from ANOTHER machine got
+    // `200` from `/api/info` with no credentials — the check existed only inside `serveWebUi`, which
+    // `/api/*` never reaches. So the page asked to sign in while the API behind it answered anyone:
+    // the agent's whole execution surface was open to the network, and only the HTML was locked.
+    //
+    // Static assets stay public (the page must be able to paint its own sign-in screen), which is
+    // the rule `docs/WEB-UI.md` §4.2 already states; it is only the implementation that disagreed.
+    if (
+      passwordRequiredFor({
+        path,
+        ...(this.options.webPassword ? { password: this.options.webPassword } : {}),
+        ...(req.socket.remoteAddress ? { remoteAddress: req.socket.remoteAddress } : {}),
+      })
+    ) {
+      if (!passwordAccepted(req, this.options.webPassword!) && !cookieMatches(req, this.cookieSecret())) {
+        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
+        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
+        // — and that difference is the whole question when a token link 401s.
+        const presented = req.headers.cookie ?? '';
+        const hasOurs = presented.split(';').some((part) => part.trim().startsWith(`${AUTH_COOKIE}=`));
+        const said = {
+          // `stale` = a cookie we recognise by name but cannot verify with the current secret, which
+          // is what "minted before the secret existed / for another secret" looks like.
+          cookie: !presented ? 'no' : cookieMatches(req, this.cookieSecret()) ? 'ok' : hasOurs ? 'stale' : 'other',
+          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
+          basic: req.headers.authorization ? 'yes' : 'no',
+          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
+        };
+        this.log(
+          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
+            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
+        );
+        // ★ No `WWW-Authenticate`. A browser turns a `401` that carries a Basic challenge into a
+        // native account/password dialog, and the token link then looks broken even though it is
+        // valid — measured twice on the owner's page: the navigation with `?auth_token=` answered
+        // 200 and set the cookie, but a service-worker-cached sub-request replayed an older 401 and
+        // the dialog appeared. Without the challenge the browser shows the body instead, and the
+        // page's own error state is what the user sees. `Authorization: Basic` is still ACCEPTED
+        // (scripts use it); it is simply not advertised.
+        // ★ A cookie can be STALE: it was minted for a password this bridge no longer has (the
+        // password rotated on an earlier restart), and because the page came from the service
+        // worker's cache it never received the fresh `Set-Cookie`. Measured: `cookie=yes` on a 401,
+        // with the link's token valid — the browser was presenting an old value. Clearing it here
+        // makes the next click on the pairing link self-heal instead of 401ing until the user finds
+        // the site data by hand.
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'set-cookie': `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`,
+        });
+        res.end(JSON.stringify({ error: 'authentication required' }));
+        return;
+      }
     }
 
     const json = (data: unknown, status = 200): void => {
@@ -518,7 +698,18 @@ export class BridgeServer {
     // it before it reaches us. The exported debug log shows exactly that:
     // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
     // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
-    res.setHeader('access-control-allow-origin', '*');
+    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
+    // `oc://renderer` needs and what every existing caller sees.
+    const allowed = this.options.corsOrigins;
+    const requestOrigin = req.headers['origin'];
+    res.setHeader(
+      'access-control-allow-origin',
+      allowed && allowed.length > 0
+        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
+          ? String(requestOrigin)
+          : allowed[0]!
+        : '*',
+    );
     res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
     res.setHeader(
       'access-control-allow-headers',
@@ -549,15 +740,11 @@ export class BridgeServer {
     // ── sessions ──────────────────────────────────────────────────────────
     if (path === '/api/session' && method === 'GET') {
       this.ensureSession(asked);
-      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
-      const askedParentId = query.get('parentID');
+      const askedParentId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('parentID');
       // The client remembers only the bridge-visible `ses_…` id, while ACP session/list
       // knows the agent's id and (when supplied) its title. Import titled entries once per
       // workspace so old conversations get a stable visible alias, their agent id is saved in
       // SessionMap, and clicking them can call session/load instead of inventing a blank tab.
-      if (askedParentId === null || askedParentId === 'null' || askedParentId === '') {
-        await this.discoverAgentSessions(envelopeDirectory);
-      }
       // ★ The query the client sends is part of the contract, not decoration. This route
       // used to answer with every session it held whatever was asked, which is invisible
       // while there is one session per workspace and wrong as soon as there are more: the
@@ -565,9 +752,72 @@ export class BridgeServer {
       // filters would start listing subagent sessions and archived ones among the
       // conversations. Semantics follow the published store
       // (`packages/core/src/session/store.ts`, `SessionStore.list`).
+      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
+      // ★ The list is map ∪ state, not state alone.
+      //
+      // The bridge only materialises a session when something loads it (a TUI tab, a resume, a
+      // prompt), so a fresh bridge listed ONE session while `session list` showed three — measured
+      // on the owner's machine after a restart: `/api/session` answered the charon session only.
+      // Native opencode's server owns its database, so its list is complete; ours has to say what it
+      // REMEMBERS, and the agent-side load happens when a row is opened — an implementation detail
+      // the user should not have to perceive, so these rows carry no "unloaded" marker.
+      const known = new Set(this.state.all().map((r) => r.session.id));
+      const binding = this.agentBinding();
+      const remembered = this.sessionMap
+        .entries()
+        .filter(
+          ([id, entry]) =>
+            !known.has(id) &&
+            entry.agent !== undefined &&
+            agentBindingKey(entry.agent) === agentBindingKey(binding),
+        )
+        .map(([id, entry]) => ({
+          id,
+          title: entry.title ?? id,
+          location: { directory: entry.directory ?? this.options.directory },
+          model: { id: 'default', providerID: PLACEHOLDER_BACKEND },
+          time: { created: entry.createdAt ?? entry.updatedAt, updated: entry.updatedAt },
+        }));
+      const listed = [
+        ...this.state.all().map((r) =>
+          r.session.model
+            ? r.session
+            : { ...r.session, model: { id: 'default', providerID: PLACEHOLDER_BACKEND } },
+        ),
+        ...remembered,
+      ];
       json({
         location: this.location,
-        data: sessionListQuery(this.state.all().map((r) => r.session), query),
+        // ★ Every row carries a `model`, even before one is known.
+        //
+        // `Session.Info.model` is a required reference, and clients decode it without a guard —
+        // docs/DESKTOP.md records the desktop failing on a row that lacked one. The bridge knows a
+        // real model only after the agent's catalog arrives; until then `/api/model` serves the
+        // placeholder, so a row that names the same placeholder resolves against the same catalog
+        // instead of being the one shape a client cannot read. `adoptCatalogModels()` replaces it
+        // as soon as the agent says what it is really using (the placeholder is not a "real model",
+        // so adoption still happens).
+        data: sessionListQuery(
+          listed.filter((row) => {
+            // ★ The web UI asks each PROJECT for its own sessions
+            // (`?location[directory]=<path>`), and answering with every session made every
+            // project show every conversation — measured on the owner's page: the metabase
+            // conversation appeared under all three projects. Native opencode owns one database
+            // and scopes the answer per location, so we filter the same way: canonical compare,
+            // because the client and the map spell a path differently (a trailing slash, a
+            // symlinked prefix). No parameter = the whole list, which is what the TUI asks for.
+            // ★ The web UI asks a project with a PLAIN `directory` query
+            // (`?limit=114&order=desc&parentID=null&directory=%2Fhome%2F…`), measured on the
+            // owner's page — not the `location[directory]` the desktop uses. Both spellings
+            // mean the same thing here; missing the plain one is why the first fix changed
+            // nothing on screen.
+            const asked = query.get('location[directory]') ?? query.get('directory');
+            if (!asked) return true;
+            const directory = row.location?.directory;
+            return typeof directory === 'string' && canonicalPath(directory) === canonicalPath(asked);
+          }),
+          query,
+        ),
         cursor: {},
       });
       return;
@@ -857,6 +1107,9 @@ export class BridgeServer {
         pid: process.pid,
         urls: [this.url()],
         paths: { tmp: tmpdir() },
+        // ★ A registered superset (see scripts/check-openapi.py's ALLOWED table). The launcher
+        // needs it at TUI exit, and in service mode this process is the only one that knows.
+        ...this.epilogueIds(),
       });
       return;
     }
@@ -1195,11 +1448,77 @@ export class BridgeServer {
       );
       const types = new URL(req.url ?? '/', 'http://localhost').searchParams.getAll('types').flatMap((value) => value.split(','));
       const wanted = types.map((value) => value.trim()).filter((value) => value.length > 0);
+      // ★ The spec says this list is "ordered by release date", and a TUI reads the FIRST row as
+      //   the default when it has nothing better — measured: with ACP there is no release date at
+      //   all (we send `time.released: 0` for every model, because ACP has no such field), so the
+      //   order was whatever the agent advertised, and a dsh session whose own
+      //   `configOptions.model` is `codemaker/deepseek-flash` DISPLAYED `deepseek-official/...`
+      //   simply because that provider came first.
+      //
+      //   The agent's current model is the one fact we DO have about "default", so it leads. The
+      //   rest keep the agent's order.
       located(wanted.length === 0 || wanted.includes('chat') ? models : []);
       return;
     }
+    if (path === '/api/model/default' && method === 'GET') {
+      // ★ `data` is ONE `Model.Info` or null (the spec's shape), never a list.
+      //
+      // Falling through to the catch-all answered `{location, data: []}` — a well-shaped envelope
+      // with an EMPTY ARRAY where the schema promises an object — so the TUI got no default at all
+      // and fell back to the first entry of `/api/model`. Measured with dsh: the agent's own
+      // `configOptions.model` was `codemaker/deepseek-flash` (the session's `model` said so too),
+      // while the TUI showed `deepseek-official/DeepSeek-V4.1-Flash` — the list's first row. Every
+      // new session therefore STARTED on one model and DISPLAYED another.
+      //
+      // The answer is the focused session's own model when it has one (a resumed or adopted
+      // session carries the agent's real choice), else the catalog's first real entry.
+      // ★ This is the FIRST request the TUI makes — before any session exists — so the catalog is
+      //   still the `acp/default` placeholder and every lookup below fails. `/api/model` already
+      //   starts the agent for exactly this reason; without doing it here the answer is a truthful
+      //   `null` that the TUI reads as "no default" and replaces with the LIST'S FIRST ROW.
+      const focused = this.focusRecord();
+      if (this.modelCatalog(focused).models.every((m) => !this.isRealModel(m))) {
+        await this.ensureCatalogSession(focused, asked, 'the default model');
+      }
+      // Any session that carries a model will do: one bridge drives one agent, so they agree. The
+      // order of `state.all()` is not the order sessions were touched, so "the last one" is not a
+      // safe way to pick — the first with a real model is.
+      const catalog = this.modelCatalog().models;
+      const findEntry = (p?: string, m?: string): Record<string, unknown> | undefined =>
+        p && m
+          ? catalog.find(
+              (model) =>
+                String(model['providerID'] ?? '') === p &&
+                String(model['modelID'] ?? model['id'] ?? '') === m,
+            )
+          : undefined;
+      let entry: Record<string, unknown> | undefined;
+      for (const record of this.state.all()) {
+        entry = findEntry(record.model?.providerID, record.model?.modelID);
+        if (entry) break;
+      }
+      if (!entry) {
+        const fallback = this.defaultModel();
+        entry = findEntry(fallback?.providerID, fallback?.modelID);
+      }
+      located(entry ?? null);
+      return;
+    }
     if (path === '/api/provider') {
-      located(this.modelCatalog().providers);
+      // ★ The client builds its model picker AND its DEFAULT from THIS route, not from
+      //   `/api/model`: each provider carries its own `models[]`, and the first model of the first
+      //   provider is what a fresh screen displays. Measured on the real TUI — reordering
+      //   `/api/model` changed nothing while the footer kept naming the agent's first provider's
+      //   first model (`deepseek-official`/`deepseek-flash`) even though the session's own model
+      //   was `codemaker/deepseek-flash`; narrowing this route to one provider was what moved it.
+      //
+      //   So the same rule as `/api/model` applies here: the agent's current model leads. Its
+      //   provider goes first, and inside that provider the current model goes first.
+      const focused = this.focusRecord();
+      if (this.modelCatalog(focused).models.every((m) => !this.isRealModel(m))) {
+        await this.ensureCatalogSession(focused, asked, 'the provider catalog');
+      }
+      located(this.modelCatalog(focused).providers);
       return;
     }
     if (
@@ -1498,8 +1817,16 @@ export class BridgeServer {
       return;
     }
     if (path === '/api/worktree') {
-      if (method === 'GET') json([{ directory: this.options.directory }]);
-      else noContent();
+      if (method === 'GET') {
+        // ★ A project's WORKTREES are the managed sandboxes it created; we never create any, so the
+        // honest answer is an empty list. This used to answer `[{ directory: this.options.directory }]`
+        // — the bridge's own directory — for EVERY project, and the web UI feeds this list into the
+        // directories a project's session view covers (`projectSessionDirectories` = worktree +
+        // worktrees + sandboxes). Measured on the owner's page: selecting charon-interface-optimizer
+        // showed the metabase conversation, because metabase was returned as one of charon's
+        // worktrees (and metabase's own view looked clean, since there the duplicate collapsed).
+        json([]);
+      } else noContent();
       return;
     }
     if (path === '/api/worktree/refresh') {
@@ -1544,10 +1871,30 @@ export class BridgeServer {
       json({ output: null });
       return;
     }
+    // A job list is per session (`?sessionID=`), and opening it is a foreground signal for that
+    // session. The bridge runs no jobs, so the honest answer is the empty list.
     if (path === '/api/experimental/job' && method === 'GET') {
       const jobSessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionID');
       if (jobSessionId && this.state.get(jobSessionId)) this.promoteForeground(jobSessionId);
       located([]);
+      return;
+    }
+    // ★ Everything under `/api/` is OURS, always — including the routes we do not implement, which
+    // answer the shaped empty envelope the clients expect. The web UI's page and assets are the
+    // only things taken from elsewhere, and they live outside `/api/`. See docs/WEB-UI.md.
+    // ★ Either half of the web-UI configuration turns the page on: a URL someone named, or a
+    //   resolver that will ask the service for one on first use. Checking only the URL made a
+    //   daemon answer `404` for the page while its resolver sat unused (measured).
+    if (!path.startsWith('/api/') && (this.options.webProxy || this.options.webProxyResolver)) {
+      if (path === '/sw.js') {
+        // ★ Not gated and not cached. See SELF_DESTRUCT_SW: this is how a stale worker gets replaced
+        // by one that unregisters itself, which is the only way a cached shell stops shadowing the
+        // bridge (the owner's HAR: 55 requests, zero cookies, zero Set-Cookie, mixed 200/401).
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(BridgeServer.SELF_DESTRUCT_SW);
+        return;
+      }
+      await this.serveWebUi(req, res, method, path);
       return;
     }
     this.log(`[bridge] unhandled route: ${method} ${path}`);
@@ -1556,6 +1903,122 @@ export class BridgeServer {
       return;
     }
     json({ error: `not implemented: ${method} ${path}` }, 404);
+  }
+
+  /**
+   * Serve the web UI: the page and its assets from the configured helper, everything else from the
+   * answers above.
+   *
+   * ★ The password rule is about WHERE the request came from, not which client it is: the TUI and
+   * the desktop connect over loopback and send no credentials, and demanding one of them would
+   * break every existing setup. A page on a routable port is a different matter — that is a URL a
+   * person bookmarks, and everything behind it can drive the agent.
+   *
+   * ★ Assets stay public even when the password is required, exactly as on a real `opencode serve`:
+   * the page has to paint before it can ask for one, and nothing in an asset is a secret.
+   */
+  /**
+   * A service worker that deletes itself.
+   *
+   * ★ Measured from the owner's HAR (55 entries): **no request carried a cookie, no response carried
+   * `Set-Cookie`, and no request carried `?auth_token=`** — yet some `/api/*` calls answered 200.
+   * The only way that happens is the service worker serving a cached shell and cached API answers;
+   * the token navigation never reached the bridge, so the session cookie was never minted, and the
+   * 401s were the requests the worker does not cache. Re-typing the link cannot fix that, and the
+   * worker's own script is behind the same password, so it cannot even update.
+   *
+   * So the bridge answers `/sw.js` itself, WITHOUT auth and WITHOUT caching, with a worker whose
+   * whole job is `unregister()` + `caches.delete()`: the browser's update check fetches it, installs
+   * it, it unregisters the registration and clears the caches, and the next navigation goes to the
+   * network — where the pairing link works and mints the cookie. Nothing here serves the TUI; the
+   * client has no use for a worker of ours.
+   */
+  private static readonly SELF_DESTRUCT_SW = [
+    "self.addEventListener('install', () => { self.skipWaiting() })",
+    "self.addEventListener('activate', (event) => {",
+    '  event.waitUntil((async () => {',
+    '    try { await self.registration.unregister() } catch (error) {}',
+    '    try {',
+    '      const keys = await caches.keys()',
+    '      await Promise.all(keys.map((key) => caches.delete(key)))',
+    '    } catch (error) {}',
+    '    try {',
+    '      const clients = await self.clients.matchAll({ type: "window" })',
+    '      await Promise.all(clients.map((client) => client.navigate(client.url)))',
+    '    } catch (error) {}',
+    '  })())',
+    '})',
+    '',
+  ].join('\n');
+
+  private async serveWebUi(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    method: string,
+    path: string,
+  ): Promise<void> {
+    // Resolve once and remember: a page load is dozens of asset requests, and asking the
+    // service each time would be a round trip per file for an answer that only changes when the
+    // helper dies — and then the fetch fails and the next request resolves again.
+    if (this.resolvedWebProxy === undefined && this.options.webProxyResolver) {
+      try {
+        this.resolvedWebProxy = await this.options.webProxyResolver();
+      } catch (error) {
+        this.log(`[web] could not start the web-UI helper: ${String(error)}`);
+        this.resolvedWebProxy = null;
+      }
+    }
+    const proxy =
+      this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
+    if (!proxy) {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(`not implemented: ${method} ${path}`);
+      return;
+    }
+    // Only a GET (or HEAD) can paint a page; anything else is a client mistake, said plainly.
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, HEAD' });
+      res.end(`${method} is not supported for the web UI\n`);
+      return;
+    }
+    // ★ `/api/*` is answered above and never reaches here — that is enforced by the caller, and
+    // re-checked because a proxy that swallows the API would silently serve opencode's sessions
+    // instead of the agent's.
+    if (path.startsWith('/api/')) {
+      res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('internal: /api/* must never be proxied\n');
+      return;
+    }
+
+    const password = this.options.webPassword;
+    const isPage = path === '/' || path === '/index.html';
+    // The worker script is how a stale client gets UNSTUCK, so it must never need a credential.
+    const isWorker = path === '/sw.js';
+    if (password && !isLoopback(req) && !isWorker) {
+      if (!passwordAccepted(req, password) && !cookieMatches(req, this.cookieSecret())) {
+        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
+        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
+        // — and that difference is the whole question when a token link 401s.
+        const said = {
+          cookie: req.headers.cookie ? 'yes' : 'no',
+          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
+          basic: req.headers.authorization ? 'yes' : 'no',
+          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
+        };
+        this.log(
+          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
+            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
+        );
+        // Same reasoning as the `/api/*` gate above: no Basic challenge, so a browser cannot raise
+        // the native login dialog. The page's own text is the whole answer.
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Authentication required\n');
+        return;
+      }
+    }
+    const status = await forwardStatic(req, res, { base: proxy });
+    // One line per asset is noise; the page itself and anything that failed is worth seeing.
+    if (isPage || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
   }
 
   private async handleSessionRoute(
@@ -1575,14 +2038,21 @@ export class BridgeServer {
     // behaviour of this surface and what AGENTS.md rule 3 asks for. The client's own
     // sequence works out — it asks for the session first, which adopts it, and by the time
     // it asks for the transcript the session exists.
-    if (!record && rest === '') {
+    // ★ `/message` is allowed to adopt as well, and ONLY for an id we can trust (a map entry, or an
+    // agent-native UUID). The web UI asks for a session's history BEFORE its body — measured:
+    // `GET …/message → 404`, then `GET …/:id → 200` (which adopted), and the page never re-asked, so
+    // the conversation rendered empty. The TUI asks in the other order, which is why this never
+    // showed there. Anything untrustworthy still answers 404 for a subroute, as before.
+    const subrouteMayAdopt = rest === '/message';
+    if (!record && (rest === '' || subrouteMayAdopt)) {
       // The client remembers sessions across runs — that is where a tab for a session from
       // a previous bridge comes from — and asks for it by the id it saw. A fresh bridge
       // holds no such record, and answering 404 makes the client show "Error" and drop the
       // tab. The agent may well know that session: `session/load` is the stable method for
       // exactly this, so adopt the id and let the normal resume path do the work. If the
-      // agent does not know it either, the restore path says so loudly and starts a fresh
-      // conversation, titled `[new conversation] …` rather than pretending it is the old one.
+      // agent does not know it either, the restore path says so loudly and leaves the record
+      // UNBOUND (no new conversation is created here — the first prompt is what creates one,
+      // which is also what a native `opencode --session <unknown-id>` does).
       if (this.deletedSessions.has(sessionId)) {
         json({ error: 'session was deleted', sessionID: sessionId }, 404);
         return;
@@ -1633,7 +2103,7 @@ export class BridgeServer {
       }
       const foreign =
         rememberedAgent !== undefined &&
-        agentBindingLabel(rememberedAgent) !== agentBindingLabel(ownAgent);
+        agentBindingKey(rememberedAgent) !== agentBindingKey(ownAgent);
       // ★ One client = one agent (owner, 2026-10-19). The old behaviour spawned the
       // session's OWN agent here, which is how a dsh launch could show an opencode tab
       // and then offer opencode's models to a new dsh session. The TUI's state is now
@@ -2174,8 +2644,34 @@ export class BridgeServer {
       // reopened client — found the half-built agent, skipped the wait, and served an
       // empty transcript. Measured twice under the full gate and once by hand: the log
       // shows `-> 200 /message` *before* `load answered`.
-      const isSessionReady = () => this.isSessionReady(record.session.id);
-      if (record.acpSessionId && !isSessionReady()) {
+      //
+      // ★ NEVER answer `200 []` for a session that has a transcript but has not loaded yet.
+      //
+      // The old shape answered an empty list when another tab held the load slot (the
+      // "lazy" path), betting that switching tabs would re-read. It does not: the client's
+      // `createSync()` treats any HTTP 200 as final, caches `session.message:<id> = true`
+      // with whatever came back — `[]` included — and never asks again for the life of the
+      // TUI. So every background tab went permanently blank, surviving even a restart
+      // because the cache is keyed by session id. Reported upstream and fixed there by
+      // serialising instead of answering.
+      //
+      // Serialising keeps the property the lazy path existed for: `session/load` is still
+      // ONE at a time, so a workspace-locking backend (dsh) never sees two concurrent
+      // loads. What changes is that a waiting tab now waits its turn and then gets its own
+      // real transcript, instead of being handed an empty one.
+      //
+      // There is no race into a second concurrent load: nothing between being granted
+      // the slot (`loadTranscriptWithPriority` returns) and `loadTranscript` claiming it
+      // awaits.
+      // (the check itself lives on the class now — the loading-notice scheduler needs it too)
+      // ★ "Ready" must mean BOUND. An agent can be attached while the record has no agent session
+      // (a failed restore unbinds it and leaves the agent cached so the first prompt can create in
+      // it), and treating that as ready made `/message` serve an empty transcript forever — the
+      // retry on the next read never ran. Unbound always means "attempt the load again".
+      const isSessionReady = () => this.isSessionReady(record.session.id) && record.acpSessionId !== undefined;
+      // ★ Not `record.acpSessionId && …`: an unbound record (a failed restore) is exactly the
+      // case that must try again on the next read. `isSessionReady` already requires a binding.
+      if (!isSessionReady()) {
         // ★ Serialize transcript loads (single-flight), never answer 200 [] while
         // another tab is loading.
         //
@@ -3126,6 +3622,8 @@ export class BridgeServer {
     return { providerID, modelID };
   }
 
+
+
   private defaultModel(): { providerID: string; modelID: string } | undefined {
     const entry = this.modelCatalog().models.find((model) => this.isRealModel(model));
     if (!entry) return undefined;
@@ -3230,21 +3728,6 @@ export class BridgeServer {
   }
 
   /**
-   * Import the agent's own sessions for a directory (`session/list`), so the
-   * client's session list shows them and `-c`/`--continue` can pick the latest.
-   *
-   * The public entry for the launcher's `--continue`: the TUI's -c asks
-   * `GET /api/session?limit=1&order=desc` and navigates to the first row —
-   * without the import the answer is empty on a fresh bridge (it holds nothing
-   * in memory), so "continue the last session" opened a blank conversation
-   * instead. Importing up front is the same discovery GET /api/session already
-   * does lazily; this just makes it happen before the TUI asks.
-   */
-  discoverSessions(directory: string): Promise<void> {
-    return this.discoverAgentSessions(directory);
-  }
-
-  /**
    * The session the user actually PROMPTED this run, for the launcher's exit
    * epilogue — read from memory, not over HTTP.
    *
@@ -3255,6 +3738,22 @@ export class BridgeServer {
    * shutdown was quick. The launcher holds the server object, so it can just
    * ask the memory the prompt path wrote.
    */
+  /**
+   * The two ids the exit epilogue ranks, as plain data.
+   *
+   * ★ Needed because in SERVICE mode the launcher's own `BridgeServer` never sees a request: the
+   * TUI talks to the bridge inside the service, so `promptedSessionId()` there stayed `undefined`
+   * and the epilogue fell through to the native `opencode -s …` line — the one thing that line
+   * exists to prevent. `/api/info` carries them (a registered superset), and the launcher reads
+   * them from the URL it is attached to.
+   */
+  epilogueIds(): { prompted?: string; viewed?: string } {
+    return {
+      ...(this.lastPromptedSessionId ? { prompted: this.lastPromptedSessionId } : {}),
+      ...(this.lastViewedSessionId ? { viewed: this.lastViewedSessionId } : {}),
+    };
+  }
+
   promptedSessionId(): string | undefined {
     return this.lastPromptedSessionId;
   }
@@ -3353,6 +3852,10 @@ export class BridgeServer {
     const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
     const option = effortOptions.find(isEffortOption);
     if (!targetVariant) {
+      // ★ An omitted variant is "the caller has no opinion", NOT "go back to default" — only an
+      // EXPLICIT clear reaches this method with `undefined`, and that one resets the backend effort.
+      // (Measured: the client re-posts agent + model before every prompt, and coercing that re-post
+      // to `default` produced `Switched variant to high → default → high` around the first prompt.)
       if (!previousVariant || !option) return;
       const choices = selectChoicesOf(option);
       const resetValue = this.defaultResetEffort(choices, agent, acpSessionId);
@@ -3475,12 +3978,6 @@ export class BridgeServer {
   }
 
   /**
-   * The last session the client read or focused, for the exit epilogue's
-   * fallback tier. Kept separate from `promptedSessionId()` so the ranking lives
-   * in one readable place (`epilogueSessionId` in the launcher) instead of
-   * hiding inside an accessor.
-   */
-  /**
    * Append a non-conversation notice to a session's transcript.
    *
    * Projected as the client's `Session.Message.System`, which the TUI renders as a
@@ -3508,122 +4005,14 @@ export class BridgeServer {
     return this.lastViewedSessionId;
   }
 
-  private async discoverAgentSessions(directory: string): Promise<void> {
-    if (this.discoveredSessionDirectories.has(directory)) return;
-    const inFlight = this.discoveringSessionDirectories.get(directory);
-    if (inFlight) return inFlight;
 
-    const discover = (async () => {
-      const agent = new AcpClient({
-        command: this.options.command,
-        args: this.options.args ?? [],
-        cwd: directory,
-        env: this.options.env,
-        onLog: (line) => this.log(`[acp:session-list] ${line}`),
-      });
-      try {
-        // initialize spawns the agent — and the agent may create a shell
-        // session right on startup (measured: dsh's session/new on init). So
-        // the "before" snapshot must come AFTER initialize but BEFORE any
-        // list... which is impossible when the shell is born by initialize
-        // itself. What IS observable: the sessions that appear between two
-        // consecutive lists done by THIS connection, minus nothing — the
-        // shell dsh creates on initialize exists already by the first list.
-        // So a snapshot cannot separate "born by us" from "born earlier".
-        //
-        // The workable rule, measured on dsh's store: a shell session has NO
-        // messages (≤8 journal lines: session header + presets + policies).
-        // The list result carries no counts, but a subsequent session/load of
-        // a shell replays ZERO updates — and load is how -c's pick gets its
-        // history anyway. Sessions that load empty are therefore filtered at
-        // the point that matters: they are not IMPORTED, so they never reach
-        // the TUI's list, so -c cannot pick them.
-        await agent.initialize();
-        if (!agent.capabilities.listSessions) {
-          this.log('[bridge] session/list unavailable: agent did not advertise sessionCapabilities.list');
-          return;
-        }
-        const sessions = await agent.listSessions(directory);
-        const location: Location = {
-          directory,
-          project: { id: projectIdFor(directory), directory, canonical: directory },
-        };
-        let imported = 0;
-        for (const session of sessions) {
-          // An untitled list of every backend UUID would make the tab bar worse. Import the
-          // conversations the backend has named; newly-created bridge sessions are already in
-          // state and become titled through the normal session_info_update path.
-          const title = session.title?.trim();
-          if (!title || session.cwd !== directory) continue;
-          // A session the agent titled but whose LAST conversation predates
-          // this map is still a real one. But a session that is titled YET
-          // unknown to the map AND born this very second is this discovery
-          // connection's own shell (dsh creates one on initialize; measured:
-          // 37 empty shells in one workspace from successive probes) — and
-          // that shell, "newest" by creation time, is what -c kept picking
-          // over the real conversation. The map is written only on real use,
-          // so an unmapped session titled milliseconds after the connection
-          // spawned is a shell with near-certainty. Skip it: it never reaches
-          // the TUI's list, so -c cannot pick it.
-          // ★ The map decides, and ONLY the map.
-          //
-          // The `?? \`ses_acp_${…}\`` fallback gave an alias to EVERY titled session the
-          // agent listed, so the agent's own private conversations were adopted as this
-          // bridge's. Measured with one third-party dsh ACP profile: `session/list` returns 22
-          // sessions for one directory, 21 of them titled "You are a careful implementer."
-          // — dsh's internal ones. Every one became a map row, a TUI tab and a
-          // `session.created` event; `-c` then restored them beside the conversation the
-          // user wanted, and the ghost tab was frequently the one focused.
-          //
-          // This runs on `GET /api/session`, which the TUI issues at startup, so the
-          // pollution re-appeared on every launch and survived cleaning the map — the only
-          // fix is to stop inventing ids. A session the map does not pair was never created
-          // through this bridge, and ACP gives no way to tell a user's conversation from an
-          // agent's own, so adopting either means adopting both.
-          const visibleId = this.sessionMap.visibleIdFor(session.sessionId, directory);
-          if (!visibleId) continue;
-          const time = resolveSessionTime(session.updatedAt, this.sessionMap.timesFor(visibleId));
-          const record = this.state.createSession(location, title, visibleId, time);
-          if (record.messages.length === 0 && (!record.history || record.timeSynthesized) && time?.updated !== undefined) {
-            record.session.time.updated = time.updated;
-            record.session.time.created = time.created ?? time.updated;
-            record.timeSynthesized = false;
-          }
-          record.directory = directory;
-          this.bindAgentSessionId(record, session.sessionId);
-          record.session.title = title;
-          this.restoreRememberedSession(record, visibleId);
-          this.sessionMap.rememberBoth(
-            visibleId,
-            session.sessionId,
-            directory,
-            title,
-            this.agentBinding(),
-          );
-          // Do NOT emit `session.created` for preexisting historical sessions discovered
-          // via `session/list`. opencode's `createData` store (`data.ts`) treats
-          // `session.created` as a brand-new empty session and calls
-          // `sync.complete("session.message:" + id)` / `sync.complete("session.pending:" + id)`,
-          // permanently suppressing `/message` fetches and rendering blank transcripts on
-          // tab switch or `/resume`. `GET /api/session` awaits `discoverAgentSessions()`
-          // and returns these sessions directly in the HTTP response.
-          imported += 1;
-        }
-        this.sessionMap.flush();
-        if (imported > 0) this.log(`[bridge] session/list imported ${imported} titled session(s) for ${directory}`);
-      } catch (err) {
-        // Discovery is additive. A generic agent may not support it, may be slow or may have
-        // a broken store; the bridge's own new-session path must remain usable either way.
-        this.log(`[bridge] session/list discovery failed for ${directory}: ${String(err)}`);
-      } finally {
-        this.discoveredSessionDirectories.add(directory);
-        this.discoveringSessionDirectories.delete(directory);
-        await agent.dispose().catch(() => undefined);
-      }
-    })();
-    this.discoveringSessionDirectories.set(directory, discover);
-    return discover;
-  }
+  /**
+   * The last session the client read or focused, for the exit epilogue's
+   * fallback tier. Kept separate from `promptedSessionId()` so the ranking lives
+   * in one readable place (`epilogueSessionId` in the launcher) instead of
+   * hiding inside an accessor.
+   */
+
 
   private ensureSession(requestedDirectory?: string | null): SessionRecord {
     const existing = this.state.all()[0];
@@ -3912,7 +4301,17 @@ export class BridgeServer {
     this.promptsInFlight.add(record.session.id);
     let started: { agent: AcpClient; sessionId: string };
     try {
-      started = await this.ensureAgent(record);
+      started = await this.ensureAgent(record, { create: true });
+      // ★ THE first prompt is what creates the agent session for a record whose restore
+      // FAILED. `abandonRestore` left it remembered but unbound (`acpSessionId` cleared), so
+      // a further `ensureAgent` runs the "no acpSessionId" branch — `session/new`, the pairing
+      // written, the catalog adopted — and the turn proceeds. Two calls can be needed because
+      // this prompt may have joined the in-flight failed load (the eager `-s` startup
+      // attempt): that attempt resolves without a session by design, and only a prompt may
+      // create one. Bounded: three attempts cannot loop forever on a broken agent.
+      for (let retry = 0; retry < 2 && record.acpSessionId === undefined; retry += 1) {
+        started = await this.ensureAgent(record, { create: true });
+      }
     } catch (err) {
       this.promptsInFlight.delete(record.session.id);
       // ★ A turn that cannot BEGIN used to fail on the wire only: the request
@@ -4598,9 +4997,18 @@ export class BridgeServer {
    * is then the one piece of identity that is always true and reproducible — it is what
    * the user typed — and it beats the `acp` placeholder, which tells them nothing. It is
    * shown as a single line: secrets in named flags are masked, long commands truncated.
+   *
+   * ★ It must be the command the USER TYPED, never the executable it resolved to. Building it
+   * from `options.command` read the resolved binary path — `dsh fish` became
+   * `…/@deepseek-ai/dsh/lib/bin.js fish`, and because `displayAgentCommand` keeps only the
+   * basename, the footer/`/api/agent`/message rows said `bin.js fish` (measured on the owner's
+   * host: a restored endpoint registered by binary path produced exactly that label). Identity and
+   * executable are two different strings; `agentBinding()` is the one that speaks identity, so the
+   * map, the "this session belongs to …" guard and this name all compare the same spelling.
    */
   private launchName(): string {
-    const command = [this.options.command, ...(this.options.args ?? [])].filter(Boolean).join(' ');
+    const binding = this.agentBinding();
+    const command = [binding.command, ...binding.args].filter(Boolean).join(' ');
     return displayAgentCommand(command) || PLACEHOLDER_BACKEND;
   }
 
@@ -4749,6 +5157,17 @@ export class BridgeServer {
     }
     const prevOptions = agent.configOptionsFor(record.acpSessionId);
     const prevModeOpt = prevOptions.find(isModeOption);
+    {
+      // One line per update: which option changed and to what. Without it "the variant flickered
+      // three times" has no evidence to look at — the TUI's `Switched variant to X` lines come from
+      // `emitModelUpdated` below, and WHICH update produced each one is invisible from outside.
+      const effort = options.find(isEffortOption);
+      const model = options.find((o) => o.category === 'model' || (o.id ?? o.configId) === 'model');
+      this.log(
+        `[bridge] config_option_update: model=${String(model?.currentValue ?? '?')} ` +
+          `effort=${String(effort?.currentValue ?? '(none)')} (${options.length} option(s))`,
+      );
+    }
     const prevModeChoiceIds = prevModeOpt
       ? selectChoicesOf(prevModeOpt).map((c) => c.value).join('\u0000')
       : '';
@@ -4978,7 +5397,13 @@ export class BridgeServer {
     if (this.agentRouters.has(agent)) return;
     const onUpdate = (acpSessionId: string, update: SessionUpdate): void => {
       const target = this.recordForAgentSession(acpSessionId);
-      if (!target || this.agents.get(target.session.id) !== agent) return;
+      if (!target || this.agents.get(target.session.id) !== agent) {
+        // "never degrade silently": with one connection per agent program, a frame whose ACP
+        // session no record owns is the shape the unbound-tab leak used to take. One line per
+        // session id, because a replay is thousands of frames.
+        this.noteUnroutedSession(acpSessionId);
+        return;
+      }
       const translator = this.attachTranslator(target, agent);
       this.applyAgentUpdate(target, agent, translator, update);
     };
@@ -4990,6 +5415,51 @@ export class BridgeServer {
     agent.on('update', onUpdate);
     this.wireAgentLogging(agent);
   }
+
+  /**
+   * Does one frame from the (shared) agent connection belong to THIS record?
+   *
+   * ★ Not "is there a binding?". `AcpClient` is pooled per agent program, so one connection
+   * carries several records' sessions and a listener must decide per frame. The old test —
+   * `if (record.acpSessionId && sessionId !== record.acpSessionId) return;` — accepted EVERYTHING
+   * for a record with no binding. Measured on the owner's host after `cbc8976`: the unbound tab
+   * (a failed restore) took the loaded conversation's whole `session/load` replay, rendered it as its own
+   * transcript (3179 updates) and spun forever, because the first chunk called `beginTurn` and no
+   * prompt would ever call `endTurn`.
+   *
+   * The one legitimate window for an unbound record is its own `session/new` (notifications for
+   * the fresh id arrive before the response names it). `bindingNewSession` is exactly that window,
+   * and even inside it a session another record already owns is not ours.
+   */
+  private ownsAgentSession(record: SessionRecord, agentSessionId: string): boolean {
+    if (record.acpSessionId !== undefined) return agentSessionId === record.acpSessionId;
+    if (record.bindingNewSession !== true) return false;
+    const owner = this.bridgeIdForAgentSession(agentSessionId);
+    return owner === undefined || owner === record.session.id;
+  }
+
+  /** Report the FIRST foreign frame of a `record × agent session` pair; a replay has thousands. */
+  private noteForeignUpdate(record: SessionRecord, agentSessionId: string): void {
+    const key = `${record.session.id}\u0000${agentSessionId}`;
+    if (this.foreignUpdatesReported.has(key)) return;
+    this.foreignUpdatesReported.add(key);
+    this.log(
+      `[bridge] ignoring updates for '${agentSessionId}' on '${record.session.id}': this tab has no ` +
+        `agent session yet, and one agent connection carries every tab`,
+    );
+  }
+
+  /** Report a frame whose ACP session no record on this connection owns; once per session id. */
+  private noteUnroutedSession(agentSessionId: string): void {
+    const key = `\u0000${agentSessionId}`;
+    if (this.foreignUpdatesReported.has(key)) return;
+    this.foreignUpdatesReported.add(key);
+    this.log(
+      `[bridge] ignoring updates for '${agentSessionId}': no tab on this connection owns it ` +
+        `(one agent connection carries every tab)`,
+    );
+  }
+
 
   /** Handle one `opencode/session/child_update` (or synthetic local tap event) for `rootAcpSessionId`. */
   private handleChildUpdate(
@@ -5191,28 +5661,6 @@ export class BridgeServer {
     if (!options?.skipOutOfTurnSettle && !this.promptsInFlight.has(record.session.id) && record.busy) {
       this.scheduleOutOfTurnSettle(record, agent);
     }
-  }
-
-  /**
-   * Open a fresh ACP session, bind `record.acpSessionId`, ensure the translator is
-   * wired, and replay any pre-response `session/update` notifications for that id.
-   */
-  private async openNewAgentSession(
-    record: SessionRecord,
-    agent: AcpClient,
-    directory: string,
-  ): Promise<SessionNewResponse> {
-    const session = await agent.newSession(directory);
-    if (this.deletedSessions.has(record.session.id)) {
-      agent.takeEarlyUpdates(session.sessionId);
-      await this.abortIfDeleted(record, agent, session.sessionId);
-    }
-    this.bindAgentSessionId(record, session.sessionId);
-    const translator = this.attachTranslator(record, agent);
-    for (const update of agent.takeEarlyUpdates(session.sessionId)) {
-      this.applyAgentUpdate(record, agent, translator, update);
-    }
-    return session;
   }
 
   private clearOutOfTurnTimer(sessionId: string): void {
@@ -5691,25 +6139,67 @@ export class BridgeServer {
       );
       if (first > 0) models.unshift(...models.splice(first, 1));
     }
-    return { models, providers: [...providers.values()] };
+
+    // ★ ONE entry per model id.
+    //
+    // `Model.Info.id` is the bare model id, and two providers can advertise the SAME one — dsh
+    // offers `deepseek-flash` on both `codemaker` and `deepseek-official`. The client resolves its
+    // current model by `id` alone, so with two candidates it picks whichever it met first and
+    // reports that provider forever, whatever the list order says: measured on the real TUI, a
+    // session whose own model was `codemaker/deepseek-flash` displayed
+    // `DeepSeek-V4.1-Flash  deepseek-official`, and reordering either catalog route changed
+    // nothing — while removing ONLY the colliding entry fixed it and kept the other 54.
+    //
+    // So the agent's own provider wins the id, and the duplicate is not offered. That is not a
+    // loss of choice the client could act on: the two entries are indistinguishable to it, so
+    // offering both means neither can be selected reliably. Everything else is untouched.
+    const agentCurrent = live
+      .map(({ record, agent }) =>
+        record.acpSessionId ? modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId)) : undefined,
+      )
+      .find((model) => model?.providerID && model.modelID);
+    const currentKey = agentCurrent ? `${agentCurrent.providerID}/${agentCurrent.modelID}` : undefined;
+    const keepByKey = new Set<string>();
+    const deduped: Array<Record<string, unknown>> = [];
+    const byId = new Map<string, Array<Record<string, unknown>>>();
+    for (const model of models) {
+      const id = String(model['id'] ?? model['modelID'] ?? '');
+      const bucket = byId.get(id);
+      if (bucket) {
+        bucket.push(model);
+        continue;
+      }
+      byId.set(id, [model]);
+    }
+    for (const [id, bucket] of byId) {
+      const chosen =
+        (currentKey
+          ? bucket.find((m) => `${String(m['providerID'])}/${String(m['modelID'] ?? m['id'])}` === currentKey)
+          : undefined) ?? bucket[0]!;
+      deduped.push(chosen);
+      keepByKey.add(`${String(chosen['providerID'])}/${String(chosen['modelID'] ?? chosen['id'] ?? id)}`);
+    }
+    if (deduped.length !== models.length) {
+      this.log(
+        `[bridge] catalog: ${models.length - deduped.length} model id(s) offered by more than one provider; ` +
+          `keeping ${currentKey ? `the agent's own provider where it applies, else the first` : 'the first'} ` +
+          `(the client resolves a model by its bare id, so a duplicate can only be picked wrong)`,
+      );
+    }
+    const providersOut = [...providers.values()].map((provider) => {
+      const list = Array.isArray(provider['models'])
+        ? (provider['models'] as Array<Record<string, unknown>>)
+        : [];
+      return {
+        ...provider,
+        models: list.filter((m) =>
+          keepByKey.has(`${String(provider['id'])}/${String(m['modelID'] ?? m['id'])}`),
+        ),
+      };
+    });
+    return { models: deduped, providers: providersOut };
   }
 
-  /**
-   * Persist a visible→agent pairing the map does not know yet.
-   *
-   * ★ Why this exists: a restore that succeeds is a FACT about the pairing, and
-   * the map is the only place it survives the process. Two cases had no entry:
-   * `-c` (the launcher synthesises a `ses_acp_…` visible id from the agent's own
-   * session list) and a resume by an agent-native id. The exit epilogue then
-   * handed the user a `-s <id>` line naming an id the map had never heard of —
-   * which now fails loudly at startup ("unknown session id") instead of silently
-   * opening a blank conversation.
-   *
-   * `missingOnly` is for the recovery path: when the map ALREADY points at the
-   * conversation the user asked for, a failed load must not move that pointer to
-   * the fresh session we started instead — the next run should try the real one
-   * again. It only fills in a pairing that did not exist at all.
-   */
   /**
    * Record that this conversation was advanced, for `-c`'s recency ranking.
    *
@@ -5732,11 +6222,26 @@ export class BridgeServer {
     this.sessionMap.flush();
   }
 
+  /**
+   * Persist a visible→agent pairing the map does not know yet.
+   *
+   * ★ Why this exists: a restore that succeeds is a FACT about the pairing, and
+   * the map is the only place it survives the process. Two cases had no entry:
+   * `-c` (the launcher synthesises a `ses_acp_…` visible id from the agent's own
+   * session list) and a resume by an agent-native id. The exit epilogue then
+   * handed the user a `-s <id>` line naming an id the map had never heard of —
+   * which now fails loudly at startup ("unknown session id") instead of silently
+   * opening a blank conversation.
+   *
+   * With no rescue, this is only ever called for a pairing that really was
+   * established: a successful load/resume, or the first prompt's `session/new`.
+   * A failed load leaves the map untouched on purpose, so the next run still tries
+   * the real conversation.
+   */
   private rememberPairing(
     visibleId: string,
     agentId: string,
     directory: string,
-    missingOnly: boolean,
     agent: { command: string; args: string[] } = this.agentBinding(),
     model?: { providerID: string; modelID: string; variant?: string },
   ): void {
@@ -5746,7 +6251,6 @@ export class BridgeServer {
     if (visibleId === agentId) return;
     const known = this.sessionMap.acpIdFor(visibleId);
     if (known === agentId) return;
-    if (missingOnly && known) return;
     // A fresh pairing means an agent session was just started for this client id — the
     // bridge is about to run the user's prompt on it, so this IS the conversation in use.
     this.sessionMap.rememberBoth(visibleId, agentId, directory, undefined, agent, true, undefined, model);
@@ -5967,14 +6471,34 @@ export class BridgeServer {
   }
 
   /**
-   * Load one transcript while holding the single-flight `readLoad` slot.
+   * Load one transcript, claiming the single-flight `readLoad` slot.
    *
    * Concurrent `/message` reads for other unloaded sessions wait in `readLoadWaiters`
    * (waking focused/viewed sessions ahead of background prefetches), keeping
-   * `session/load` strictly serialized.
+   * `session/load` strictly serialized. The slot is set synchronously here, with no
+   * `await` in between, so two readers cannot both claim it.
    */
   private async loadTranscript(record: SessionRecord): Promise<void> {
     const load = (async () => {
+      // ★ "Try again later" has to mean something. A failed restore leaves the record remembered
+      // but unbound, and the map still knows which agent session it is; that a load failed a
+      // minute ago (another writer holding it, which is how dsh answers) says nothing about now.
+      // So each NEW read of the tab re-arms exactly ONE attempt from the map — never a create,
+      // and never a retry storm inside a single request (the flag still stops that).
+      if (record.acpSessionId === undefined && record.loadFailed) {
+        const remembered = this.sessionMap.acpIdFor(record.session.id);
+        if (remembered) {
+          record.loadFailed = false;
+          this.bindAgentSessionId(record, remembered);
+          // ★ The agent may already be attached: a palette warm-up (`GET /api/command`) or
+          // `/model` ran `ensureAgent` after the failure and cached the client without a load.
+          // `ensureAgent` only treats a `wanted` id as a load for a cached agent when this
+          // flag is set — otherwise it would re-ask the agent to load a session it already
+          // has on every call. See `restoreArmed` in state.ts.
+          record.restoreArmed = true;
+          this.log(`[bridge] retrying the remembered session '${remembered}' for '${record.session.id}' on this request`);
+        }
+      }
       try {
         await this.ensureAgent(record);
       } catch (err) {
@@ -6043,6 +6567,7 @@ export class BridgeServer {
     }
   }
 
+
   private noteFocus(sessionId: string): void {
     const now = Date.now();
     const previous = this.focus;
@@ -6091,7 +6616,20 @@ export class BridgeServer {
     return this.recordForAgentSession(agentSessionId)?.session.id;
   }
 
-  private ensureAgent(record: SessionRecord): Promise<{ agent: AcpClient; sessionId: string }> {
+  /**
+   * Bring this record's agent (and, when it has to, its ACP session) up.
+   *
+   * `options.create` is the permission to run `session/new` for a record whose restore
+   * FAILED. Such a record is deliberately left "remembered but unbound" (see
+   * `abandonRestore`), and the first prompt is the only thing allowed to materialise it —
+   * exactly what native `opencode --session <unknown-id>` does. Every other caller (a
+   * transcript read, `/api/command`'s palette warm-up, `/model`, the catalog wait) passes
+   * nothing and therefore cannot quietly bind a new conversation and hide the real one.
+   */
+  private ensureAgent(
+    record: SessionRecord,
+    options: { create?: boolean } = {},
+  ): Promise<{ agent: AcpClient; sessionId: string }> {
     // The same record's in-flight startup joins it instead of starting a second one. But
     // joining is not enough for correctness: a caller that arrives *after* `agents.set()`
     // ran inside the first attempt but *before* that attempt finished its `session/load`
@@ -6102,11 +6640,24 @@ export class BridgeServer {
     if (inFlight) return inFlight;
     const attempt = (async () => {
       let existing = this.agents.get(record.session.id);
+      // Whether THIS attempt starts the agent or found one already attached. It decides what
+      // an unbound record may do below: a fresh agent is allowed to run `session/new` (the
+      // first read of a record has always created it), an attached one is not unless the
+      // caller says `create` — the palette warm-up attaches without creating.
+      let fresh = false;
       if (!existing) {
         // A restored tab may belong to another agent than the one this bridge launched with;
         // the record carries that binding (see the adoption path). Spawn argv directly — no
         // shell — and say which agent this session is getting.
         const binding = record.agent ?? this.agentBinding();
+        // ★ IDENTITY and EXECUTABLE are two different strings. `binding.command` is the command
+        // as the user typed it (`dsh`) — that is what the map, the pool logs and the
+        // "belongs to …" guard must speak — while the thing to SPAWN is `options.command`, which
+        // the service resolved from that same typed name (`…/@deepseek-ai/dsh/lib/bin.js`).
+        // Spawning the typed form made the executable depend on PATH at request time (and made a
+        // test that passes an absolute `command` spawn whatever else answered to the typed name
+        // instead); spawning the resolved form is the point of having resolved it.
+        const executable = record.agent ? record.agent.command : this.options.command;
         const cwd = record.directory ?? this.options.directory;
         if (!existsSync(cwd)) {
           // spawn reports ENOENT for a missing cwd exactly like a missing binary, which made
@@ -6119,14 +6670,14 @@ export class BridgeServer {
               `(the agent that created it)`,
           );
         }
-        const key = `${binding.command}\u0000${binding.args.join('\u0000')}`;
+        const key = `${executable}\u0000${binding.args.join('\u0000')}`;
         const pooled = this.pools.get(key);
         if (pooled) {
           this.log(`[bridge] reusing the '${agentBindingLabel(binding)}' connection for ${record.session.id}`);
           existing = pooled;
         } else {
           const created = new AcpClient({
-            command: binding.command,
+            command: executable,
             args: binding.args,
             cwd: (record.directory ?? this.options.directory),
             env: this.options.env,
@@ -6172,8 +6723,14 @@ export class BridgeServer {
         // every pre-prompt announcement (commands, titles, config) was dropped. The
         // load branch below mutes the translator for its replay window, so the replay
         // still lands only in `record.history` and never renders twice.
-        this.attachTranslator(record, agent);
-        await this.withMutedConfigUpdates(record.session.id, async () => {
+        this.attachTranslator(record, existing);
+        fresh = true;
+      }
+      // From here on both paths are the same. An attached client is never replaced: `pools`
+      // shares one connection per agent program, and the load attempt below runs against
+      // whichever client this record is attached to.
+      const agent = existing;
+      return this.withMutedConfigUpdates(record.session.id, async () => {
         // ★ The record's OWN id wins; the options-level `resumeSession` is for the
         // pre-created resume record ONLY (it has no acpSessionId of its own yet).
         // The reversed precedence — `resumeSession ?? record.acpSessionId` — made
@@ -6188,332 +6745,55 @@ export class BridgeServer {
         // so match on that key — works for both the launcher (which passes both
         // ids) and a direct constructor caller that passes only resumeSession.
         const resumeRecordKey = this.options.resumeVisibleSessionId ?? this.options.resumeSession;
+        // `record.loadFailed` keeps the second attempt from being a third try at the same dead
+        // id: the launcher's `resumeSession` is what the pre-created record is keyed by, so
+        // without this the first prompt would re-run the load that just failed instead of
+        // creating the conversation there.
         const wanted =
           record.acpSessionId ??
-          (resumeRecordKey !== undefined && record.session.id === resumeRecordKey
+          (!record.loadFailed && resumeRecordKey !== undefined && record.session.id === resumeRecordKey
             ? this.options.resumeSession
             : undefined);
-        if (wanted) {
-          // Set before the request, not after: the translator filters replayed
-          // updates by `record.acpSessionId`, so a late assignment drops them all.
-          this.bindAgentSessionId(record, wanted);
-          const directory = record.directory ?? this.options.directory;
-          // ★ Three outcomes, decided by what the agent ADVERTISES, and worded so
-          // the log and the title tell the truth. ACP forbids calling
-          // `session/load` without `loadSession` and `session/resume` without
-          // `sessionCapabilities.resume`, so the capability decides which call we
-          // may make; what we cannot do is said out loud instead of guessed at.
-          //
-          // The wording here is not cosmetic. The previous shape logged
-          // "NOT resumed: … started a new session under that id" on the RESUME
-          // path, where nothing was started — the resume had worked and only the
-          // transcript was empty — and it prefixed the title with `[not resumed]`,
-          // which the client then PERSISTED into its tab layout. The owner read
-          // their own successfully-resumed conversation as a failed one.
-          if (agent.capabilities.loadSession) {
-            // The backend replays the transcript as `session/update`
-            // notifications. Collect them into history entries rather than
-            // letting the live translator have them: a replay has no turn or
-            // step framing, and the translator reads its boundaries from there,
-            // so it would collapse the whole thing into one malformed message.
-            // History entries render through the same path as the disk reader,
-            // which is the one already known to work.
-            const replay: SessionUpdate[] = [];
-            // The translator is attached (see ensureAgent's preamble) and would happily
-            // render the replay as live rows; this bridge serves the replay from
-            // `record.history` instead, so mute it for the collection window — the same
-            // mechanism /cd's re-load uses.
-            const loadTranslator = this.translators.get(record.session.id);
-            loadTranslator?.mute();
-            let collecting = true;
-            let emittedModelUpdate = false;
-            const onReplayUpdate = (sessionId: string, update: SessionUpdate): void => {
-              if (!collecting || sessionId !== record.acpSessionId) return;
-              // A replay carries configuration too, and that is not transcript content. Capturing
-              // it into `replay` alone meant the catalog stayed on `acp/default` for a whole
-              // restored session, because a restore never goes through `session/new` — measured:
-              // `real=none` on every catalog read after a restart, while before it read
-              // `real=fake/model-1`. Applying it here keeps the model list honest after a reopen.
-              if (update['sessionUpdate'] === 'config_option_update') {
-                const options = update['configOptions'] as SessionConfigOption[] | undefined;
-                agent!.applyConfigOptions(sessionId, options);
-                // The client fetched the catalog before this adoption (at startup) and saw
-                // only the placeholder; nothing else would tell it to look again. The
-                // replayed config IS a catalog change — say so, or every model stays
-                // `(unavailable)` and the composer stays locked on the restored session.
-                this.emitModelUpdated(record);
-                emittedModelUpdate = true;
-                // Wait for reconcileSessionMode() after loadSession finishes before emitting
-                // agent.updated, so transient default mode values during replay don't flip-flop.
-                // The session's own model has to move with it. `session.step.started` carries
-                // `model: record.model ? {...} : undefined`, and the client inserts the assistant
-                // row from that event before dereferencing `message.model.providerID` in its
-                // footer — measured: a restored session whose load updated the config but left
-                // `record.model` unset crashed the TUI with exactly that TypeError on the next
-                // turn. This is the replay path, so the model is applied silently: the row that
-                // needs it has not been emitted yet, and `session.model.selected` is for a switch
-                // the user made, not for state the agent replayed.
-                const replayModel = options ? modelFromConfigOptions(options) : undefined;
-                this.applyLoadedModel(record, replayModel);
-                return;
-              }
-              replay.push(update);
-            };
-            agent.on('update', onReplayUpdate);
-            this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
-            this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
-            try {
-              await agent.loadSession(wanted, (record.directory ?? this.options.directory));
-              this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
-              // The response carries the session's own config options; agents that
-              // report them only here (not as a `config_option_update` notification)
-              // otherwise leave the record on the catalog default.
-              const loadedOptions = agent.configOptionsFor(wanted);
-              const loadedModel = modelFromConfigOptions(loadedOptions);
-              this.applyLoadedModel(record, loadedModel);
-              if (!emittedModelUpdate && loadedOptions.length > 0) {
-                this.emitModelUpdated(record);
-                emittedModelUpdate = true;
-              }
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-              await this.reconcileSessionMode(record, agent, wanted);
-              await this.reconcileSessionVariant(record, agent, wanted);
-            } catch (firstErr) {
-              // Measured with dsh: a load that arrives moments after the agent's
-              // initialize — or while another process still holds the session
-              // (backends are one-writer-per-session) — answers "Internal error",
-              // and a moment later the same load succeeds. One delayed retry
-              // covers both; the NOT-resumed path below stays for real failures.
-              const retryDelayMs = this.options.loadRetryDelayMs ?? BridgeServer.LOAD_RETRY_DELAY_MS;
-              this.log(
-                `[bridge] history: load of '${wanted}' failed (${String(firstErr)}); retrying once in ${retryDelayMs === BridgeServer.LOAD_RETRY_DELAY_MS ? '2s' : `${retryDelayMs}ms`}`,
-              );
-              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-              try {
-                await agent.loadSession(wanted, (record.directory ?? this.options.directory));
-                this.log(`[bridge] history: load answered on retry, ${replay.length} replayed updates`);
-                const loadedOptions = agent.configOptionsFor(wanted);
-                const loadedModel = modelFromConfigOptions(loadedOptions);
-                this.applyLoadedModel(record, loadedModel);
-                if (!emittedModelUpdate && loadedOptions.length > 0) {
-                  this.emitModelUpdated(record);
-                  emittedModelUpdate = true;
-                }
-                this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-                await this.reconcileSessionMode(record, agent, wanted);
-                await this.reconcileSessionVariant(record, agent, wanted);
-              } catch (err) {
-                // Measured, twice: an agent that advertises loadSession and then
-                // declines made this throw with nothing to catch it, so the rejection
-                // escaped ensureAgent — the session was never registered, /api/model
-                // stayed on the placeholder, and not one line was logged. The user saw
-                // a session that did not exist. Recovering is not enough on its own:
-                // say what happened, mark the session, and get them a working one.
-                const text = err instanceof Error ? err.message : String(err);
-                this.log(
-                  `[bridge] could not load '${wanted}': ${text}. The conversation is untouched in the agent's own store; ` +
-                    `the usual cause is another process holding it (the backend allows one writer per session). ` +
-                    `Starting a NEW conversation under '${record.session.id}' so this tab is usable.`,
-                );
-                record.session.title = markTitle(record.session.title, wanted, '[new conversation]');
-                // ★ Say it on screen, not only in the log. This is the path a REAL
-                // dsh takes when another process still holds the session (measured:
-                // `Internal error`, then the same load succeeds after the holder
-                // exits): without a notice the user sees a blank tab named
-                // `[new conversation]` and has no way to know the AGENT refused.
-                this.appendNotice(
-                  record,
-                  `Agent could not load this session: ${text}. A new conversation was started here — ` +
-                    `the usual cause is another process still holding it (this agent allows one writer per session).`,
-                );
-                replay.length = 0; // discard whatever half arrived
-                // Stop replay capture and unmute before opening the fallback session so
-                // early announcements and live updates on `fresh.sessionId` are not dropped
-                // or captured into `replay`.
-                collecting = false;
-                agent.off('update', onReplayUpdate);
-                loadTranslator?.unmute();
-                const fresh = await this.openNewAgentSession(record, agent, directory);
-                this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-                this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-                if (agent.configOptionsFor(fresh.sessionId).length > 0) {
-                  this.adoptCatalogModels();
-                  this.emitModelUpdated(record);
-                }
-                await this.reconcileSessionConfig(record, agent, fresh.sessionId);
-              }
-            } finally {
-              collecting = false;
-              agent.off('update', onReplayUpdate);
-              loadTranslator?.unmute();
-            }
-            const entries = historyFromReplay(replay, {
-              directory,
-              childSessionUpdates: agent.capabilities.childSessionUpdates,
-            });
-            record.history = entries.map((entry) =>
-              toSessionMessage(entry, record, record.backendName ?? PLACEHOLDER_BACKEND, this.defaultModel()),
-            );
-            this.log(
-              `[bridge] history: ${replay.length} replayed updates → ${record.history.length} messages, no disk read`,
-            );
-            // Preserve the session's historical `time.updated` across `session/load`:
-            // TUI startup prefetch and `/resume` hydrate transcripts via `GET /message`,
-            // so touching `updated` here stamped every loaded conversation as "today".
-            // Same reason as the resume branch: `-s` pre-creates the record with the
-            // directory basename, and a replayed history does not carry the name.
-            const rememberedName = this.sessionMap.titleFor(record.session.id);
-            if (rememberedName && !record.titleFromAgent && !record.titleFromUser) {
-              this.adoptStoredTitle(record, rememberedName);
-            }
-            void this.applyBackendTitle(record, agent);
-            return { agent, sessionId: wanted };
-          }
-          if (agent.capabilities.resumeSessions) {
-            // ACP's `session/resume` = "reconnect to an existing session WITHOUT
-            // replaying history". The agent keeps its context, so the conversation
-            // genuinely continues; there is simply no transcript to draw on the
-            // client's first frame. Saying "not resumed" about this was the single
-            // most misleading line in the bridge.
-            try {
-              await agent.resumeSession(wanted, directory);
-              // ★ The resume RESPONSE carries the session's own config options (the
-              // same shape `session/new` returns), so this is where the session's real
-              // model comes from. Without it the record kept the catalog default —
-              // measured on a real agent: the restored session's first turn was sent
-              // with a different model than the conversation had used, and the footer
-              // named the wrong one. The model genuinely in use is the session's own.
-              const resumedModel = modelFromConfigOptions(agent.configOptionsFor(wanted));
-              this.applyLoadedModel(record, resumedModel);
-              // ★ Tell the client the CATALOG changed, not just the model.
-              //
-              // The client fetches `/api/model` at startup — before this resume has run — and
-              // sees only the placeholder, so the composer names `default` and `/models` lists
-              // nothing. `session.model.selected` does not help: it updates the current model and
-              // inserts a "model-switched" row, but never refetches the list. `model.updated` is
-              // the event the client turns into `result.location.model.sync(...)`.
-              //
-              // The `session/load` path already emitted this for the same reason; resume did not,
-              // and a resumed session therefore had a right card and a wrong footer. Measured on
-              // `dsh --profile acp`: the resume response carries 2 config options (49 models) while
-              // `/api/model` had answered with the placeholder one moment earlier.
-              this.emitModelUpdated(record);
-              this.log(
-                `[bridge] resumed '${wanted}' without replay (session/resume carries no history); whether the ` +
-                  `model still has the earlier conversation is up to the agent — measured both ways on the same profile`,
-              );
-              this.rememberPairing(record.session.id, wanted, directory, false, record.agent ?? this.agentBinding(), record.model);
-              await this.reconcileSessionMode(record, agent, wanted);
-              await this.reconcileSessionVariant(record, agent, wanted);
-              // ★ No title marker (owner's call, 2026-10-18): the notice in the transcript
-              // already says why the history is missing, so the tab keeps the conversation's
-              // real name. Base it on the map's remembered name — `-s` pre-creates the record
-              // with the directory basename, and without this a restore showed `tau` instead
-              // of the name the first prompt gave the conversation.
-              const remembered = this.sessionMap.titleFor(record.session.id);
-              if (remembered) this.adoptStoredTitle(record, remembered);
-              else record.session.title = stripTitleMarkers(record.session.title);
-              // ★ Name the agent. "this agent" made a reader guess which one — and the answer is
-              // the command they typed after `--`, which is the only thing they can act on.
-              this.appendNotice(
-                record,
-                `Resumed without showing history: this agent "${agentBindingLabel(
-                  record.agent ?? this.agentBinding(),
-                )}" has no session/load capability`,
-              );
-            } catch (err) {
-              const text = err instanceof Error ? err.message : String(err);
-              this.log(
-                `[bridge] session/resume('${wanted}') failed: ${text}. The conversation is untouched in the agent's own ` +
-                  `store; the usual cause is another process holding it (one writer per session). Starting a NEW ` +
-                  `conversation under '${record.session.id}' so this tab is usable.`,
-              );
-              const rememberedForFresh =
-                this.sessionMap.titleFor(record.session.id) ?? record.session.title;
-              record.session.title = markTitle(rememberedForFresh, wanted, '[new conversation]');
-              this.appendNotice(
-                record,
-                // The agent's own words are part of the notice: without them the user
-                // cannot tell a refused resume (a lock, a missing session) from a bug in
-                // this bridge. dsh answers an opaque "Internal error" when another
-                // process still holds the session — that is the agent refusing, and it
-                // should read that way.
-                `Agent resume failed: so a new conversation was started here. The agent said: ${text}`,
-              );
-              const fresh = await this.openNewAgentSession(record, agent, directory);
-              this.log(`[bridge] new agent session ${fresh.sessionId} under '${record.session.id}'`);
-              this.rememberPairing(record.session.id, fresh.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-              if (agent.configOptionsFor(fresh.sessionId).length > 0) {
-                this.adoptCatalogModels();
-                this.emitModelUpdated(record);
-              }
-              await this.reconcileSessionConfig(record, agent, fresh.sessionId);
-            }
-            void this.applyBackendTitle(record, agent);
-            return { agent, sessionId: record.acpSessionId ?? wanted };
-          }
-          // Neither capability: this agent cannot reconnect to an existing session
-          // at all, and calling either method would be a spec violation (and, for a
-          // strict agent, an error the user never sees). Say exactly that, then give
-          // them a usable conversation — the old one stays untouched in the agent's
-          // store for an agent that can open it.
-          this.log(
-            `[bridge] cannot resume '${wanted}': agent advertises neither session/load nor sessionCapabilities.resume. ` +
-              `Starting a NEW conversation under '${record.session.id}'.`,
-          );
-          const rememberedForNew =
-            this.sessionMap.titleFor(record.session.id) ?? record.session.title;
-          record.session.title = markTitle(rememberedForNew, wanted, '[new conversation]');
-          this.appendNotice(
-            record,
-            'Cannot resume: this agent has no session/resume capability, so a new conversation was started here',
-          );
-          const rescued = await this.openNewAgentSession(record, agent, directory);
-          this.log(`[bridge] new agent session ${rescued.sessionId} under '${record.session.id}'`);
-          this.rememberPairing(record.session.id, rescued.sessionId, directory, true, record.agent ?? this.agentBinding(), record.model);
-          if (agent.configOptionsFor(rescued.sessionId).length > 0) {
-            this.adoptCatalogModels();
-            this.emitModelUpdated(record);
-          }
-          await this.reconcileSessionConfig(record, agent, rescued.sessionId);
-          return { agent, sessionId: rescued.sessionId };
+        // ★ The load attempt is owed to an ALREADY ATTACHED agent too: a caller that may not
+        // create (`/api/command`'s palette warm-up, `/model`) ran `ensureAgent` after a failed
+        // restore and cached the client; the next `/message` read then re-armed the map's
+        // remembered id (`restoreArmed`). This branch used to live only in the "no agent" path,
+        // so the retry logged `retrying the remembered session` and then did nothing at all —
+        // `existing` was truthy and the whole load branch was skipped.
+        if (wanted && (fresh || record.restoreArmed === true)) {
+          // Consumed BEFORE the request, so exactly ONE load belongs to the request that armed
+          // it: a later warm-up cannot turn the retry into a load loop, and a failure re-arms
+          // `loadFailed`, which keeps every `create: false` caller away until the next read.
+          record.restoreArmed = false;
+          return this.restoreInto(record, agent, wanted);
         }
-        const session = await this.openNewAgentSession(
-          record,
-          agent,
-          record.directory ?? this.options.directory,
-        );
-        const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
-        const savedSessionModel =
-          this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
-        this.sessionMap.rememberBoth(
-          record.session.id,
-          session.sessionId,
-          record.directory ?? this.options.directory,
-          // A fresh session's first prompt derives the title before this write runs, so the
-          // pairing carries it (owner's call: the restore must show the real name, not the
-          // directory). `deriveTitle` already wrote it when the pairing existed at prompt time;
-          // this is the case where it did not.
-          record.titleDerived ? record.session.title : undefined,
-          record.agent ?? this.agentBinding(),
-          false,
-          savedSessionMode,
-          savedSessionModel,
-        );
-        this.sessionMap.flush();
-        this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
-        if (agent.configOptionsFor(session.sessionId).length > 0) {
-          this.adoptCatalogModels();
-          this.emitModelUpdated(record);
+        // ★ A failed restore leaves the record "remembered but unbound", and starting a
+        // session for it from any caller other than the prompt is exactly the rescue this
+        // design removed: it would bind a new conversation under the visible id and hide the
+        // real one. Only the prompt path (`create: true`) may create here.
+        if (record.loadFailed && options.create !== true) {
+          return { agent, sessionId: record.acpSessionId ?? record.session.id };        }
+        // ★ An already-attached agent with an unbound record: a caller that was not allowed to
+        // create a session (`/api/command`'s palette warm-up, `/model`) ran `ensureAgent` after
+        // a failed restore, so the client is cached but no ACP session was made. The first
+        // prompt is what fills that gap — without this guard the prompt would receive the
+        // visible id as its ACP session id and fail on a session the agent never had.
+        if (!fresh && options.create !== true) {
+          return { agent, sessionId: record.acpSessionId ?? record.session.id };
         }
-        await this.reconcileSessionConfig(record, agent, session.sessionId);
-        });
-      }
-      return { agent: existing, sessionId: record.acpSessionId ?? record.session.id };
+        if (record.acpSessionId !== undefined) {
+          return { agent, sessionId: record.acpSessionId };
+        }
+        return { agent, sessionId: await this.createAgentSession(record, agent) };
+      });
     })();
-    this.pendingAgents.set(record.session.id, attempt);
-    void attempt
-      .catch(() => {
+    // ★ The tracked promise clears `pendingAgents` BEFORE it settles for its callers, so a
+    // caller that awaits it and then re-enters `ensureAgent` (the prompt path does, for a
+    // failed restore that left the record unbound) starts a FRESH attempt instead of joining
+    // the one that just finished. `finally` on the derived promise is what guarantees that
+    // order: the caller's continuation runs after it.
+    const tracked = attempt
+      .catch((err: unknown) => {
         // Drop the half-built client. It was cached before `initialize()` /
         // `resumeSession()` had succeeded, and the retry path returns any cached
         // agent as if it were established - so leaving it here turned every
@@ -6521,9 +6801,399 @@ export class BridgeServer {
         // full `waitForCatalog` deadline (30s) with a single error line at the
         // start and nothing after it.
         this.agents.delete(record.session.id);
+        throw err;
       })
       .finally(() => this.pendingAgents.delete(record.session.id));
-    return attempt;
+    this.pendingAgents.set(record.session.id, tracked);
+    return tracked;
+  }
+
+  /**
+   * The load/resume attempt for a record whose `wanted` agent id is known.
+   *
+   * Extracted verbatim from `ensureAgent`'s old `if (wanted)` branch, so a record that is
+   * unbound but ALREADY has an agent attached (the palette warm-up runs before the retry
+   * read) runs exactly the same path: every capability branch, notice and log line, and the
+   * `abandonRestore` contract that a failed restore never creates a session.
+   */
+  private async restoreInto(
+    record: SessionRecord,
+    agent: AcpClient,
+    wanted: string,
+  ): Promise<{ agent: AcpClient; sessionId: string }> {
+    // Set before the request, not after: the translator filters replayed
+    // updates by `record.acpSessionId`, so a late assignment drops them all.
+    this.bindAgentSessionId(record, wanted);
+    // Exposed on the session so it is visible over HTTP: the id the UI shows is
+    // ours (the spec's session-id pattern is `^ses`, and the agent's id does not
+    // exist until `session/new` answers), but nothing else tells you which
+    // session the agent thinks this is.
+    record.session.acpSessionId = wanted;
+    const directory = record.directory ?? this.options.directory;
+    // ★ Three outcomes, decided by what the agent ADVERTISES, and worded so
+    // the log and the title tell the truth. ACP forbids calling
+    // `session/load` without `loadSession` and `session/resume` without
+    // `sessionCapabilities.resume`, so the capability decides which call we
+    // may make; what we cannot do is said out loud instead of guessed at.
+    //
+    // The wording here is not cosmetic. The previous shape logged
+    // "NOT resumed: … started a new session under that id" on the RESUME
+    // path, where nothing was started — the resume had worked and only the
+    // transcript was empty — and it prefixed the title with `[not resumed]`,
+    // which the client then PERSISTED into its tab layout. The owner read
+    // their own successfully-resumed conversation as a failed one.
+    /**
+     * Leave the tab exactly as a failed restore should: REMEMBERED BUT UNBOUND.
+     *
+     * No rescue: a failed load never creates an agent session, and the first prompt is
+     * what creates one — the same semantics native `opencode --session <unknown-id>`
+     * has (the id is kept, and the first prompt materialises it:
+     * `packages/cli-rs/crates/cli/src/commands/default.rs:63`). The old
+     * `startFreshAfterLoad` did the opposite: it bound a NEW agent session under the
+     * visible id and renamed the title, hiding the real conversation for good (four
+     * measured incidents in one day).
+     *
+     * So: clear the binding (both the internal field and the one served over HTTP),
+     * leave the map's pairing untouched (a later run can still load the real session),
+     * un-cache the agent so the next `ensureAgent` runs the "no acpSessionId" branch,
+     * and say in the transcript what failed and what typing does.
+     */
+    const abandonRestore = (notice: string): void => {
+      if (record.acpSessionId) this.acpRecords.delete(record.acpSessionId);
+      record.acpSessionId = undefined;
+      record.session.acpSessionId = undefined;
+      // Stops the options-level `resumeSession` from being tried again on the next
+      // call: the launcher passes it for the pre-created record, and with the binding
+      // cleared `ensureAgent` would otherwise re-run the same failed load forever.
+      record.loadFailed = true;
+      // Unbind, do NOT dispose: `pools` shares one connection per agent program, so
+      // disposing here would kill every other tab's session. The next `ensureAgent`
+      // finds the same pooled client again.
+      this.agents.delete(record.session.id);
+      // ★ A failed restore must leave the tab IDLE, not mid-turn. The ownership filter makes
+      // another session's replay unable to open a turn here, but a half-applied frame could still
+      // have opened one before the failure; `abandon` settles it (only if there is something to
+      // settle) and wipes the per-record bookkeeping. The loading notice is cleared for the same
+      // reason: "Loading session history…" must not outlive the attempt that answers it.
+      this.translators.get(record.session.id)?.abandon(record);
+      this.clearLoadingNotice(record.session.id);
+      this.appendNotice(record, notice);
+    };
+    if (agent.capabilities.loadSession) {
+      // The backend replays the transcript as `session/update`
+      // notifications. Collect them into history entries rather than
+      // letting the live translator have them: a replay has no turn or
+      // step framing, and the translator reads its boundaries from there,
+      // so it would collapse the whole thing into one malformed message.
+      // History entries render through the same path as the disk reader,
+      // which is the one already known to work.
+      const replay: SessionUpdate[] = [];
+      // The translator is attached (see ensureAgent's preamble) and would happily
+      // render the replay as live rows; this bridge serves the replay from
+      // `record.history` instead, so mute it for the collection window — the same
+      // mechanism /cd's re-load uses.
+      const loadTranslator = this.translators.get(record.session.id);
+      loadTranslator?.mute();
+      let collecting = true;
+      let emittedModelUpdate = false;
+      const onReplayUpdate = (sessionId: string, update: SessionUpdate): void => {
+        if (!collecting || sessionId !== record.acpSessionId) return;
+        // A replay carries configuration too, and that is not transcript content. Capturing
+        // it into `replay` alone meant the catalog stayed on `acp/default` for a whole
+        // restored session, because a restore never goes through `session/new` — measured:
+        // `real=none` on every catalog read after a restart, while before it read
+        // `real=fake/model-1`. Applying it here keeps the model list honest after a reopen.
+        if (update['sessionUpdate'] === 'config_option_update') {
+          const options = update['configOptions'] as SessionConfigOption[] | undefined;
+          agent.applyConfigOptions(sessionId, options);
+          // The client fetched the catalog before this adoption (at startup) and saw
+          // only the placeholder; nothing else would tell it to look again. The
+          // replayed config IS a catalog change — say so, or every model stays
+          // `(unavailable)` and the composer stays locked on the restored session.
+          this.emitModelUpdated(record);
+          emittedModelUpdate = true;
+          // Wait for reconcileSessionMode() after loadSession finishes before emitting
+          // agent.updated, so transient default mode values during replay don't flip-flop.
+          // The session's own model has to move with it. `session.step.started` carries
+          // `model: record.model ? {...} : undefined`, and the client inserts the assistant
+          // row from that event before dereferencing `message.model.providerID` in its
+          // footer — measured: a restored session whose load updated the config but left
+          // `record.model` unset crashed the TUI with exactly that TypeError on the next
+          // turn. This is the replay path, so the model is applied silently: the row that
+          // needs it has not been emitted yet, and `session.model.selected` is for a switch
+          // the user made, not for state the agent replayed.
+          const replayModel = options ? modelFromConfigOptions(options) : undefined;
+          this.applyLoadedModel(record, replayModel);
+          return;
+        }
+        replay.push(update);
+      };
+      agent.on('update', onReplayUpdate);
+      this.log(`[bridge] history: backend advertises loadSession, replaying ${wanted} over ACP`);
+      // ★ A cross-directory invariant, and the only one this bridge can honestly state.
+      //
+      // An agent-side session id belongs to a WORKSPACE: dsh keeps each one under
+      // `~/.dsh/sessions/<slug of its directory>/<id>`, so an id recorded in one place
+      // is not loadable from another. The bridge cannot check that store itself — the
+      // layout is the agent's private business (ACP has no "where does this id live"
+      // query, and every agent may place sessions anywhere), so hardcoding dsh's path
+      // here would be claiming knowledge we do not have. What we DO have is the
+      // directory WE recorded when the pairing was written. A load whose cwd disagrees
+      // with it is exactly the cross-wiring that hands one workspace's id to another
+      // (measured: two restored tabs came back as new conversations while the log went
+      // straight from "asking the agent to load" to "new agent session", with nothing
+      // naming the id or the directory). Refuse it ourselves instead of letting the
+      // agent answer something opaque — the load failure path below leaves the tab
+      // remembered but UNBOUND, and says why in the transcript.
+      //
+      // Deliberately NOT applied to `/cd`'s re-load: moving a session to a new
+      // directory is the whole point of that route.
+      const ownerDirectory = this.sessionMap.directoryFor(record.session.id);
+      // `canonicalPath` (symlinks resolved), never a string compare: the map stores
+      // whatever spelling the client sent while the bridge may have been launched with
+      // the other spelling of the same place (`/var/...` vs `/private/var/...` on macOS,
+      // a trailing `/.`, a symlinked workspace). Refusing one directory because it is
+      // spelled two ways would be worse than the bug this guards.
+      const foreignDirectory =
+        ownerDirectory !== undefined && canonicalPath(ownerDirectory) !== canonicalPath(directory)
+          ? ownerDirectory
+          : undefined;
+      // The agent's own words. `message` is usually just "Internal error"; dsh puts the
+      // sentence that explains the failure in `error.data.details`, and showing only the
+      // former made this path guess "another process is holding it" for a corrupt file.
+      // (`loadFailureText` is module-level, next to `restoreFailureNotice`.)
+      try {
+        if (foreignDirectory !== undefined) {
+          // The load is refused BEFORE the agent is asked: a failure we already know
+          // costs no round trip, and the line names both directories so the cause needs
+          // no re-run to identify.
+          this.log(
+            `[bridge] history: refusing to load '${wanted}' (lives in '${foreignDirectory}') into '${directory}'; ` +
+              `no new session created — the tab stays unbound until the first prompt`,
+          );
+          abandonRestore(
+            `Cannot restore: this session was recorded in ${foreignDirectory}, but this tab works in ${directory}. ` +
+              `Sending a message starts a new conversation here.`,
+          );
+          return { agent, sessionId: record.session.id };
+        }
+        this.log(`[bridge] history: asking the agent to load '${wanted}' over ACP`);
+        try {
+          await agent.loadSession(wanted, directory);
+          this.log(`[bridge] history: load answered, ${replay.length} replayed updates`);
+          // The response carries the session's own config options; agents that
+          // report them only here (not as a `config_option_update` notification)
+          // otherwise leave the record on the catalog default.
+          const loadedOptions = agent.configOptionsFor(wanted);
+          const loadedModel = modelFromConfigOptions(loadedOptions);
+          this.applyLoadedModel(record, loadedModel);
+          if (!emittedModelUpdate && loadedOptions.length > 0) {
+            this.emitModelUpdated(record);
+            emittedModelUpdate = true;
+          }
+          this.rememberPairing(record.session.id, wanted, directory, record.agent ?? this.agentBinding(), record.model);
+          await this.reconcileSessionMode(record, agent, wanted);
+          await this.reconcileSessionVariant(record, agent, wanted);
+        } catch (err) {
+          // ★ THE final failure, logged with everything needed to tell the causes apart.
+          //
+          // This is the line the measured incident lacked: the log went straight from
+          // "asking the agent to load '<id>'" to "new agent session …", leaving "the agent
+          // refused", "the id was wrong" and "the workspace was locked" indistinguishable,
+          // with no id, directory or error to tell them apart. Both ids and the directory
+          // ride on it because any of the three can be the one that was wrong.
+          //
+          // ONE attempt — no retry (owner's call: `直接失败不建`). The failure is followed
+          // by the notice and by nothing else; the tab stays unbound.
+          const reason = loadFailureText(err);
+          this.log(
+            `[bridge] history: load of '${wanted}' failed: ${reason} ` +
+              `(visible id '${record.session.id}', directory '${directory}'); ` +
+              `no new session created — the tab stays unbound until the first prompt`,
+          );
+          replay.length = 0; // discard whatever half arrived
+          abandonRestore(restoreFailureNotice(reason, wanted));
+          return { agent, sessionId: record.session.id };
+        }
+      } finally {
+        collecting = false;
+        agent.off('update', onReplayUpdate);
+        loadTranslator?.unmute();
+      }
+      const entries = historyFromReplay(replay, { directory });
+      record.history = entries.map((entry) =>
+        toSessionMessage(entry, record, record.backendName ?? PLACEHOLDER_BACKEND, this.defaultModel()),
+      );
+      this.log(
+        `[bridge] history: ${replay.length} replayed updates → ${record.history.length} messages, no disk read`,
+      );
+      // ★ Do NOT touch `updated` here. Loading a session is not activity: the TUI prefetches
+      // `/message` for every remembered tab at startup and `/resume` hydrates through the same
+      // route, so a bump made every historical conversation look like "today" and pushed it out of
+      // the top rows. `-c` no longer depends on it (the launcher resolves it from SessionMap before
+      // the bridge starts), and the guard against `-c` picking the pre-created shell is the
+      // `state.all()` ordering, not this.
+      // Same reason as the resume branch: `-s` pre-creates the record with the
+      // directory basename, and a replayed history does not carry the name.
+      const rememberedName = this.sessionMap.titleFor(record.session.id);
+      if (rememberedName && !record.titleFromAgent && !record.titleFromUser) {
+        this.adoptStoredTitle(record, rememberedName);
+      }
+      void this.applyBackendTitle(record, agent);
+      return { agent, sessionId: wanted };
+    }
+    if (agent.capabilities.resumeSessions) {
+      // ACP's `session/resume` = "reconnect to an existing session WITHOUT
+      // replaying history". The agent keeps its context, so the conversation
+      // genuinely continues; there is simply no transcript to draw on the
+      // client's first frame. Saying "not resumed" about this was the single
+      // most misleading line in the bridge.
+      try {
+        await agent.resumeSession(wanted, directory);
+        // ★ The resume RESPONSE carries the session's own config options (the
+        // same shape `session/new` returns), so this is where the session's real
+        // model comes from. Without it the record kept the catalog default —
+        // measured on a real agent: the restored session's first turn was sent
+        // with a different model than the conversation had used, and the footer
+        // named the wrong one. The model genuinely in use is the session's own.
+        const resumedModel = modelFromConfigOptions(agent.configOptionsFor(wanted));
+        this.applyLoadedModel(record, resumedModel);
+        // ★ Tell the client the CATALOG changed, not just the model.
+        //
+        // The client fetches `/api/model` at startup — before this resume has run — and
+        // sees only the placeholder, so the composer names `default` and `/models` lists
+        // nothing. `session.model.selected` does not help: it updates the current model and
+        // inserts a "model-switched" row, but never refetches the list. `model.updated` is
+        // the event the client turns into `result.location.model.sync(...)`.
+        //
+        // The `session/load` path already emitted this for the same reason; resume did not,
+        // and a resumed session therefore had a right card and a wrong footer. Measured on
+        // `dsh --profile acp`: the resume response carries 2 config options (49 models) while
+        // `/api/model` had answered with the placeholder one moment earlier.
+        this.emitModelUpdated(record);
+        this.log(
+          `[bridge] resumed '${wanted}' without replay (session/resume carries no history); whether the ` +
+            `model still has the earlier conversation is up to the agent — measured both ways on the same profile`,
+        );
+        this.rememberPairing(record.session.id, wanted, directory, record.agent ?? this.agentBinding(), record.model);
+        await this.reconcileSessionMode(record, agent, wanted);
+        await this.reconcileSessionVariant(record, agent, wanted);
+        // ★ No title marker (owner's call, 2026-10-18): the notice in the transcript
+        // already says why the history is missing, so the tab keeps the conversation's
+        // real name. Base it on the map's remembered name — `-s` pre-creates the record
+        // with the directory basename, and without this a restore showed `tau` instead
+        // of the name the first prompt gave the conversation.
+        const remembered = this.sessionMap.titleFor(record.session.id);
+        if (remembered) this.adoptStoredTitle(record, remembered);
+        else record.session.title = stripTitleMarkers(record.session.title);
+        // ★ Name the agent. "this agent" made a reader guess which one — and the answer is
+        // the command they typed after `--`, which is the only thing they can act on.
+        this.appendNotice(
+          record,
+          `Resumed without showing history: this agent "${agentBindingLabel(
+            record.agent ?? this.agentBinding(),
+          )}" has no session/load capability`,
+        );
+      } catch (err) {
+        const text = loadFailureText(err);
+        this.log(
+          `[bridge] session/resume('${wanted}') failed: ${text} ` +
+            `(visible id '${record.session.id}', directory '${directory}'); ` +
+            `no new session created — the tab stays unbound until the first prompt`,
+        );
+        abandonRestore(restoreFailureNotice(text, wanted));
+        return { agent, sessionId: record.session.id };
+      }
+      void this.applyBackendTitle(record, agent);
+      return { agent, sessionId: record.acpSessionId ?? wanted };
+    }
+    // Neither capability: this agent cannot reconnect to an existing session
+    // at all, and calling either method would be a spec violation (and, for a
+    // strict agent, an error the user never sees). Say exactly that, and leave the
+    // tab UNBOUND — the first prompt creates a conversation there, exactly as a
+    // native `opencode --session <unknown-id>` does.
+    this.log(
+      `[bridge] cannot resume '${wanted}': agent advertises neither session/load nor sessionCapabilities.resume ` +
+        `(visible id '${record.session.id}', directory '${directory}'); no new session created — the tab stays ` +
+        `unbound until the first prompt`,
+    );
+    abandonRestore(
+      'Cannot restore: this agent does not support reopening an existing session. Sending a message starts a new conversation here.',
+    );
+    return { agent, sessionId: record.session.id };
+  }
+
+  /**
+   * Create the ACP session behind a record that has none, and make it the one in use.
+   *
+   * Shared by `ensureAgent`'s "no acpSessionId" branch and by its late guard: an agent can
+   * already be attached while the record is still unbound (a non-creating caller started it
+   * after a failed restore), and the FIRST PROMPT is what creates the session — native
+   * `opencode --session <unknown-id>` semantics.
+   */
+  private async createAgentSession(record: SessionRecord, agent: AcpClient): Promise<string> {
+    // ★ The ONLY window in which a record with no binding may accept agent updates: `session/new`
+    // announces commands/config for the fresh id BEFORE the response names it. Without the window
+    // those announcements were dropped (that is what the old conditional filter bought); with the
+    // window open forever they were another session's whole replay (what the host measured). The
+    // window is opened here and closed in the `finally`, and the binding is assigned in the same
+    // synchronous run, so the ownership test becomes exact the moment the id is known.
+    record.bindingNewSession = true;
+    let session: Awaited<ReturnType<AcpClient['newSession']>>;
+    try {
+      session = await agent.newSession(record.directory ?? this.options.directory);
+      // ★ The session may have been deleted while `session/new` was in flight. Creating it anyway
+      // would leave an ACP session nobody can reach and keep the pooled client alive for a record
+      // that no longer exists, so release it here and let the caller see a failure it can ignore.
+      if (this.deletedSessions.has(record.session.id)) {
+        agent.takeEarlyUpdates(session.sessionId);
+        await this.abortIfDeleted(record, agent, session.sessionId);
+      }
+      this.bindAgentSessionId(record, session.sessionId);
+    } finally {
+      record.bindingNewSession = false;
+    }
+    const savedSessionMode = this.sessionMap.modeFor(record.session.id) ?? record.pendingMode;
+    const savedSessionModel =
+      this.sessionMap.modelFor(record.session.id) ?? record.pendingModel ?? record.model;
+    this.sessionMap.rememberBoth(
+      record.session.id,
+      session.sessionId,
+      record.directory ?? this.options.directory,
+      // A fresh session's first prompt derives the title before this write runs, so the
+      // pairing carries it (owner's call: the restore must show the real name, not the
+      // directory). `deriveTitle` already wrote it when the pairing existed at prompt time;
+      // this is the case where it did not.
+      record.titleDerived ? record.session.title : undefined,
+      record.agent ?? this.agentBinding(),
+      false,
+      savedSessionMode,
+      savedSessionModel,
+    );
+    this.sessionMap.flush();
+    this.log(`[bridge] session ${record.session.id} -> acp ${session.sessionId} in ${record.directory ?? this.options.directory}`);
+    // Attach here, not only on the first prompt: the agent announces things as it
+    // comes up — `available_commands_update` among them (dsh sends ~45 commands right
+    // after session/new) — and without a listener they were dropped, which is why
+    // GET /api/command answered an empty palette even after the agent had started.
+    // The prompt path's `?? attachTranslator` stays idempotent; the load branch above
+    // keeps its own replay collector and is deliberately not doubled.
+    this.attachTranslator(record, agent);
+    // ★ The agent may speak BEFORE `session/new` answers (dsh announces ~45 slash commands in that
+    // window). AcpClient buffers those frames per id; the binding now exists and the listener is
+    // attached, so re-emit them as ordinary updates and let the one implementation apply them.
+    const early = agent.takeEarlyUpdates(session.sessionId);
+    if (early.length > 0) {
+      this.log(`[bridge] ${early.length} update(s) arrived before session/new answered; applying them now`);
+      const translator = this.translators.get(record.session.id) ?? this.attachTranslator(record, agent);
+      for (const update of early) this.applyAgentUpdate(record, agent, translator, update);
+    }
+    if (agent.configOptionsFor(session.sessionId).length > 0) {
+      this.adoptCatalogModels();
+      this.emitModelUpdated(record);
+    }
+    await this.reconcileSessionConfig(record, agent, session.sessionId);
+    return session.sessionId;
   }
 
   private hasPriorConversation(record: SessionRecord): boolean {
@@ -7065,6 +7735,58 @@ export function markTitle(current: string | undefined, fallback: string, marker:
   return `${marker} ${base || fallback}`;
 }
 
+/**
+ * The agent's own words for a failed load/resume.
+ *
+ * `message` is usually just "Internal error"; dsh puts the sentence that explains the failure
+ * in `error.data.details`, and a log or notice that shows only the former cannot tell a lock
+ * from a corrupt store.
+ */
+export function loadFailureText(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  const details = err instanceof AcpError ? err.details : undefined;
+  return details && details !== text ? `${text} (${details})` : text;
+}
+
+/**
+ * The transcript line a failed restore leaves behind.
+ *
+ * With no rescue, the record stays unbound and the first prompt is what creates a session —
+ * so the notice has to say BOTH what the agent did and what typing does. The class is decided
+ * from the agent's own words, and the two interpretations are the ones measured on a real
+ * agent: `unknown session <id>` when the id was never the agent's, and `Internal error` while
+ * another process holds the session (backends are one-writer-per-session).
+ *
+ * Deliberately ONE line and no `◈`: the client draws the `◈ Notice` row itself from the
+ * description (see `appendNotice`), so adding the glyph here would render it twice.
+ */
+export function restoreFailureNotice(reason: string, wanted: string): string {
+  const text = reason.toLowerCase();
+  if (
+    text.includes('unknown session') ||
+    text.includes('session not found') ||
+    text.includes('no such session')
+  ) {
+    return `Cannot restore: this agent has no session '${wanted}'. Sending a message starts a new conversation here.`;
+  }
+  if (
+    text.includes('internal error') ||
+    text.includes('already') ||
+    text.includes('busy') ||
+    text.includes('lock') ||
+    text.includes('another')
+  ) {
+    return (
+      `Cannot restore: the session is held by another process (the agent said: ${reason}). ` +
+      `Try again later — sending a message starts a new conversation here.`
+    );
+  }
+  return (
+    `Cannot restore: the agent refused to load this session (it said: ${reason}). ` +
+    `Sending a message starts a new conversation here.`
+  );
+}
+
 function titleFrom(body: unknown): string | undefined {
   if (!body || typeof body !== 'object') return undefined;
   const b = body as { title?: unknown };
@@ -7122,6 +7844,12 @@ export function formFromElicitation(sessionId: string, formId: string, request: 
     // only human-readable thing we have, so it becomes the form's heading.
     title: message || 'Input requested',
     fields: rendered,
+    // ★ The web UI will not show this form without `kind`: its request tree drops every form
+    // whose `metadata.kind` is not one of the three it knows
+    // (`packages/app/src/session/requests/session-request-tree.ts:73-86`), so no dock opens and
+    // the agent stays blocked while the page shows only the tool row. Measured: the bridge logged
+    // `[bridge] elicitation -> form frm_…` and the browser showed nothing, because the emitted
+    // form carried only `toolCallId`. The full mechanism is recorded on `FORM_KIND_ELICITATION`.
     metadata: { kind: FORM_KIND_ELICITATION, ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}) },
   };
 }
@@ -7547,6 +8275,24 @@ function guessImageMime(name: string): string {
  * same directory spelled two ways, and comparing or hashing the raw strings split one
  * workspace into two identities.
  */
+/**
+ * Make a workspace path use the platform's own separator.
+ *
+ * ★ NOT `realpathSync`, deliberately. On macOS `/var/...` and `/private/var/...` are the same place,
+ * and a client that named one must be answered with that one — a session it is showing stays its
+ * session. Resolving links here rewrote `/var/...` into `/private/var/...` and made the client lose
+ * its own tab (a regression this test caught immediately).
+ *
+ * Windows is the case that needs the other half: `C:/Users/x` and `C:\Users\x` are one directory but
+ * two keys, and the web page matches its project list by exact string — so `/api/location` answering
+ * the first spelling while the page built keys from the second left `<main>` empty with every request
+ * succeeding. Separators are all this may change; the shape of the path stays the caller's.
+ */
+export function normaliseSeparators(directory: string): string {
+  if (process.platform !== 'win32') return directory;
+  return directory.replace(/\//g, '\\');
+}
+
 export function canonicalPath(directory: string): string {
   try {
     return realpathSync(directory);

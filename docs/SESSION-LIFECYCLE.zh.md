@@ -9,10 +9,10 @@
 1. id 的两副面孔与映射表（含 1.2 会话属于哪个 agent）
 2. 恢复链路（预建记录、空壳复用、`-c`、adoption）
 3. `ensureAgent` 的 id 优先级
-4. "最新会话"、epilogue 回显、恢复的三种结局、标题来源
+4. "最新会话"、epilogue 回显、恢复的几种结局（失败的 load 绝不新建）、标题来源
 5. 时序雷区（每条都对应一次实测故障）
 6. 一张恢复时序图
-7. 多 tab：预取、懒加载、每个 tab 自己的 agent 与模型目录
+7. 多 tab：预取、串行加载、每个 tab 自己的 agent 与模型目录
 
 ## 0. 为什么 session 这么容易出问题
 
@@ -273,31 +273,34 @@ agent 原生 UUID 照旧放行（`-s` 允许它，由 agent 自己判断）。
 验收：`bash scripts/e2e-epilogue.sh`（真 TUI + tmux + 按屏幕断言，4 个场景：
 恢复后不输入、intent 压过 viewed、只有 viewed、什么都没有）。
 ```
-### 4.2 恢复的三种结局（能力决定，标题如实）
+### 4.2 恢复的几种结局（能力决定；失败绝不新建）
 
 `ensureAgent` 只调 agent **宣告过**的方法——ACP 对这两条都是 MUST NOT：没有
 `loadSession` 不能 `session/load`，没有 `sessionCapabilities.resume` 不能 `session/resume`。
-于是恢复只有三种结局，而**标题是用户唯一能看到的说明**（客户端会把它持久化进 tab 布局，
-所以措辞必须与事实一致——`[not resumed]` 就曾把一个成功的恢复说成失败）：
+一次恢复有四种结局。★ **失败的 load 绝不建会话**：原生
+`opencode --session <unknown-id>` 保留这个 id，由**第一条 prompt** 把它落成会话
+（`packages/cli-rs/crates/cli/src/commands/default.rs:63`），本桥照做。所以失败的恢复不会被
+一个替代会话盖住——tab 保持「记得但未绑定」（`acpSessionId` 清空），直到用户输入。
 
-| agent 宣告 | 我们做什么 | tab 标题 | 屏幕上是什么 |
+| 发生了什么 | 我们做什么 | tab 标题 | 屏幕上是什么 |
 |---|---|---|---|
-| `loadSession` | `session/load`，回放变成 transcript | 不动（agent 给的标题优先） | 历史在 |
-| 只有 `resume`（dsh 的 plain `acp` 就是这样） | `session/resume`：重连同一个会话，**不重放历史** | 保留**真名**（无标记） | 空（规范如此），但会话区会多一条 `◈ Notice`：`Resumed without showing history: this agent "<agent command>" has no session/load capability`——把「agent 读不了历史」说清楚，而不是让人以为「没有历史」。★ 上下文是否还在**不保证**：同一 profile 实测两种都有（换模型后一次记得、一次不记得）——两种说法都不要写死 |
-| 两者都没有 | 两个方法都不调，如实记「无法恢复」，起一个新会话 | `[new conversation] <目录名>` | 空，但明确是**新对话** |
+| `loadSession`，load 成功 | `session/load`，回放变成 transcript | 不动（agent 给的标题优先） | 历史在 |
+| 只有 `resume`（dsh 的 plain `acp` 就是这样） | `session/resume`：重连同一个会话，**不重放历史** | 保留**真名**（无标记） | 空（规范如此），但会话区多一条 `◈ Notice`：`Resumed without showing history: this agent "<agent command>" has no session/load capability`——把「agent 读不了历史」说清楚，而不是让人以为「没有历史」。★ 上下文是否还在**不保证**：同一 profile 实测两种都有（换模型后一次记得、一次不记得）——两种说法都不要写死 |
+| load / resume **失败**（id 未知、被另一个进程占着、agent 拒绝） | 只尝试一次、**不重试**，且**什么都不建**：记录保持「记得但未绑定」（`acpSessionId` 清空，映射表不动） | 不动——不加 `[new conversation]` 标记 | 一行 `◈ Notice` 说明失败类别：agent 没有该 id → `this agent has no session '<id>'`；被另一个进程占用 → `held by another process … try again later`；其余引用 agent 自己的原话。末尾都说明「发消息会在这里新建会话」——而第一条 prompt 确实会 |
+| 两者都没有 | 两个方法都不调（调任何一个都违反规范） | 不动 | 一条 `◈ Notice`：`this agent does not support reopening an existing session`；第一条 prompt 会在那里建会话 |
 
-★ 标记是**幂等**的：`markTitle` 先剥掉旧标记（含历史的 `[not resumed]`）再加新的，
-所以反复恢复不会叠成 `[new conversation] [new conversation] …`。
+★ 通知只有一行；`◈` 由 TUI 自己画（`appendNotice` 的 description），桥不把字形写进文本。
+
+★ 标题标记是**幂等**的：`markTitle` 先剥掉旧标记（含历史的 `[not resumed]`）再加新的，
+所以反复恢复不会叠成 `[new conversation] [new conversation] …`。（`[new conversation]` 仍然存在，
+但只用于另一种情况：`-c` 什么都没找到，那个 tab 确实就是新对话——见 §4.1。）
 
 ★ 映射表的写入规则（`rememberPairing`）：
 
 - **成功**时把「可见 id → agent id」补上。`-c` 合成的 `ses_acp_…`（agent 自己的列表里来）
   只有靠这一步才能在下次 `-s` 时被解析出来——否则回显给你的那行 id 下次会被判成「未知会话」。
-- **失败兜底**时只在「本来就没有这条映射」的情况下写入新会话；**已有的映射不动**。
-  旧会话在 agent 自己那边完好，下次启动会再试它，而不是永久改指向新会话。
-
-失败时（load / resume 抛错，实测最常见的原因是**另一个进程握着这个会话**——单写者）
-本次运行内提示走新会话，标题已经说明了这件事。
+- **失败时绝不写**：映射原样保留，下次运行仍能加载真实会话。真正新建会话的第一条 prompt 才会
+  写入新的配对，因为那个会话确实是当前在用的。
 
 ### 4.3 标题从哪来（谁赢）
 
@@ -368,7 +371,7 @@ oc-acp-client --session ses_AAA -- dsh
    └─ 用户 Ctrl-C → SIGHUP/SIGINT → server.close → agent dispose → 零孤儿
 ```
 
-## 7. 多 tab：预取、懒加载、每个 tab 自己的 agent 与模型目录
+## 7. 多 tab：预取、串行加载、每个 tab 自己的 agent 与模型目录
 
 ### 7.1 原生 opencode v2 怎么做，我们为什么不照抄
 
@@ -380,18 +383,22 @@ oc-acp-client --session ses_AAA -- dsh
 我们这里一次「需要加载的转写读取」= **一个完整的 agent 进程**做 `session/load`/`session/resume`，
 而带工作区/会话锁的后端（dsh）会直接拒绝第二次持有。所以照抄全量预取 = N 个 agent 进程。
 
-### 7.2 懒加载：同一时刻只加载一个转写
+### 7.2 串行加载：同一时刻只加载一个，但每次读取都能拿到自己的转写
 
 `/message` 的读路径有一条闸：**同一时刻只允许一个转写加载**。
 
 - 可见 tab 的 mount 读先到（客户端源码注释：可见会话的 mount sync 先占连接槽）→ 它拿到加载；
-- 并发到达的后台 tab 读 → 用现有内容回答，并记
-  `[bridge] lazy: ses_… answered without loading (ses_… is loading its transcript)`；
-- 用户切过去时，客户端会 mount 该会话、重新读转写 → 这时闸空了，才真正加载。
+- 并发到达的后台 tab 读 → **等这次加载结束，然后加载自己的转写**
+  （仍然一次一个，所以带工作区锁的后端永远看不到两个持有者）。
 
-这样做不是「兼容性缺口」而是**资源策略**：ACP 只要求「一个会话同一时刻一个持有者」，
-没要求客户端读一次就起一个进程。真 TUI 验证（fake agent）：多 tab 重开时，
-只有一个转写被加载，后台 tab 在切过去之后再加载。
+★ **不能**改成「用现有内容回答」。客户端 `createSync()` 把任何 HTTP 200 都当作最终结果：
+它把 `session.message:<id>` 置为 `true` 并缓存**返回的内容**——**空数组也算**——之后用户切到
+那个 tab 时**不会重读**。缓存按会话 id 记，重启也还在。所以答 `200 []`（旧的 "lazy"）等于
+**永久清空**那个 tab；本节早先把它描述成「无害的资源策略」，那是错的——它是每个后台 tab 的
+数据丢失 bug，在可见 tab 的 `session/load` 慢于客户端 300ms 预取延迟时实测到。
+
+单飞保证没有丢：从等待循环出来到 `loadTranscript` 抢占槽位之间没有任何 `await`，
+所以两个读不会同时开始加载。
 
 ### 7.3 每个 tab 自己的 agent（见 §1.2）
 

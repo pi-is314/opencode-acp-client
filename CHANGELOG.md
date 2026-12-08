@@ -9,7 +9,111 @@ know what changed.
 ---
 ---
 
-## Unreleased
+## v0.4.0 — 2026-12-07
+
+> **First stable release of the resident bridge.** Everything v0.4.0-alpha.1 introduced is now
+> covered by the gate on two platforms, and the parts the TUI does not use are declared
+> **experimental** rather than implied to be finished.
+
+### Highlights
+
+#### One bridge, four ways to run it
+
+The same `BridgeServer` serves the TUI (default: attach to the resident service), `serve`
+(foreground), `--standalone` (private, in-process) and `service` (one process, one bridge per agent,
+each on its own port, registered in `service.json`). One implementation, one session map, one
+agent-binding rule — a session created by the TUI is the session the desktop or a browser sees, and
+closing a terminal does not kill it.
+
+#### Session semantics that match native opencode
+
+A failed `session/load` or `session/resume` **never creates a conversation**: the tab stays
+remembered but unbound, its title is untouched, and a notice says why; the first prompt is the only
+thing that materialises it. Per-frame ownership on the pooled ACP connection means an unbound tab
+cannot take another session's replay; deleting one session releases only that session (the pooled
+client stays alive for its siblings); and loading a transcript no longer restamps its
+`time.updated` to "now", so `/resume` keeps real dates.
+
+#### A transcript that renders while it streams
+
+`session.text.*` / `session.reasoning.*` now carry the protocol's `ordinal`, so intermediate prose
+appears as it streams instead of at the end of the turn. Open text and reasoning parts are flushed
+before a permission or form dialog opens (the prose above the modal is visible), and out-of-turn
+wakeups (background tasks, timers) settle on their own instead of being folded into a finished
+message. Child sessions are real `SessionRecord`s: `<Subagent>` cards, the SubagentsTab, a child's
+transcript and its tool calls, per-child interrupt and Back-to-parent all work.
+
+#### The HTTP surface grew where a real client needed it
+
+`GET /api/fs/read/*` (the web/desktop file panel and the composer's file mentions read bytes through
+it) and `GET /api/vcs/{status,diff,branch,base}` plus `POST /api/vcs/init` (real `git` data for the
+git panel). Both are groundwork for the next version; see the experimental note below.
+
+#### `service get | set | unset`, aligned with opencode v2.4.6
+
+The configuration half of the `service` command now behaves like upstream's: `service get` prints
+pretty JSON **without the password** (the remote route is redacted to `{}`), `get remote` answers
+`true`/`false`, `get env NAME` prints one variable, `set env KEY VALUE` takes the three positionals
+upstream takes (`--env-value` remains an alias), `cors` only accepts http(s) origins, and `set` /
+`unset` **stop the running service** before writing so the next start uses the value — a changed
+`port` used to be written while the old service kept serving the old one. The password in
+`service-config.json` is now the one the service itself uses, so `pair`, `get password` and the
+bridges cannot disagree. Registered differences: `disabled` is refused (no auto-start switch),
+`ports` pins several agents, `port` is the default **agent** port, and `remote` stores a per-agent
+salt.
+
+#### Verification you can read
+
+The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **25 modes**
+(screen-level) including `delete`, `cancel`, `subagent`, `restore-tab`, `restore-turn`, `cd`,
+`epilogue`, `patrol`, and the daemon's two lifecycles: `service-restart` (a TUI attached to the
+daemon survives `service restart` from another shell — it reconnects, the new bridge re-attaches the
+agent on the same port, replays the session over ACP, and a prompt afterwards runs) and `standalone`
+(`--standalone` is a private bridge inside the launcher: no `service.json`, the bridge's pid is the
+launcher's, quitting the TUI closes the port, and the session still resumes through the service
+because the map is shared); the service step runs **17 checks** (two agents on two ports in one process, a
+second client seeing the first's session, killing one agent's ACP child and proving the other still
+answers); the web UI is exercised in headless Chrome (**17 checks**); the command surface has its own
+step (**21 checks**: `service start|stop|status|restart` idempotency, `pair`, the refusals, a dead
+registration). Spec conformance is 59 probes: **38 pass / 21 note / 0 fail** on this line.
+
+The gate is green on **all three platforms** — macOS (twice, sequentially), Debian 12 and Windows 11 —
+and, separately, **against opencode v2.4.6** on macOS (`pnpm verify:version 2.4.6`: same 785 unit
+tests, all 23 TUI modes on 2.4.6's own screens, `/usage` included). Windows runs 14 steps: the eleven
+above minus tmux-only ones, plus `protocol`, the four PTY modes (`todo`, `permission`, `cancel`,
+`restore-tab`) and a check that no bridge, agent or fake TUI from the run is still alive.
+
+### Two more real agents in the verification matrix
+
+`hermes acp` (Hermes Agent) and `kiro-cli acp` (Kiro CLI) are now cells in both real-agent
+matrices — the screen-based `scripts/e2e-agent-matrix.sh` and the cross-TUI
+`scripts/e2e-matrix-real.mjs`. Both were driven end to end: three turns each through the bridge,
+history intact, and the real model recorded on every row. The README and
+[docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md) carry their setup notes: Hermes reads its
+provider from `~/.hermes`, Kiro reuses `kiro-cli login` (or `KIRO_API_KEY`), and a signed-out Kiro
+may hang on `initialize` rather than answer an auth error.
+
+Both are **privately installable** in the verification harness (`OAC_VERIFY_INSTALLER_AGENTS`), and
+the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME`.
+
+### Experimental: the web UI and the desktop
+
+They can talk to your agent — sessions, prompts, streaming, permissions, forms — but the surfaces
+they have and the TUI does not (file tree, git/diff panels, terminal tab, settings/account screens)
+are **incomplete**. This release says so instead of implying parity.
+**The next version completes them**, with the missing routes enumerated in
+[docs/ROADMAP.md](docs/ROADMAP.md).
+
+### Test infrastructure
+
+The scenario suite was split into four parallel domain files (155 tests, ~25s instead of ~75s); a
+written **sleep policy** replaced the last "wait for a duration" assertions that had cost six gate
+runs; every parallel gate slot gets its own HOME and state root; and three harness defects were
+fixed that the load exposed (a readiness probe that accepted a foreign server's 404, an epilogue
+capture that raced the rewrite, and a headless Chrome that leaked 462 process groups).
+
+---
+
 
 ### Two more real agents in the verification matrix
 
@@ -28,6 +132,64 @@ available because the CDN stalls a single connection). A private run that did no
 cell unless `OAC_VERIFY_ALLOW_GLOBAL=1`, so it never falls through to the machine's global CLI. When
 they run, the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME` and share the
 operator's config/login by reference, so the real agent state is not written.
+
+---
+
+## v0.4.0-alpha.1
+
+> **Pre-release.** Not published to `latest`; the stable line stays at v0.3.1.
+
+### Highlights
+
+#### One process serves every agent
+
+The `supervisor` and the per-agent daemons are now **one `service` process**. It holds one bridge
+per agent, each answering on its own port, and lists them in `service.json` as `agents`. The file
+keeps opencode's own five fields (`id`, `version`, `url`, `password`, `pid`) verbatim, so a reader
+that already understands opencode's `service.json` needs no new code.
+
+Both `--standalone` and `serve` remain independent servers in their own process, exactly as
+opencode's do. Everything else attaches to the shared service.
+
+The price is real and written down: an agent crash can now take the whole service, which is why it
+installs process-level guards that log and never exit. A segfault and an OOM kill are still the
+OS's.
+
+#### `serve` carries its own web UI
+
+opencode's `serve` **is** the web server — the page ships in its binary — so it never needed a flag
+for "where does the page come from". Ours did, and those two flags (`--web-proxy`, `--web-password`)
+were the only ones in our help that opencode does not have.
+
+`serve` now serves the page by itself: it starts an `opencode serve` for the bytes (one per machine
+when a service is running, one of its own otherwise), picks the port, and generates the password into
+`service.json`. Loopback callers never present it — `opencode serve`'s own rule – so the TUI, the
+desktop and a local browser just work.
+
+**The help now contains no flag that opencode does not have.** The two remain parseable as internal
+parameters, because the service uses them to tell each bridge where the page comes from and the web
+test uses them to inject a v1 helper and prove the version gate refuses one.
+
+### Also fixed
+
+- `oc-acp-client daemon -- <agent>` announced a bridge for an agent named `node-no-tui`: it pushed
+  the removed `--no-tui` onto argv, and the parser read the stray word as the agent.
+- `--standalone -s <id>` refused to start at all. `-s` forbids `-- <agent>` (the session fixes the
+  agent) while `--standalone` demanded one, so the two were mutually exclusive and every
+  resume-shaped private launch died on its first line. The agent now comes from the session map.
+- A missing `opencode` binary took the whole `serve` down with it: a failed `spawn` emits `error` on
+  the child, and an unhandled `error` event is a throw. The page now fails on its own and `/api/*`
+  keeps answering.
+
+### Verification
+
+The full gate, on macOS: typecheck, **566 unit tests / 0 skipped**, 355 doc links, spec conformance
+(32 pass / 20 note / 0 fail), smoke (20 scenarios), entry, the service end-to-end step (**17
+checks**, including killing one agent's ACP child and proving the other still answers), the web UI in
+a headless browser (15 checks), all real-TUI modes, and the epilogue (12/0). A real-agent matrix
+against 9 agents passed with 0 failures.
+
+---
 
 ## v0.3.1
 

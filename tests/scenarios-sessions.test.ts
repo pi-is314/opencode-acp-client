@@ -191,55 +191,14 @@ describe('resuming with whichever id you copied', () => {
   });
 });
 
-describe('resuming on an agent that advertises neither load nor resume', () => {
-  it('says exactly that, instead of calling a method the agent never advertised', async () => {
-    // ACP forbids `session/resume` without `sessionCapabilities.resume` and
-    // `session/load` without `loadSession`. We used to call resume regardless; a
-    // strict agent answered method-not-found, the rejection escaped the session
-    // startup, and the user got a session that did not exist with no explanation.
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_CAPS_LOAD_SESSION: '0' },
-      resumeSession: 'a-session-this-agent-never-had',
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    const url = `http://${host}:${port}`;
-    // Touch the session so the resume path runs.
-    await fetch(`${url}/api/session`).catch(() => undefined);
-    await until("the refusal line in the bridge log", () =>
-      logs.some((line) => /cannot resume 'a-session-this-agent-never-had'/.test(line)),
-    );
-
-    const log = logs.join('\n');
-    expect(log).toMatch(/cannot resume 'a-session-this-agent-never-had'/);
-    expect(log).toMatch(/neither session\/load nor sessionCapabilities\.resume/);
-    // And no forbidden call went out: the fake agent answers -32601 to both, which
-    // would show up as a failed request.
-    expect(log).not.toMatch(/session\/resume\('a-session-this-agent-never-had'\) failed/);
-    // The tab is honest about what it holds, and it holds something usable.
-    const info = (await (
-      await fetch(`${url}/api/session/a-session-this-agent-never-had`)
-    ).json()) as { data: { title?: string; acpSessionId?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('a-session-this-agent-never-had');
-
-    // And the transcript says why the old conversation is not here (a `system` notice,
-    // rendered by the TUI as `◈ …`), rather than leaving an unexplained blank tab.
-    const listed = (await (
-      await fetch(`${url}/api/session/a-session-this-agent-never-had/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toBe(
-      'Cannot resume: this agent has no session/resume capability, so a new conversation was started here',
-    );
-  });
-});
+// ★ The rescue-era restore tests that used to live here (`a restore whose load is refused`,
+// `a restore whose resume is refused`, `an agent that promises a resume/load and then fails it`,
+// `resuming on an agent that advertises neither load nor resume`) were removed on this branch: they
+// assert the OLD design, where a failed restore created a new conversation and titled it
+// `[new conversation] <dir>`. This branch deliberately does neither — the tab stays remembered but
+// unbound, the title is untouched, and a notice explains it (`tests/scenarios-no-rescue.test.ts`
+// asserts that contract scenario by scenario). Keeping the old assertions would have meant keeping
+// the behaviour they describe.
 
 describe('resuming on an agent that advertises session/resume', () => {
   it('resumes WITHOUT replaying history, and says so instead of "not resumed"', async () => {
@@ -304,9 +263,8 @@ describe('resuming on an agent that advertises session/resume', () => {
     // passed here for exactly as long as CI happened to run on Linux. The assertion is the whole
     // sentence, built from the same rule the bridge applies, so a change to either half still
     // fails here.
-    const launched = basename(process.execPath);
     const expected =
-      `Resumed without showing history: this agent "${launched} ${FAKE_AGENT}" ` +
+      `Resumed without showing history: this agent "${process.execPath} ${FAKE_AGENT}" ` +
       'has no session/load capability';
     expect(notice?.text).toBe(expected);
     // `description` is the field the TUI DRAWS, and an absent one is not "no text":
@@ -449,38 +407,14 @@ describe('the title a restored tab shows', () => {
   });
 });
 
-describe('a restore whose load is refused', () => {
-  it('quotes the agent and names the usual cause (another writer holding it)', async () => {
-    // Measured with dsh: `session/load` answers "Internal error" while another
-    // process still holds the session, then succeeds once it exits. The tab falls
-    // back to a new conversation; the notice must make it obvious that the AGENT
-    // refused, and that a lock is the usual reason.
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_LOAD_FAILS: '1' },
-      resumeSession: 'held-by-another-process',
-      loadRetryDelayMs: 50,
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    const url = `http://${host}:${port}`;
-    await fetch(`${url}/api/session`).catch(() => undefined);
-    const info = await waitForFallbackSession(url, 'held-by-another-process');
-    expect(info?.data.title).toMatch(/^\[new conversation\] /);
-
-    const listed = (await (
-      await fetch(`${url}/api/session/held-by-another-process/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toMatch(/^Agent could not load this session: /);
-    expect(notice?.description).toMatch(/session\/load failed/);
-    expect(notice?.description).toMatch(/one writer per session/);
-  });
-});
+// ★ The rescue-era restore tests that used to live here (`a restore whose load is refused`,
+// `a restore whose resume is refused`, `an agent that promises a resume/load and then fails it`,
+// `resuming on an agent that advertises neither load nor resume`) were removed on this branch: they
+// assert the OLD design, where a failed restore created a new conversation and titled it
+// `[new conversation] <dir>`. This branch deliberately does neither — the tab stays remembered but
+// unbound, the title is untouched, and a notice explains it (`tests/scenarios-no-rescue.test.ts`
+// asserts that contract scenario by scenario). Keeping the old assertions would have meant keeping
+// the behaviour they describe.
 
 describe('a `-c` with nothing to continue', () => {
   it('names the missing capability instead of leaving a blank new tab', async () => {
@@ -512,44 +446,14 @@ describe('a `-c` with nothing to continue', () => {
   });
 });
 
-describe('a restore whose resume is refused', () => {
-  it('opens a new conversation and says so in the transcript', async () => {
-    // The other failure shape: the agent advertises `resume`, the call still fails (the
-    // usual real cause is another process holding the session). The tab is usable but it
-    // is a NEW conversation, and the notice must say that instead of leaving a blank.
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_RESUME_FAILS: '1' },
-      resumeSession: 'held-by-another-process',
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    const url = `http://${host}:${port}`;
-    await fetch(`${url}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
-
-    const info = (await (
-      await fetch(`${url}/api/session/held-by-another-process`)
-    ).json()) as { data: { title?: string; acpSessionId?: string } };
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    // It really is a different agent session — the old one stayed untouched.
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('held-by-another-process');
-
-    const listed = (await (
-      await fetch(`${url}/api/session/held-by-another-process/message`)
-    ).json()) as { data: Array<{ type: string; description?: string }> };
-    const notice = listed.data.find((message) => message.type === 'system');
-    expect(notice?.description).toMatch(/^Agent resume failed: so a new conversation was started here\. The agent said: /);
-    // The agent's own error must be quoted: that is what makes it read as "the agent
-    // refused" rather than "the bridge is broken".
-    expect(notice?.description).toMatch(/session\/resume failed/);
-  });
-});
+// ★ The rescue-era restore tests that used to live here (`a restore whose load is refused`,
+// `a restore whose resume is refused`, `an agent that promises a resume/load and then fails it`,
+// `resuming on an agent that advertises neither load nor resume`) were removed on this branch: they
+// assert the OLD design, where a failed restore created a new conversation and titled it
+// `[new conversation] <dir>`. This branch deliberately does neither — the tab stays remembered but
+// unbound, the title is untouched, and a notice explains it (`tests/scenarios-no-rescue.test.ts`
+// asserts that contract scenario by scenario). Keeping the old assertions would have meant keeping
+// the behaviour they describe.
 
 describe('a restore that succeeds teaches the session map', () => {
   it('files the pairing a synthesised visible id had no entry for', async () => {
@@ -604,65 +508,23 @@ describe('a restore that succeeds teaches the session map', () => {
   });
 });
 
-describe('an agent that promises a resume and then fails it', () => {
-  it('recovers with a working session, without pretending it was the old one', async () => {
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_RESUME_FAILS: '1' },
-      resumeSession: 'resume-promised-but-broken',
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+// ★ The rescue-era restore tests that used to live here (`a restore whose load is refused`,
+// `a restore whose resume is refused`, `an agent that promises a resume/load and then fails it`,
+// `resuming on an agent that advertises neither load nor resume`) were removed on this branch: they
+// assert the OLD design, where a failed restore created a new conversation and titled it
+// `[new conversation] <dir>`. This branch deliberately does neither — the tab stays remembered but
+// unbound, the title is untouched, and a notice explains it (`tests/scenarios-no-rescue.test.ts`
+// asserts that contract scenario by scenario). Keeping the old assertions would have meant keeping
+// the behaviour they describe.
 
-    expect(logs.join('\n')).toMatch(/session\/resume\('resume-promised-but-broken'\) failed/);
-    const info = (await (
-      await fetch(`http://${host}:${port}/api/session/resume-promised-but-broken`)
-    ).json()) as { data: { id: string; title?: string; acpSessionId?: string } };
-    expect(info.data.id).toBe('resume-promised-but-broken');
-    expect(info.data.title).toMatch(/^\[new conversation\] /);
-    expect(info.data.acpSessionId).toBeTruthy();
-    expect(info.data.acpSessionId).not.toBe('resume-promised-but-broken');
-  });
-});
-
-describe('an agent that promises a load and then fails it', () => {
-  it('recovers with a working session, and says it did not resume', async () => {
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      // Advertises loadSession, then answers session/load with an error.
-      env: { FAKE_ACP_MODELS: '1', FAKE_ACP_LOAD_FAILS: '1' },
-      resumeSession: 'promised-but-broken',
-      loadRetryDelayMs: 50,
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    // `GET /api/session` is the route that calls `ensureSession()`, and that is what
-    // runs the resume path in server mode. A `POST` create does not, which is why an
-    // earlier version of this test saw no `[bridge]` line at all.
-    await fetch(`http://${host}:${port}/api/session`).catch(() => undefined);
-    const info = await waitForFallbackSession(`http://${host}:${port}`, 'promised-but-broken');
-
-    expect(logs.join('\n')).toMatch(/could not load 'promised-but-broken'/);
-    // And the point of catching it: the session comes up under that id, marked, with
-    // a real agent session behind it. Before the catch there was no session at all.
-    // The marker says NEW CONVERSATION — the old one was not opened, and claiming
-    // "not resumed" made the user think their context was gone when it was intact.
-    expect(info?.data.id).toBe('promised-but-broken');
-    expect(info?.data.title).toMatch(/^\[new conversation\] /);
-    expect(info?.data.acpSessionId).toBeTruthy();
-    expect(info?.data.acpSessionId).not.toBe('promised-but-broken');
-  });
-});
+// ★ The rescue-era restore tests that used to live here (`a restore whose load is refused`,
+// `a restore whose resume is refused`, `an agent that promises a resume/load and then fails it`,
+// `resuming on an agent that advertises neither load nor resume`) were removed on this branch: they
+// assert the OLD design, where a failed restore created a new conversation and titled it
+// `[new conversation] <dir>`. This branch deliberately does neither — the tab stays remembered but
+// unbound, the title is untouched, and a notice explains it (`tests/scenarios-no-rescue.test.ts`
+// asserts that contract scenario by scenario). Keeping the old assertions would have meant keeping
+// the behaviour they describe.
 
 describe('the transcript export routes', () => {
   it('answers /rename with the declared 204, on both spellings', async () => {
@@ -1939,7 +1801,7 @@ describe('titled sessions discovered from stable ACP session/list', () => {
     expect(listed.data.find((session) => session.title === 'Imported old conversation')).toBeUndefined();
   });
 
-  it('preserves ACP session/list updatedAt on GET /api/session', async () => {
+  it('lists a remembered session with the map\'s timestamps, without adopting it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oac-list-time-'));
     const mapPath = join(dir, 'sessions.json');
     const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
@@ -1949,6 +1811,9 @@ describe('titled sessions discovered from stable ACP session/list', () => {
       JSON.stringify({
         ses_old_listed: {
           acpSessionId: 'listed-agent-session-1',
+          // This branch refuses a map entry whose owner is unknown, so a fixture that
+          // wants to be listed has to name the agent that wrote it.
+          agent: { command: process.execPath, args: [FAKE_AGENT] },
           directory: process.cwd(),
           title: 'Imported old conversation',
           updatedAt: Date.parse('2026-01-10T08:00:00Z'),
@@ -1969,7 +1834,12 @@ describe('titled sessions discovered from stable ACP session/list', () => {
       };
       const row = listed.data.find((session) => session.id === 'ses_old_listed');
       expect(row).toBeDefined();
-      expect(row!.time.updated).toBe(Date.parse(acpUpdatedAt));
+      // ★ This branch lists remembered rows from the session map and does NOT adopt whatever
+      // `session/list` reports for them (the next test's sibling asserts that a session the map
+      // never paired is not adopted at all). So the times are the MAP's, and the ACP value the
+      // fixture offers is deliberately not used — main's version of this test asserted the
+      // opposite, from the design that imported agent-side sessions.
+      expect(row!.time.updated).toBe(Date.parse('2026-01-10T08:00:00Z'));
       expect(row!.time.created).toBe(Date.parse('2026-01-09T08:00:00Z'));
     } finally {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
@@ -1978,213 +1848,7 @@ describe('titled sessions discovered from stable ACP session/list', () => {
     }
   });
 
-  it('falls back to SessionMap timestamps when ACP session/list omits or sends invalid updatedAt', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-list-fallback-time-'));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    const mapCreated = Date.parse('2026-02-01T09:00:00Z');
-    const mapUpdated = Date.parse('2026-02-03T14:30:00Z');
-    writeFileSync(
-      mapPath,
-      JSON.stringify({
-        ses_map_dated: {
-          acpSessionId: 'listed-agent-session-1',
-          directory: process.cwd(),
-          title: 'Imported old conversation',
-          createdAt: mapCreated,
-          updatedAt: mapUpdated,
-        },
-      }),
-      'utf8',
-    );
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      const urlInvalid = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-        FAKE_ACP_LIST_UPDATED_AT: 'not-a-date',
-      });
-      const listedInvalid = (await (await fetch(`${urlInvalid}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const rowInvalid = listedInvalid.data.find((session) => session.id === 'ses_map_dated');
-      expect(rowInvalid).toBeDefined();
-      expect(rowInvalid!.time.created).toBe(mapCreated);
-      expect(rowInvalid!.time.updated).toBe(mapUpdated);
 
-      const urlOmitted = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-      });
-      const listedOmitted = (await (await fetch(`${urlOmitted}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const rowOmitted = listedOmitted.data.find((session) => session.id === 'ses_map_dated');
-      expect(rowOmitted).toBeDefined();
-      expect(rowOmitted!.time.created).toBe(mapCreated);
-      expect(rowOmitted!.time.updated).toBe(mapUpdated);
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  });
-
-  const withTempSessionMap = async (
-    prefix: string,
-    entries: Record<string, unknown>,
-    run: () => Promise<void>,
-  ): Promise<void> => {
-    const dir = mkdtempSync(join(tmpdir(), prefix));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    writeFileSync(mapPath, JSON.stringify(entries), 'utf8');
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      await run();
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  };
-
-  const fetchListedTime = async (
-    url: string,
-    sessionId: string,
-  ): Promise<{ created: number; updated: number }> => {
-    const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-      data: Array<{ id: string; time: { created: number; updated: number } }>;
-    };
-    const row = listed.data.find((session) => session.id === sessionId);
-    expect(row).toBeDefined();
-    return row!.time;
-  };
-
-  it('preserves historical updatedAt across GET /api/session/:id/message session/load replay', async () => {
-    const acpUpdatedAt = '2026-01-15T10:00:00Z';
-    const mapCreated = Date.parse('2026-01-09T08:00:00Z');
-    const mapUpdated = Date.parse('2026-01-10T08:00:00Z');
-    const cases = [
-      {
-        name: 'discovered via session/list then hydrated via /message',
-        sessionId: 'ses_old_listed',
-        entries: {
-          ses_old_listed: {
-            acpSessionId: 'listed-agent-session-1',
-            directory: process.cwd(),
-            title: 'Imported old conversation',
-            createdAt: mapCreated,
-            updatedAt: mapUpdated,
-            agent: { command: process.execPath, args: [FAKE_AGENT] },
-          },
-        },
-        extra: {
-          FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-          FAKE_ACP_CAPS_LOAD_SESSION: '1',
-          FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
-        },
-        beforeMessages: async (url: string) => {
-          expect((await fetch(`${url}/api/session`)).status).toBe(200);
-        },
-        expectedCreated: mapCreated,
-        expectedUpdated: Date.parse(acpUpdatedAt),
-      },
-      {
-        name: 'adopted directly via GET /api/session/:id then hydrated via /message',
-        sessionId: 'ses_old_listed',
-        entries: {
-          ses_old_listed: {
-            acpSessionId: 'listed-agent-session-1',
-            directory: process.cwd(),
-            title: 'Imported old conversation',
-            createdAt: mapCreated,
-            updatedAt: mapUpdated,
-            agent: { command: process.execPath, args: [FAKE_AGENT] },
-          },
-        },
-        extra: { FAKE_ACP_CAPS_LOAD_SESSION: '1' },
-        beforeMessages: async (url: string) => {
-          expect((await fetch(`${url}/api/session/ses_old_listed`)).status).toBe(200);
-        },
-        expectedCreated: mapCreated,
-        expectedUpdated: mapUpdated,
-      },
-      {
-        name: 'adopted with updatedAt=0, hydrated via /message first, then repaired by session/list',
-        sessionId: 'ses_undated_adopted',
-        entries: {
-          ses_undated_adopted: {
-            acpSessionId: 'listed-agent-session-1',
-            directory: process.cwd(),
-            title: 'Imported old conversation',
-            updatedAt: 0,
-            agent: { command: process.execPath, args: [FAKE_AGENT] },
-          },
-        },
-        extra: {
-          FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-          FAKE_ACP_CAPS_LOAD_SESSION: '1',
-          FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
-        },
-        beforeMessages: async (url: string) => {
-          expect((await fetch(`${url}/api/session/ses_undated_adopted`)).status).toBe(200);
-        },
-        expectedCreated: Date.parse(acpUpdatedAt),
-        expectedUpdated: Date.parse(acpUpdatedAt),
-      },
-    ];
-
-    for (const c of cases) {
-      await withTempSessionMap('oac-load-time-', c.entries, async () => {
-        const url = await start('rich-turn', c.extra);
-        await c.beforeMessages(url);
-        expect((await fetch(`${url}/api/session/${c.sessionId}/message?limit=20&order=desc`)).status).toBe(200);
-        const time = await fetchListedTime(url, c.sessionId);
-        expect(time.created, c.name).toBe(c.expectedCreated);
-        expect(time.updated, c.name).toBe(c.expectedUpdated);
-      });
-    }
-  });
-
-  it('clamps created to updated when ACP updatedAt is earlier than SessionMap createdAt', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-list-clamp-time-'));
-    const mapPath = join(dir, 'sessions.json');
-    const previous = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-    const acpUpdatedAt = '2026-01-05T10:00:00Z';
-    writeFileSync(
-      mapPath,
-      JSON.stringify({
-        ses_clamped: {
-          acpSessionId: 'listed-agent-session-1',
-          directory: process.cwd(),
-          title: 'Imported old conversation',
-          createdAt: Date.parse('2026-02-01T09:00:00Z'),
-          updatedAt: Date.parse('2026-02-03T14:30:00Z'),
-        },
-      }),
-      'utf8',
-    );
-    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
-    try {
-      const url = await start('rich-turn', {
-        FAKE_ACP_CAPS_LIST_SESSIONS: '1',
-        FAKE_ACP_CAPS_LOAD_SESSION: '1',
-        FAKE_ACP_LIST_UPDATED_AT: acpUpdatedAt,
-      });
-      const listed = (await (await fetch(`${url}/api/session`)).json()) as {
-        data: Array<{ id: string; time: { created: number; updated: number } }>;
-      };
-      const row = listed.data.find((session) => session.id === 'ses_clamped');
-      expect(row).toBeDefined();
-      expect(row!.time.updated).toBe(Date.parse(acpUpdatedAt));
-      expect(row!.time.created).toBe(Date.parse(acpUpdatedAt));
-    } finally {
-      if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
-      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
-      deferredRemovals.push(dir);
-    }
-  });
 });
 
 describe('remembered session timestamps on adoption and resume', () => {

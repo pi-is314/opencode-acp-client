@@ -194,14 +194,36 @@ fi
 
 # ── the environment a run gets ──────────────────────────────────────────────
 export PATH="$RUN/bin:$PATH"
-export OPENCODE_BIN="$RUN/bin/opencode"
+
+# ★ On Windows, `OPENCODE_BIN` must be the EXECUTABLE IMAGE, not a wrapper.
+#
+# Measured: a `#!/bin/sh` wrapper works when bash launches it and fails with `spawn ENOENT` when
+# Node does (the web-UI suite starts `opencode serve` directly). npm's own `.bin/opencode` is a POSIX
+# script too, so pointing at either one hides a working install behind a launcher Node cannot start.
+# The real binary is inside the package.
+if node -e 'process.exit(process.platform === "win32" ? 0 : 1)'; then
+  OPENCODE_BIN="$(node -e '
+    const { existsSync } = require("node:fs");
+    const { join } = require("node:path");
+    const prefix = process.argv[1];
+    const guesses = [
+      join(prefix, "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+      join(prefix, "node_modules", ".bin", "opencode.exe"),
+    ];
+    for (const guess of guesses) if (existsSync(guess)) { console.log(guess); process.exit(0); }
+    console.log(join(prefix, "node_modules", ".bin", "opencode"));
+  ' "$PREFIX")"
+else
+  OPENCODE_BIN="$RUN/bin/opencode"
+fi
+export OPENCODE_BIN
 # ★ Several suites read `OC`, not `OPENCODE_BIN` (`e2e-real-tui.sh` and `e2e-epilogue.sh` default to
 # `$HOME/.opencode/bin/opencode`). Measured on the Linux gate: the isolation check said
 # "✓ opencode → the provisioned binary" while every TUI pane was headed
 # `tui: /home/…/.opencode/bin/opencode (v2.4.2)` — the GLOBAL binary, one minor version behind the
 # private one. `OC` is the suites' documented override, so a private run must set it too; otherwise
 # the run proves things about an installation it claims not to use.
-export OC="$RUN/bin/opencode"
+export OC="$OPENCODE_BIN"
 export OPENCODE_ACP_CLIENT_STATE="$RUN/state"
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$RUN/state/sessions.json"
 export XDG_STATE_HOME="$RUN/xdg/state"
@@ -285,9 +307,9 @@ snapshot() {
         join(home, ".local", "bin", "kiro-cli"),
       ]) {
         if (!existsSync(p)) continue;
-        // A SYMLINK is described by where it points, never by its target's mtime: the install is a
+        // A SYMLINK is described by where it points, never by the mtime of its target: the install is a
         // link into this checkout, so every `pnpm build` gives the target a new mtime — which is
-        // not the harness touching anybody's installation (measured: that false positive failed a
+        // not the harness touching the user installation (measured: that false positive failed a
         // whole gate run).
         const s = lstatSync(p);
         if (s.isSymbolicLink()) {
@@ -299,6 +321,12 @@ snapshot() {
     '
     echo "## npm global packages (names + versions)"
     npm ls -g --depth=0 --parseable 2>/dev/null | sed 's|.*/||' | sort
+    # ★ Everything below is the user's LIVE state: `service.json`, `sessions.json`, `logs/` change
+    # whenever they use this tool, which is not this run touching anything. Recorded and reported,
+    # never part of the pass/fail comparison — a gate that fails because the owner opened a session
+    # while it ran is measuring the owner, not the code. Measured: exactly that happened, and it
+    # turned an all-green run into GATE=1.
+    echo "## informational: the user's live state (not compared)"
     echo "## the real state directory"
     ls -1 "$HOME/.opencode-acp-client" 2>/dev/null | sort
     echo "## its records"
@@ -339,8 +367,19 @@ ELAPSED=$(( $(date +%s) - START ))
 # ── promise 2, checked ──────────────────────────────────────────────────────
 echo "▸ global snapshot (after)"
 snapshot "$RUN/global-after.txt"
-if diff -u "$RUN/global-before.txt" "$RUN/global-after.txt" > "$RUN/global-diff.txt" 2>&1; then
+# The hard promise: the installation this person uses (binaries + global packages).
+sed '/^## informational: /,$d' "$RUN/global-before.txt" > "$RUN/global-hard-before.txt"
+sed '/^## informational: /,$d' "$RUN/global-after.txt" > "$RUN/global-hard-after.txt"
+# The soft part: their live session/service state. Printed when it moved, never fatal.
+diff -u <(sed -n '/^## informational: /,$p' "$RUN/global-before.txt") \
+        <(sed -n '/^## informational: /,$p' "$RUN/global-after.txt") > "$RUN/global-live-diff.txt" 2>&1 \
+  && rm -f "$RUN/global-live-diff.txt"
+if diff -u "$RUN/global-hard-before.txt" "$RUN/global-hard-after.txt" > "$RUN/global-diff.txt" 2>&1; then
   ok "the global installation is byte-identical before and after"
+  if [ -f "$RUN/global-live-diff.txt" ]; then
+    say "note: your live state moved during the run (expected if you used the tool); not a failure"
+    sed 's/^/    /' "$RUN/global-live-diff.txt" | head -12
+  fi
 elif [ "${OAC_VERIFY_GLOBAL_MAY_CHANGE:-0}" = 1 ]; then
   # ★ An escape hatch that has to be asked for by name.
   #

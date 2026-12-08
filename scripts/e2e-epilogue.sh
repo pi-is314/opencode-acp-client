@@ -221,13 +221,13 @@ run_case() {
     cat >"$script" <<EOF
 #!/bin/bash
 cd "$dir"
-exec env HOME="$home" $extra_env OPENCODE_BIN="$OC" node "$REPO/dist/index.js" --bridge-log "$log" $argv
+exec env HOME="$home" $extra_env OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_LOG="$log" node "$REPO/dist/index.js" --standalone $argv
 EOF
   else
     cat >"$script" <<EOF
 #!/bin/bash
 cd "$dir"
-exec env HOME="$home" $extra_env OPENCODE_BIN="$OC" node "$REPO/dist/index.js" --bridge-log "$log" $argv -- node "$REPO/tests/fake-acp-agent.mjs"
+exec env HOME="$home" $extra_env OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_LOG="$log" node "$REPO/dist/index.js" --standalone $argv -- node "$REPO/tests/fake-acp-agent.mjs"
 EOF
   fi
   chmod +x "$script"

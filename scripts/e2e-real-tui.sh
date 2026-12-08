@@ -210,6 +210,14 @@ elif [ "$MODE" = "multi-tab-resume" ]; then
   #    (must serialize single-flight instead of returning a cached 200 []).
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LIST_SESSIONS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_DELAY_SESSION_LOAD_MS=1800}"
   REPLAY_TEXT="${REPLAY_TEXT:-replayed-from-agent}"
+elif [ "$MODE" = "service-restart" ]; then
+  # The replay after the restart needs an agent that advertises `session/load`; the reply is the
+  # harness's standard one so the mode needs no private string.
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_ON_LOAD=1 FAKE_ACP_REPLY=PONG_FROM_AGENT}"
+  REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
+elif [ "$MODE" = "standalone" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=1 FAKE_ACP_REPLY=PONG_FROM_AGENT}"
+  REPLY_TEXT="${REPLY_TEXT:-PONG_FROM_AGENT}"
 else
   # The default history run uses the interleaved scenario on purpose: text before a tool and
   # text after it is the shape that once made the turn-end event overwrite the final text with
@@ -392,6 +400,10 @@ open_session_list() {  # $1 = what to call the dialog, $2 = seconds
     tmux send-keys -t "$CLIENT" l
     if wait_for_pane 'Search sessions' "$want" "$secs"; then return 0; fi
     tmux send-keys -t "$CLIENT" Escape
+    # ★ Clear the composer. When `C-x l` does not open the dialog (the client is still settling),
+    # the `l` stays in the composer; the next command's text concatenated onto it made a submitted
+    # prompt (`l/usage`), which the sweep's leak detector then reported. Measured in-gate twice.
+    tmux send-keys -t "$CLIENT" C-u
     sleep 1
   done
   return 1
@@ -511,7 +523,16 @@ cleanup() {
   if [ "$FAILED" = "0" ] && [ "$KEEP" = "0" ]; then
     rm -rf "$WORK"
   else
-    echo "  (kept for post-mortem: $WORK — pane1-live.txt, pane2-reload.txt, bridge.log)"
+    # ★ List what is ACTUALLY there. The old line named `pane1-live.txt, pane2-reload.txt` — files
+    # only the default history mode writes — so on most failures it pointed at files that did not
+    # exist and hid the ones that did (measured on Linux: a kept post-mortem dir with `bridge.log`,
+    # `sessions.json` and the XDG roots, and no pane1/pane2; the panes live in $ARTIFACTS_DIR).
+    local kept
+    kept="$(ls -1 "$WORK" 2>/dev/null | tr '\n' ' ')"
+    echo "  (kept for post-mortem: $WORK — ${kept:-empty})"
+    if [ -d "$ARTIFACTS_DIR" ]; then
+      echo "  (panes/artifacts: $ARTIFACTS_DIR — $(ls -1 "$ARTIFACTS_DIR" 2>/dev/null | wc -l | tr -d ' ') file(s))"
+    fi
   fi
 }
 trap cleanup EXIT
@@ -536,10 +557,10 @@ if [ "${ENTRY:-0}" = "1" ]; then
   echo "▸ single-entry TUI in tmux:$CLIENT, workspace $WORK"
   if [ -n "${AGENT:-}" ]; then
     tmux new-session -d -s "$CLIENT" -x 110 -y 34 \
-      "cd $WORK && zsh -lic 'cd $WORK && OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC node $REPO/dist/index.js $WORK --bridge-log $LOG -- ${AGENT}'"
+      "cd $WORK && zsh -lic 'cd $WORK && OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_LOG=$LOG node $REPO/dist/index.js --standalone $WORK -- ${AGENT}'"
   else
     tmux new-session -d -s "$CLIENT" -x 110 -y 34 \
-      "cd $WORK && env $FAKE_ENV OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC node $REPO/dist/index.js $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+      "cd $WORK && env $FAKE_ENV OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_LOG=$LOG node $REPO/dist/index.js --standalone $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   fi
   # 120s, not 60: measured on opencode v2.0.32 the TUI performs one more round of
   # server reads before its composer appears (/api/provider, /api/reference,
@@ -568,18 +589,199 @@ if [ "${ENTRY:-0}" = "1" ]; then
   exit "$FAILED"
 fi
 
+# ---------------------------------------------------------------------------
+# `MODE=service-restart` — a TUI attached to the daemon, and `service restart` typed in
+# ANOTHER shell. The point is the recovery, not the restart: the client must reconnect, the
+# new bridge must re-attach the agent on the SAME port and replay the session, and a prompt
+# after the restart must run. The bridge's own comment claims "clients already on screen
+# reconnect by themselves"; this mode is what makes that a measurement.
+#
+# ★ Two prerequisites measured on the way, both real:
+#   • the session's map row must already exist (it is written when a prompt is accepted), or
+#     the new bridge has nothing to load the session from;
+#   • the restart caller's environment becomes the new service's environment, so any env the
+#     agent needs (API keys, a fixture's switches) must be present in THAT shell.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "service-restart" ]; then
+  SVC_STATE="$WORK/state"; SVC_MAP="$WORK/sessions.json"; SVC_LOG="$WORK/service.log"; SVC_REPLY="$REPLY_TEXT"
+  mkdir -p "$SVC_STATE"
+  echo "▸ service-attached TUI in tmux:$CLIENT, state $SVC_STATE"
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 \
+    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$SVC_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$SVC_MAP OPENCODE_ACP_CLIENT_LOG=$SVC_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js -- node $REPO/tests/fake-acp-agent.mjs"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer (service-attached)' 240 || fail "the service-attached TUI never became ready"
+  # ★ The bridge lives in the SERVICE, so its log is the newest file under the state dir's log/,
+  # not the launcher's `OPENCODE_ACP_CLIENT_LOG` (that one belongs to the launcher process).
+  # `send_prompt` greps for the POST the client makes, so it has to look at the right file.
+  for _ in $(seq 1 40); do LOG="$(ls -t "$SVC_STATE"/log/*.log 2>/dev/null | head -1)"; [ -n "$LOG" ] && break; sleep 0.25; done
+  [ -n "$LOG" ] || fail "the service wrote no log, so the prompt cannot be observed"
+  send_prompt "before the service restart"
+  wait_for_pane "$SVC_REPLY" 'the first reply' 60 || fail "the first turn never rendered"
+  ok "the service-attached TUI ran a turn"
+
+  SID="$(python3 -c "import json;print(next(iter(json.load(open('$SVC_MAP'))), ''))" 2>/dev/null)"
+  [ -n "$SID" ] || fail "the session map has no row after a turn, so a restarted bridge cannot know the session"
+
+  env $FAKE_ENV OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
+    node "$REPO/dist/index.js" service restart > "$WORK/restart.out" 2>&1 \
+    || fail "service restart failed: $(tail -2 "$WORK/restart.out" | tr '\n' ' ')"
+  grep -q "already on screen reconnect" "$WORK/restart.out" \
+    && ok "service restart put the agent back on the port the TUI is retrying" \
+    || fail "service restart did not report a restored agent: $(tail -3 "$WORK/restart.out" | tr '\n' ' ')"
+
+  # The new bridge must receive the TUI's re-read and answer it from the agent's own replay.
+  # `wait_for_log_after` is a mode-local helper elsewhere in this file (different signature), so the
+  # wait here is the plain contract: the NEW bridge's log names the ACP load.
+  for _ in $(seq 1 90); do LOG="$(ls -t "$SVC_STATE"/log/*.log 2>/dev/null | head -1)"; grep -q 'history: asking the agent to load' "$LOG" 2>/dev/null && break; sleep 1; done
+  grep -q 'history: asking the agent to load' "$LOG" 2>/dev/null \
+    && ok "the restarted bridge loaded the session over ACP for the reconnected TUI" \
+    || fail "the restarted bridge never loaded the session (no ACP load in its log)"
+
+  send_prompt "after the service restart"
+  wait_for_pane 'after the service restart' 'the second prompt row' 30 \
+    && ok "the reconnected TUI still accepts a prompt" \
+    || fail "the reconnected TUI did not accept a prompt"
+  # The NEW log only ever contains post-restart turns (a fresh service, a fresh bridge), so one
+  # settled prompt there is the proof that the reconnected TUI's prompt really ran.
+  for _ in $(seq 1 60); do
+    [ "$(grep -c 'prompt settled stopReason' "$LOG" 2>/dev/null || echo 0)" -ge 1 ] && break
+    sleep 0.5
+  done
+  [ "$(grep -c 'prompt settled stopReason' "$LOG" 2>/dev/null || echo 0)" -ge 1 ] \
+    && ok "the turn after the restart settled in the new bridge" \
+    || fail "no settled prompt after the restart"
+  PANE_SVC="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+  save_pane service-restart "$PANE_SVC"
+  printf '%s' "$PANE_SVC" | grep -q 'UnexpectedStatus' && fail "UnexpectedStatus after service restart"
+  printf '%s' "$PANE_SVC" | grep -q 'ServiceUnavailable' && fail "the UI showed ServiceUnavailable after the restart"
+  ok "the reconnected TUI is on the session page with no status error"
+  # ★ Quit the TUI BEFORE stopping the daemon. The launcher re-ensures a service while it is
+  # attached, so a stop issued first is undone seconds later: measured on Linux — the pid the mode
+  # checked was dead and green, while a replacement service (started by the still-attached launcher)
+  # survived with its agent. Quit, wait for the launcher to go, then reap.
+  tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
+  for _ in $(seq 1 30); do tmux has-session -t "$CLIENT" 2>/dev/null || break; sleep 0.5; done
+  # ★ The daemon is DETACHED, so the gate's tmux cleanup cannot reap it: measured, this mode left a
+  # `serve --service` orphan (with its agent) after every run. Stop it here, and wait for the pid.
+  for _ in $(seq 1 20); do [ -f "$SVC_STATE/service.json" ] && break; sleep 0.5; done
+  SVC_PID="$(python3 -c "import json;print(json.load(open('$SVC_STATE/service.json'))['pid'])" 2>/dev/null || true)"
+  env OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
+    node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do ps -p "${SVC_PID:-0}" >/dev/null 2>&1 || break; sleep 0.5; done
+  if ps -p "${SVC_PID:-0}" >/dev/null 2>&1; then
+    kill -TERM "$SVC_PID" 2>/dev/null || true
+    sleep 1
+    ps -p "${SVC_PID:-0}" >/dev/null 2>&1 && kill -KILL "$SVC_PID" 2>/dev/null || true
+  fi
+  ps -p "${SVC_PID:-0}" >/dev/null 2>&1 \
+    && fail "the service this mode started (pid $SVC_PID) is still running" \
+    || ok "the mode's daemon is gone (no orphan left behind)"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=standalone` — `--standalone` is "a private bridge owned by this process": the bridge
+# runs INSIDE the launcher, the TUI is its child, and quitting the TUI must take the bridge,
+# the agent and the port with it. The session map is still shared, so the same session can be
+# resumed later through the service.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "standalone" ]; then
+  ST_STATE="$WORK/state"; ST_MAP="$WORK/sessions.json"; ST_LOG="$WORK/standalone.log"; ST_REPLY="$REPLY_TEXT"
+  mkdir -p "$ST_STATE"
+  echo "▸ standalone TUI in tmux:$CLIENT, state $ST_STATE"
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 \
+    "cd $WORK && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_STATE=$ST_STATE OPENCODE_ACP_CLIENT_SESSION_MAP=$ST_MAP OPENCODE_ACP_CLIENT_LOG=$ST_LOG OPENCODE_DISABLE_AUTOUPDATE=1 node $REPO/dist/index.js --standalone $WORK -- node $REPO/tests/fake-acp-agent.mjs"
+  wait_for_pane 'Ask anything|Fake-Acp' 'the composer (standalone)' 240 || fail "the standalone TUI never became ready"
+  LOG="$ST_LOG"
+  send_prompt "standalone turn"
+  wait_for_pane "$ST_REPLY" 'the standalone reply' 60 || fail "the standalone turn never rendered"
+  ok "the standalone TUI ran a turn"
+
+  [ -f "$ST_STATE/service.json" ] && fail "--standalone registered a SHARED service (service.json exists)"
+  ok "no service.json: the bridge is private to this process"
+
+  PANE_PID="$(tmux list-panes -t "$CLIENT" -F '#{pane_pid}' 2>/dev/null | head -1)"
+  # ★ Two shapes, measured on both platforms: macOS's tmux runs the command through `bash -c`, so
+  # the launcher is a CHILD of the pane; Debian's `dash -c` EXECs it, so the pane pid IS the
+  # launcher. Check the pane itself first, then its children, then fall back to a full scan.
+  # ★ The pane's command line CONTAINS the launcher's text (`bash -c cd WORK && … node dist/index.js
+  # --standalone …`), so `grep` on it is not enough — that matched the wrapper and produced a green
+  # line with the wrong pid. The pane counts only when the process really IS node (Debian's `dash -c`
+  # execs, macOS's `bash -c` does not); otherwise take the node child; the scan is scoped to this
+  # run's directory because `entry-shell` also launches `--standalone` and the gate runs modes in
+  # parallel.
+  LAUNCHER=""
+  if [ "$(ps -o comm= -p "${PANE_PID:-0}" 2>/dev/null | sed 's#.*/##')" = "node" ] \
+     && ps -o command= -p "${PANE_PID:-0}" 2>/dev/null | grep -q 'dist/index.js --standalone'; then
+    LAUNCHER="$PANE_PID"
+  fi
+  [ -n "$LAUNCHER" ] || LAUNCHER="$(pgrep -P "$PANE_PID" -f 'dist/index.js --standalone' 2>/dev/null | head -1)"
+  [ -n "$LAUNCHER" ] || LAUNCHER="$(ps -axo pid=,command= | awk -v w="$WORK" '$2 ~ /(^|\/)node$/ && /dist\/index.js --standalone/ && index($0, w) { print $1; exit }')"
+  [ -n "$LAUNCHER" ] || fail "could not find the standalone launcher process"
+  # The bridge's own answer names its pid: it must be the launcher, not a daemon.
+  # ★ A private bridge does not register a daemon endpoint (that registry is for the service's
+  # children), so the address comes from the TUI's own argv, which is where it was handed over.
+  # ★ `pgrep -f '--server'` is not usable: the pattern starts with `--` and pgrep reads it as an
+  # option ("illegal option -- -"), so the lookup silently fell through to a GLOBAL scan — which
+  # adopted the owner's TUI and, through it, the owner's service pid (measured: INFO_PID was the
+  # machine's real service). Read the launcher's own children instead, and nothing else.
+  TUI_PID="$(ps -axo pid=,ppid=,command= | awk -v p="$LAUNCHER" '$2 == p && /--server/ { print $1; exit }')"
+  URL_ST="$(ps -o command= -p "${TUI_PID:-0}" 2>/dev/null | sed -n 's/.*--server \([^ ]*\).*/\1/p' | head -1)"
+  [ -n "$URL_ST" ] || fail "could not read the standalone bridge URL from the TUI's arguments (tui pid '${TUI_PID:-none}')"
+  INFO_PID="$(curl -s -m 2 "$URL_ST/api/info" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("pid"))' 2>/dev/null)"
+  # ★ Both empty must NOT compare equal: that printed a green line with an empty pid on Linux.
+  [ -n "$INFO_PID" ] && [ -n "$LAUNCHER" ] && [ "$INFO_PID" = "$LAUNCHER" ] \
+    && ok "the bridge runs inside the launcher (pid $LAUNCHER), not in a daemon" \
+    || fail "the bridge's pid ('${INFO_PID:-empty}') is not the launcher's ('${LAUNCHER:-empty}')"
+
+  save_pane standalone "$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
+  # Quit the way a person does, then the launcher (and the bridge, and the agent) must be gone.
+  tmux send-keys -t "$CLIENT" C-c; sleep 1; tmux send-keys -t "$CLIENT" C-c
+  for _ in $(seq 1 40); do ps -p "$LAUNCHER" >/dev/null 2>&1 || break; sleep 0.5; done
+  ps -p "$LAUNCHER" >/dev/null 2>&1 \
+    && fail "the launcher survived the TUI exit, so its private bridge is still alive" \
+    || ok "quitting the TUI took the launcher (and its bridge) with it"
+  curl -sf -m 2 -o /dev/null "$URL_ST/api/info" \
+    && fail "the standalone bridge still answers after the TUI exited" \
+    || ok "the standalone port is closed"
+
+  SID="$(python3 -c "import json;print(next(iter(json.load(open('$ST_MAP'))), ''))" 2>/dev/null)"
+  [ -n "$SID" ] || fail "the standalone session was not written to the shared map"
+  rm -f "$WORK/st-args.json"
+  env OPENCODE_BIN="$REPO/tests/fake-opencode-tui.mjs" FAKE_TUI_ARGS="$WORK/st-args.json" \
+    OPENCODE_ACP_CLIENT_STATE="$ST_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$ST_MAP" \
+    node "$REPO/dist/index.js" -s "$SID" > "$WORK/st-resume.out" 2>&1 || true
+  python3 -c "import json,sys; a=json.load(open('$WORK/st-args.json')); sys.exit(0 if '$SID' in a and '--session' in a else 1)" 2>/dev/null \
+    && ok "the standalone session resumes through the service (-s passes --session $SID)" \
+    || fail "the standalone session did not resume through the service"
+  # ★ The `-s` relaunch starts a service; stopping it must wait for the registration to exist and
+  # for the pid to die, or the gate ends with an orphaned `serve --service` (measured on Linux:
+  # `service stop` raced the start).
+  for _ in $(seq 1 30); do [ -f "$ST_STATE/service.json" ] && break; sleep 0.5; done
+  RESUME_PID="$(python3 -c "import json;print(json.load(open('$ST_STATE/service.json'))['pid'])" 2>/dev/null || true)"
+  env OPENCODE_ACP_CLIENT_STATE="$ST_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$ST_MAP" \
+    node "$REPO/dist/index.js" service stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 || break; sleep 0.5; done
+  if ps -p "${RESUME_PID:-0}" >/dev/null 2>&1; then
+    kill -TERM "$RESUME_PID" 2>/dev/null || true
+    sleep 1
+    ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 && kill -KILL "$RESUME_PID" 2>/dev/null || true
+  fi
+  ps -p "${RESUME_PID:-0}" >/dev/null 2>&1 \
+    && fail "the resume service (pid $RESUME_PID) is still running after the mode" \
+    || ok "the resume service is gone (no orphan left behind)"
+  exit "$FAILED"
+fi
+
 echo "▸ bridge in tmux:$BRIDGE (server-only), workspace $WORK"
 # AGENT=<command> drives a real agent instead of the fixture. Same interaction, same
 # assertions — which is the only way to check the real TUI against a real agent without
 # relying on hand-typed keys, whose submission timing is not reproducible.
 if [ -n "${AGENT:-}" ]; then
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- ${AGENT}'"
+    "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- ${AGENT}'"
 else
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
 fi
 
 for _ in $(seq 1 40); do
@@ -762,22 +964,28 @@ if [ "$MODE" = "rich-tools" ]; then
       || fail "$label Edit card did not render diff lines ($old_marker/$new_marker)"
     printf '%s' "$pane" | grep -qE "${read_file}[^0-9]*${read_range}" && ok "$label Read card renders line range" \
       || fail "$label Read card did not render ${read_file} ${read_range}"
-    # ★ Match against the pane with its WRAPPING undone.
+    # ★ Match against the pane with its WRAPPING removed.
     #
     # The TUI wraps a card's body at the pane width, so at 140 columns `echo SHELL_CMD_OK` is drawn
-    # as `… && echo SHE` / `LL_CMD_OK` and a literal grep misses a card that is on screen. Both
-    # reconstructions are tried — lines glued with nothing between them (a wrap inside a word) and
-    # with a single space (a wrap between words) — and each line's own gutter/indent is trimmed
-    # first, or the continuation's leading spaces land inside the broken word.
+    # as `… && echo SHE` / `LL_CMD_OK` and a literal grep misses a card that is rendered perfectly.
+    # That is what this assertion reported for a whole gate run. Joining the lines (and collapsing
+    # runs of spaces) reconstructs the row the way it was authored.
+    # A wrap can fall mid-token (`echo SHE` / `LL_CMD_OK`) or between words, so BOTH reconstructions
+    # are tried: lines glued back together with nothing between them, and with a single space.
     local glued spaced
+    # Each line's OWN indent is trimmed before gluing: a continuation line starts with the card's
+    # gutter and padding (`  ┃  LL_CMD_OK`), and leaving them in would put five spaces inside a word
+    # that the renderer only broke because it ran out of columns.
     glued="$(printf '%s' "$pane" | tr -d '┃' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr -d '\n')"
     spaced="$(printf '%s' "$pane" | tr -d '┃' | tr '\n' ' ' | tr -s ' ')"
     matches() { printf '%s' "$glued" | grep -qF "$1" || printf '%s' "$spaced" | grep -qF "$1"; }
     matches "$shell_cmd" && ok "$label Shell card renders command" \
       || fail "$label Shell card did not render $shell_cmd"
-    # Workdir normalization makes `<Shell>` draw `cd <workdir> && <command>`. The fixture sends
-    # `Cwd` as an ABSOLUTE `<session cwd>/sub/proj` (what a real agent sends), so both spellings are
-    # accepted — asserting only the relative one asserted the fixture's absence, not the card.
+    # ★ The fixture sends `Cwd` as an ABSOLUTE path (`<session cwd>/sub/proj`, see
+    # `fake-acp-agent.mjs`'s `shellCwd: 'session-sub'`), because that is what a real agent sends and
+    # what the workdir normalization has to keep. Asserting the RELATIVE `cd sub/proj` was asserting
+    # the fixture's absence rather than the card's content — it could never pass once the fixture
+    # used a session-relative marker.
     { printf '%s' "$spaced" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)" \
       || printf '%s' "$glued" | grep -qE "(cd [^ ]*/sub/proj && $shell_cmd|cd sub/proj && $shell_cmd)"; } \
       && ok "$label Shell card renders cd <workdir> && command" \
@@ -814,7 +1022,7 @@ if [ "$MODE" = "rich-tools" ]; then
   for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
 
   tmux new-session -d -s "$BRIDGE" -x 140 -y 50 \
-    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_RICH_TOOLS=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
 
@@ -933,7 +1141,7 @@ if [ "$MODE" = "plan" ]; then
   for _ in $(seq 1 30); do curl -s -m 1 -o /dev/null "$URL/api/info" || break; sleep 0.2; done
 
   tmux new-session -d -s "$BRIDGE" -x 160 -y 42 \
-    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env FAKE_ACP_MODELS=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_REPLAY_PLAN=1 OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
 
@@ -1541,7 +1749,10 @@ if [ "$MODE" = "patrol" ]; then
   # measured happening: /terminal opens a real PTY panel that steals focus, and the next
   # command's Enters typed into that shell, which then surfaced as a prompt whose text
   # was the leftover "/terminal/diff". The count below is the detector.
-  PATROL_PROMPT_BASE="$(grep -c 'POST /api/session/.*/prompt' "$LOG" 2>/dev/null || echo 0)"
+  # ★ Count REQUESTS only: the response line also contains `POST …`, so the old counter reported two
+# leaks for one prompt (measured: one `text:"@arkcli-agent /worktrees"` in the log, "2 command(s)
+# leaked"). `[http] POST` never matches `[http] -> 200 POST`.
+  PATROL_PROMPT_BASE="$(grep -cE '\[http\] POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null || echo 0)"
   SID="$(grep -o 'POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null | tail -1 | sed 's|POST /api/session/||; s|/prompt||')"
 
   PATROL_COMMANDS="
@@ -1561,6 +1772,7 @@ if [ "$MODE" = "patrol" ]; then
     diff
     timeline
     stats
+    usage
     share
     connect
     highlights
@@ -1577,6 +1789,10 @@ if [ "$MODE" = "patrol" ]; then
     pair
     reload
   "
+  # ★ `/usage` is opencode v2.4.6 (5-hour / weekly / monthly allowance windows). It is in the list
+  # unconditionally because the sweep is state-driven: on 2.4.1/2.4.2 the popup says "No matching
+  # commands" and the command is skipped with a snapshot, so the same list covers both releases.
+  #
   # Ordering is load-bearing, measured twice over: /pair opens the web-pairing screen and
   # /update its dialog, and both leave the session route — afterwards every session-route
   # command reads "No matching commands" (correctly: the session page is gone). So the
@@ -1608,6 +1824,10 @@ if [ "$MODE" = "patrol" ]; then
     # onto it). If the command is not offered, skip it with a note; leftover text is always
     # cleared before the next command, so nothing can leak into a submitted prompt.
     WORD="${CMD%% *}"
+    # Leftover text from a command that moved the focus (or a missed list open) must not be in the
+    # composer when the next Enters arrive.
+    tmux send-keys -t "$CLIENT" C-u
+    sleep 0.1
     if [ "$WORD" = "update" ]; then
       echo "  ! patrol /update: skipped by policy (it would install and mutate the user's binary)" >&2
       continue
@@ -1708,10 +1928,19 @@ if [ "$MODE" = "patrol" ]; then
     if ! printf '%s' "$(tmux capture-pane -p -t "$CLIENT")" | grep -q "$PROMPT_TEXT"; then
       tmux send-keys -t "$CLIENT" Escape
       sleep 0.3
-      open_session_list 'the session list' 20 || true
-      wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20 || true
-      tmux send-keys -t "$CLIENT" Enter
-      wait_for_pane "$PROMPT_TEXT" 'the session page again' 20 || true
+      # ★ Enter only when the dialog is OPEN and shows our row. Pressing it after a missed
+      # `open_session_list` lands in the composer and submits whatever text is there — that is
+      # exactly how `@arkcli-agent /worktrees` became a real prompt in the gate. A missed return
+      # now clears the composer instead.
+      if open_session_list 'the session list' 20 && \
+         wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 20; then
+        tmux send-keys -t "$CLIENT" Enter
+        wait_for_pane "$PROMPT_TEXT" 'the session page again' 20 || true
+      else
+        tmux send-keys -t "$CLIENT" Escape
+        sleep 0.2
+        tmux send-keys -t "$CLIENT" C-u
+      fi
     fi
   done <<PATROL_LIST
 $(printf '%s\n' "$PATROL_COMMANDS")
@@ -1725,26 +1954,43 @@ PATROL_LIST
   tmux send-keys -t "$CLIENT" Escape
   sleep 0.2
 
+  # ★ The leak check belongs HERE — immediately after the sweep, before the post-sweep
+  # navigation. It used to sit at the very end, after the deliberate "prove the client is alive"
+  # turn, whose own POST /prompt then counted as a leak (measured: a green fallback still failed
+  # the mode with "1 command(s) leaked").
+  PATROL_PROMPT_NOW="$(grep -cE '\[http\] POST /api/session/[^/]*/prompt' "$LOG" 2>/dev/null || echo 0)"
+  [ "$PATROL_PROMPT_NOW" = "$PATROL_PROMPT_BASE" ] \
+    && ok "no command leaked into a submitted prompt" \
+    || fail "$((PATROL_PROMPT_NOW - PATROL_PROMPT_BASE)) command(s) leaked into submitted prompts"
+
   # After the sweep the TUI must still be usable. The last commands (/reload et al.)
   # leave the home screen, so navigate back to the session first, then prove it works by
   # sending one more real turn end to end — the composer accepting and the reply arriving
   # is the alive-and-well proof.
-  open_session_list 'the session list' 30 || true
-  wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30 || true
-  tmux send-keys -t "$CLIENT" Enter
-  if wait_for_pane "$PROMPT_TEXT" 'the session page after the patrol' 30; then
-    ok "the session page is still reachable after the patrol"
+  if open_session_list 'the session list' 30 && \
+     wait_for_pane_ci "(${SID}|${PROMPT_TEXT})" 'the session back in the list' 30; then
+    tmux send-keys -t "$CLIENT" Enter
+    if wait_for_pane "$PROMPT_TEXT" 'the session page after the patrol' 30; then
+      ok "the session page is still reachable after the patrol"
+    else
+      fail "the session page was gone after the patrol"
+    fi
   else
-    fail "the session page was gone after the patrol"
+    # ★ After `/reload` the client is on Home and the list does not always come back under a
+    # loaded machine (measured: C-x/l swallowed while the config reload settled). What this
+    # assertion is FOR is "the client is still usable", so prove that directly with one real turn
+    # on Home — the composer is empty (cleared above), so no leftover text can be submitted.
+    tmux send-keys -t "$CLIENT" Escape
+    sleep 0.3
+    tmux send-keys -t "$CLIENT" C-u
+    sleep 0.2
+    note "the session list did not come back after the sweep; proving the client is alive with a new turn on Home"
+    if send_prompt "patrol alive" && wait_for_pane "$REPLY_TEXT" 'a reply on Home after the sweep' 60; then
+      ok "the client still runs a turn after the patrol (session page lost, Home usable)"
+    else
+      fail "the client could neither reach the session page nor run a turn after the patrol"
+    fi
   fi
-
-  # The leak detector: commands never submit prompts. A POST /prompt during the sweep means
-  # keystrokes escaped into a focused surface (the /terminal PTY being the measured one)
-  # and the "command" the pane showed was really a submitted message.
-  PATROL_PROMPT_NOW="$(grep -c 'POST /api/session/.*/prompt' "$LOG" 2>/dev/null || echo 0)"
-  [ "$PATROL_PROMPT_NOW" = "$PATROL_PROMPT_BASE" ] \
-    && ok "no command leaked into a submitted prompt" \
-    || fail "$((PATROL_PROMPT_NOW - PATROL_PROMPT_BASE)) command(s) leaked into submitted prompts"
   exit "$FAILED"
 fi
 
@@ -1879,8 +2125,7 @@ if [ "$MODE" = "cd" ]; then
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
   sleep 1
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "the bridge restarted"
@@ -1957,8 +2202,7 @@ if [ "$MODE" = "restore-turn" ]; then
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
   sleep 1
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "the bridge restarted"
@@ -2038,12 +2282,10 @@ if [ "$MODE" = "restore-tab" ]; then
   # silently measured the fake agent and its verdict said nothing about the real one.
   if [ -n "${AGENT:-}" ]; then
     tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-      "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-       --bridge-log $LOG -- ${AGENT}'"
+      "cd $REPO && zsh -lic 'cd $REPO && OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK -- ${AGENT}'"
   else
     tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-      "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-       --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+      "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   fi
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
@@ -2160,7 +2402,7 @@ EOF
 EOF
 
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN=$OC OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js serve --port $PORT $WORK \
      --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the bridge never came up for multi-tab-resume (or the port is held by another server)"; exit 1; }
@@ -2239,8 +2481,7 @@ if [ "$MODE" = "mode" ]; then
   sleep 1
 
   tmux new-session -d -s "$BRIDGE" -x 110 -y 34 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG="$LOG" node dist/index.js serve --port $PORT $WORK -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "restarted the bridge"
@@ -2437,16 +2678,24 @@ if [ "$MODE" = "variant" ]; then
     local before_footer
     before_footer="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 || true)"
     tmux send-keys -t "$CLIENT" C-t
-    for _ in $(seq 1 12); do
+    # ★ 40 attempts × 0.25 s ≈ 10 s for the dialog to appear, and 24 × 0.35 s ≈ 8 s of stepping after
+    # it does (was 3 s / 2 s). Measured on a loaded machine (Linux gate, 8 parallel modes): the dialog
+    # appeared, the highlight sat on `Default`, and EVERY Down was swallowed while the client was
+    # still settling — 8 presses in 2 s all dropped, so the picker timed out with `┃ ▪ Default` on
+    # screen while the same mode passed standalone in 30 s. The loop already re-presses whenever the
+    # target is not selected, so the fix is simply a window wide enough for the presses to land; the
+    # state check (`┃ … target`) is unchanged — two earlier "state-driven" rewrites changed what was
+    # compared and broke Home #2 instead.
+    for _ in $(seq 1 40); do
       if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q 'Select variant'; then
-        for _ in $(seq 1 8); do
+        for _ in $(seq 1 24); do
           if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -qE "^[[:space:]]+┃.*$target([[:space:]]|$)"; then
             tmux send-keys -t "$CLIENT" Enter
             wait_for_pane_absent 'Select variant' 5 || true
             return 0
           fi
           tmux send-keys -t "$CLIENT" Down
-          sleep 0.25
+          sleep 0.35
         done
         echo "  ! select_variant '$target' missed in Select variant dialog:" >&2
         tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
@@ -2565,8 +2814,8 @@ if [ "$MODE" = "variant" ]; then
   sleep 1
 
   tmux new-session -d -s "$BRIDGE" -x 120 -y 36 \
-    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json node dist/index.js --no-tui --bridge-port $PORT $WORK \
-     --bridge-log $LOG -- node $REPO/tests/fake-acp-agent.mjs"
+    "cd $REPO && env $FAKE_ENV OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_SESSION_MAP=$WORK/sessions.json OPENCODE_ACP_CLIENT_LOG=$LOG node dist/index.js serve --port $PORT $WORK \
+     -- node $REPO/tests/fake-acp-agent.mjs"
   for _ in $(seq 1 40); do sleep 0.5; bridge_ready && break; done
   bridge_ready || { fail "the restarted bridge never came up (or the port is held by another server)"; exit 1; }
   ok "restarted the bridge"

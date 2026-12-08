@@ -63,7 +63,8 @@ const env = {
 };
 
 console.log(`▸ agent: ${[agentCommand, ...agentArgs].join(' ')}`);
-const bridge = spawn(process.execPath, [ENTRY, '--no-tui', '--bridge-port', '5791', work, '--', agentCommand, ...agentArgs], {
+const bridge = spawn(process.execPath, [ENTRY, 'serve',
+        '--port', '5791', work, '--', agentCommand, ...agentArgs], {
   env,
   cwd: ROOT,
   stdio: ['ignore', 'pipe', 'pipe'],

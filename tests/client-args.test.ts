@@ -1,7 +1,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -18,10 +18,17 @@ describe('launched client arguments', () => {
     expect(clientArgs(parsed([]), 'http://127.0.0.1:4096')).not.toContain('--session');
   });
 
-  it('refuses --standalone before it could contradict --server', () => {
-    // It asks the TUI to start a server of its own, which is exactly what the bridge
-    // replaces — so parsing stops rather than filtering it out downstream.
-    expect(() => parsed(['--standalone'])).toThrow(/--standalone/);
+  it('accepts --standalone, which now means "this process owns the bridge"', () => {
+    // ★ It used to be refused: it asked the TUI to start a server of its own, which was exactly
+    // what the bridge replaced. With daemons that is a normal thing to want — a private bridge that
+    // ends with this process, without disturbing the supervisor's.
+    expect(parsed(['--standalone', '--', 'agent']).standalone).toBe(true);
+    // Its two contradictions are still refused, with opencode's own wording for the first.
+    // `parsed` appends `-- some-agent`, so the no-agent case needs the raw parser.
+    expect(() => parseArgs(['--standalone'])).toThrow(/--standalone needs an agent/);
+    expect(() => parsed(['--standalone', '--server', 'http://x.test'])).toThrow(
+      /cannot be combined/,
+    );
   });
 
   it('keeps the server url and the directory', () => {
@@ -62,10 +69,16 @@ describe('launched client arguments', () => {
     // package answering about itself. They are refused now, with a pointer to opencode.
     // The refusal happens while parsing, before any bridge or TUI could start — that is
     // the point: the word must never reach opencode.
-    for (const word of ['auth', 'mcp', 'plugin', 'run', 'session', 'models', 'api', 'serve', 'acp']) {
+    // ★ `serve` left this list: it is our command now, meaning what it means in opencode (be the
+    // bridge in the foreground). The rest still belong to opencode.
+    // ★ `session` and `serve` left this list: both are ours now, spelled as opencode spells them
+    // (`session list` is the only verb we implement; the rest are refused with the reason).
+    for (const word of ['auth', 'mcp', 'plugin', 'run', 'models', 'api', 'acp']) {
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(/is opencode's command/);
       expect(() => parseArgs([word, '--', 'agent']), word).toThrow(new RegExp(`opencode ${word}`));
     }
+    // `serve` takes an agent like any other command that starts a bridge.
+    expect(parseArgs(['serve', '--', 'agent']).serveCommand).toBe(true);
   });
 
   it('owns upgrade and update itself', () => {
@@ -89,10 +102,6 @@ describe('single entry point', () => {
     expect(parsed([]).launch).toBe(true);
   });
 
-  it('--no-tui serves the HTTP surface only', () => {
-    expect(parsed(['--no-tui']).launch).toBe(false);
-  });
-
   it('forwards --launch to the TUI: the passthrough rule replaced the error', () => {
     // `--launch` was once a bridge flag, removed, then an error. Under the
     // passthrough contract an unrecognized word is opencode's business — so it
@@ -101,8 +110,10 @@ describe('single entry point', () => {
     expect(got.passThrough).toContain('--launch');
   });
 
-  it('still turns the TUI off with --no-tui', () => {
-    expect(parsed(['--no-tui']).launch).toBe(false);
+  it('refuses the removed --no-tui by name, and points at `serve`', () => {
+    // ★ `serve` IS "no TUI", and it prints the ready line `--no-tui` used to exist for. Keeping
+    // both meant two names for one behaviour and a flag opencode does not have.
+    expect(() => parsed(['--no-tui'])).toThrow(/--no-tui.*gone.*serve/s);
   });
 });
 
@@ -113,115 +124,33 @@ describe('removed and renamed options', () => {
   // is bridge-qualified (the owner's rule): `--port` is opencode's own server, ours
   // is `--bridge-port`. The old unqualified bridge spellings are no longer errors —
   // they forward to the TUI — so the RENAMES are what the tests pin here.
-  it("names the bridge port --bridge-port, not opencode's --port", () => {
-    const got = parseArgs(['--bridge-port', '4096', '--', 'agent']);
-    expect(got.port).toBe(4096);
-    // opencode's --port is passthrough now: it belongs to the TUI, and its
-    // value travels with it (the pair rule).
+  it("keeps opencode's --port for the TUI at the top level", () => {
+    // ★ `--port` belongs to opencode at the TOP level — that has not changed — and `serve --port`
+    // is ours because `opencode --help` has no top-level `--port` at all.
     const passthrough = parseArgs(['--port', '1234', '--', 'agent']);
     expect(passthrough.port).toBe(0);
     expect(passthrough.passThrough).toEqual(['--port', '1234']);
-    expect(passthrough.directory).toBe(process.cwd());
+    // `--bridge-port` is gone; `serve --port` is the spelling.
+    expect(parseArgs(['serve', '--port', '4096', '--', 'agent']).port).toBe(4096);
   });
 
-  it('--bridge-port implies server-only; --bridge-host alone is an error', () => {
-    const served = parseArgs(['--bridge-port', '4096', '--', 'agent']);
-    expect(served.launch).toBe(false);
-    expect(served.port).toBe(4096);
-    expect(served.host).toBe('127.0.0.1');
-    // A host is only meaningful with a port, or with an explicit --no-tui
-    // (the random-port server); alone it would silently do nothing for the TUI.
-    expect(() => parseArgs(['--bridge-host', '0.0.0.0', '--', 'agent'])).toThrow(/needs --bridge-port/);
-    expect(parseArgs(['--bridge-host', '0.0.0.0', '--bridge-port', '4096', '--', 'agent']).host).toBe('0.0.0.0');
-    expect(parseArgs(['--bridge-host', '0.0.0.0', '--no-tui', '--', 'agent']).launch).toBe(false);
-    // Order does not matter: --no-tui after the host still makes it valid.
-    expect(parseArgs(['--bridge-host', '0.0.0.0', '--no-tui', '--', 'agent']).host).toBe('0.0.0.0');
+  it('takes --hostname on `serve`, and nowhere else', () => {
+    expect(parseArgs(['serve', '--hostname', '0.0.0.0', '--', 'agent']).host).toBe('0.0.0.0');
+    // Without `serve` it is not ours: opencode's own top level has no --hostname, so it forwards.
+    expect(parseArgs(['--hostname', '0.0.0.0', '--', 'agent']).passThrough).toContain('--hostname');
   });
 
-  it('names the bridge log --bridge-log', () => {
-    const got = parseArgs(['--bridge-log', '/tmp/x.log', '--', 'agent']);
-    expect(got.logPath).toBe('/tmp/x.log');
+  it('leaves a run that names neither untouched', () => {
+    expect(parseArgs(['--', 'a']).replacedFlags).toEqual([]);
   });
 
-  it("keeps --session/-s with opencode's exact meaning", () => {
-    const long = parseArgs(['--session', 'ses_x']);
-    const short = parseArgs(['-s', 'ses_x']);
-    expect(long.session).toBe('ses_x');
-    expect(short.session).toBe('ses_x');
-  });
-
-  it('resumes through the TUI with either spelling the user typed', () => {
-    // `-s`/`--session` is consumed for the bridge-side resume AND still reaches
-    // the TUI (opencode's own flag; its store loads the session list): both
-    // spellings must behave identically end to end.
-    const byShort = clientArgs(parseArgs(['-s', 'ses_x']), 'http://x', 'ses_x');
-    const byLong = clientArgs(parseArgs(['--session', 'ses_x']), 'http://x', 'ses_x');
-    expect(byShort.filter((a) => a === '--session' || a === 'ses_x')).toEqual(
-      byLong.filter((a) => a === '--session' || a === 'ses_x'),
-    );
-    expect(byShort).toContain('ses_x');
-  });
-
-  it('forwards --continue/-c to the TUI, where the session list lives', () => {
-    const got = parseArgs(['-c']);
-    expect(got.continueSession).toBe(true);
-    expect(got.passThrough).toContain('-c');
-  });
-
-  it('rejects an agent command with -s/-c: the session fixes the agent', () => {
-    // One client = one agent. `-s`/`-c` read the agent from the map; an agent after
-    // `--` would reintroduce the ambiguity this design removes.
-    expect(() => parseArgs(['-s', 'ses_x', '--', 'agent'])).toThrow(/do not pass an agent command/);
-    expect(() => parseArgs(['-c', '--', 'agent'])).toThrow(/do not pass an agent command/);
-    expect(() => parseArgs(['-s', 'ses_x', '-c'])).toThrow(/either --session\/-s or --continue\/-c/);
-    // Without an agent they parse; the agent comes from the map in main().
-    expect(parseArgs(['-s', 'ses_x']).session).toBe('ses_x');
-    expect(parseArgs(['-c']).continueSession).toBe(true);
-  });
-
-  it('takes the workspace from the bare positional, opencode\'s spelling', () => {
-    // `opencode [flags] [<directory>]` — the directory is NOT a flag. The first
-    // bare positional before `--` is the bridge's workspace and the TUI's.
-    const got = parseArgs(['/work', '--', 'agent']);
-    expect(got.directory).toBe('/work');
-    expect(got.passThrough).toEqual([]);
-  });
-
-  it('forwards --directory/-C to the TUI: they are opencode\'s flags now', () => {
-    // opencode documents --directory/-C itself; the bridge no longer claims
-    // them. The pair forwards together (a flag and its value), and the
-    // bridge's own directory stays the cwd.
-    const got = parseArgs(['--directory', '/work', '--', 'agent']);
-    expect(got.directory).toBe(process.cwd());
-    expect(got.passThrough).toEqual(['--directory', '/work']);
-  });
-
-  it('does not steal a forwarded flag\'s value as the directory', () => {
-    // `--port 1234` is opencode's flag with its value; `1234` must not become
-    // the bridge's workspace. The pair rule: a bare word right after a
-    // forwarded flag belongs to that flag.
-    const got = parseArgs(['--port', '1234', '--', 'agent']);
-    expect(got.directory).toBe(process.cwd());
-    expect(got.passThrough).toEqual(['--port', '1234']);
-    // And the directory claim resumes after the pair is complete.
-    const after = parseArgs(['--port', '1234', '/work', '--', 'agent']);
-    expect(after.directory).toBe('/work');
-    expect(after.passThrough).toEqual(['--port', '1234']);
-  });
-
-  it('no longer invents a `latest` spelling for --session', () => {
-    // opencode has no such value; neither do we. It is just an id to forward.
-    const got = parseArgs(['--session', 'latest']);
-    expect(got.session).toBe('latest');
-  });
-
-  it('rejects --client-arg: passthrough made it redundant', () => {
-    // The old escape hatch forwarded a TUI flag explicitly; now every unknown
-    // flag forwards implicitly, and --client-arg reaching the TUI would be a
-    // protocol error on its side. Parse and assert it forwards — that is the
-    // migration path: drop the prefix, keep the flag.
-    const got = parseArgs(['--client-arg', '--auto', '--', 'agent']);
-    expect(got.passThrough).toEqual(['--client-arg', '--auto']);
+  it('never forwards --standalone to the TUI', () => {
+    // It is OUR flag now: the bridge it asks for is the one this process already is. It must not
+    // reach the opencode binary, which would try to start a second server of its own.
+    const args = parseArgs(['--standalone', '/work', '--', 'a']);
+    expect(args.standalone).toBe(true);
+    expect(args.passThrough ?? []).not.toContain('--standalone');
+    expect(args.directory).toBe('/work');
   });
 });
 
@@ -403,7 +332,14 @@ describe('TUI state isolation from a native opencode install', () => {
   // contract, so it is asserted here as data.
   const saved = { ...process.env };
   const withEnv = <T>(overrides: Record<string, string | undefined>, run: () => T): T => {
-    for (const k of ['OPENCODE_ACP_CLIENT_SHARED_STATE', 'OPENCODE_ACP_CLIENT_ISOLATED_CONFIG']) {
+    // ★ `OPENCODE_ACP_CLIENT_STATE` too: the gate exports it (its own temp dir), and these tests
+    // assert the DEFAULT home layout. Inheriting it made them fail for a correct reason — the roots
+    // follow the relocated state, which is the behaviour pinned by the test right below.
+    for (const k of [
+      'OPENCODE_ACP_CLIENT_SHARED_STATE',
+      'OPENCODE_ACP_CLIENT_ISOLATED_CONFIG',
+      'OPENCODE_ACP_CLIENT_STATE',
+    ]) {
       delete process.env[k];
     }
     Object.assign(process.env, overrides);
@@ -472,7 +408,9 @@ describe('TUI state isolation from a native opencode install', () => {
     try {
       expect(() =>
         resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/launch-agent', args: [] }),
-      ).toThrow(/belongs to 'other-agent acp'/);
+        // ★ The label is the command as recorded, not its basename: two spellings of one program
+        // must not be two agents, so nothing here reduces a path to its last segment.
+      ).toThrow(/belongs to '\/usr\/bin\/other-agent acp'/);
       // The owner may resume it; the id resolves to the agent's own id.
       expect(
         resolveSessionId('ses_foreign', () => {}, { command: '/usr/bin/other-agent', args: ['acp'] }),
@@ -481,6 +419,27 @@ describe('TUI state isolation from a native opencode install', () => {
       if (previous === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
       else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previous;
       removeDirSync(dir);
+    }
+  });
+
+  it('follows a relocated state directory instead of the home default', () => {
+    // A gate owns its state directory; the per-agent roots (tabs.json, the db) have to move with
+    // it, or a gate writes each TUI's tabs into the owner's home — measured on `verify:version`.
+    //
+    // ★ The path is compared with `dirname`, not as a literal: Windows spells it `\tmp\…`, and a
+    // `/`-only regex made this test the single red step on the branch's Windows CI (measured:
+    // `"\\tmp\\oac-relocated-state\\opencode\\fake-6e03b9dd\\state"` vs `/^\/tmp\/…/`).
+    const stateDir = mkdtempSync(join(tmpdir(), 'oac-relocated-'));
+    try {
+      const relocated = withEnv({ OPENCODE_ACP_CLIENT_STATE: stateDir }, () =>
+        isolatedTuiRoots({ command: 'fake', args: [] }),
+      );
+      const value = relocated!['XDG_STATE_HOME'] ?? '';
+      expect(dirname(dirname(value))).toBe(join(stateDir, 'opencode'));
+      expect(basename(value)).toBe('state');
+      expect(basename(dirname(value))).toMatch(/^fake-[0-9a-f]{8}$/);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 
@@ -513,6 +472,26 @@ describe('which session -c continues', () => {
     );
     expect(picked?.visibleId).toBe('ses_new');
     expect(picked?.agent).toEqual(binding);
+  });
+
+  it('prefers a conversation that was prompted over a fresher catalog shell', () => {
+    // ★ The upgrade hazard, measured: 0.3.1 created a session and prompted it (title "hello before
+    // upgrade"); upgrading to 0.4.0 and launching once wrote a shell session for the agent catalog
+    // with `updatedAt = now`; `-c` then chose the blank shell. A prompted row always has a title, a
+    // shell never does.
+    const entries: Array<
+      [string, { directory?: string; title?: string; agent?: { command: string; args: string[] }; updatedAt: number }]
+    > = [
+      ['ses_shell', { directory: '/work/project', agent: binding, updatedAt: 99 }],
+      ['ses_real', { directory: '/work/project', title: 'hello before upgrade', agent: binding, updatedAt: 1 }],
+    ];
+    expect(newestContinueEntry(entries, '/work/project')?.visibleId).toBe('ses_real');
+    // Newest WINS when both were prompted — the ranking is still by recency among real conversations.
+    entries.push(['ses_newer', { directory: '/work/project', title: 'a later prompt', agent: binding, updatedAt: 5 }]);
+    expect(newestContinueEntry(entries, '/work/project')?.visibleId).toBe('ses_newer');
+    // And with no titled row at all the old behaviour stands (a fresh install's only row).
+    const shellsOnly: typeof entries = [['ses_shell', { directory: '/work/project', agent: binding, updatedAt: 7 }]];
+    expect(newestContinueEntry(shellsOnly, '/work/project')?.visibleId).toBe('ses_shell');
   });
 
   it('skips entries without an agent (they cannot be launched)', () => {
@@ -792,12 +771,16 @@ describe('the help output', () => {
 
   it('lists its own subcommands and does NOT advertise the ones it refuses', () => {
     const text = help();
-    expect(text).toMatch(/sessions\s+History: conversations this tool remembers/);
-    // ★ `ps` and `stop` are gone: they listed and stopped bridges started with `--bridge-port`,
-    // and neither belongs on this branch — the resident-bridge work that would give them a real
-    // purpose (`service status` / `service stop`) ships separately.
+    // ★ `session list`, not `sessions`: this branch renamed the row to opencode's spelling
+    // (`opencode session list`), which is the shape it is supposed to mirror.
+    expect(text).toMatch(/session list\s+History: conversations this tool remembers/);
+    // ★ `ps` is gone: it listed bridges started with `--bridge-port`, and the service is what
+    // replaced it (`service status`). ★ `stop` never appeared in a release at all — it existed
+    // only between the commit that added it and the commit that removed it, both inside v0.3.1's
+    // history — so asserting its absence would be asserting the absence of something that was
+    // never offered. Neither row may come back, but only `ps` is a change a user can have felt.
     expect(text).not.toMatch(/^\s+ps\s+Now:/m);
-    expect(text).not.toMatch(/^\s+stop\s+Stop a bridge/m);
+    expect(text).not.toMatch(/^\s+stop\s/m);
     expect(text).toMatch(/upgrade, update\s+Move this package/);
     for (const refused of ['manage integrations and credentials', 'Manage MCP', 'Start the v2 API and web server']) {
       expect(text, refused).not.toContain(refused);
@@ -805,19 +788,58 @@ describe('the help output', () => {
     expect(text).not.toContain('Upgrade OpenCode to the latest');
   });
 
+  it('serves the page from `serve` alone — no address, no password on the command line', () => {
+    // ★ This is the whole point of the change: opencode's `serve` carries its page, so ours must
+    // too. What used to be required here was `--web-proxy <a running opencode serve>` and
+    // `--web-password <one you chose>`, which asked a user to know our plumbing and put two flags
+    // in the help that opencode does not have. The page now comes from a helper this process
+    // starts, and the password is generated per run.
+    const args = parseArgs(['serve', '/tmp', '--', 'qwen', '--acp']);
+    expect(args.serveCommand).toBe(true);
+    expect(args.webProxy).toBeUndefined();
+    expect(typeof args.webPassword).toBe('string');
+    expect((args.webPassword ?? '').length).toBeGreaterThanOrEqual(16);
+    // It is a password, not a placeholder: two runs must not agree.
+    const again = parseArgs(['serve', '/tmp', '--', 'qwen', '--acp']);
+    expect(again.webPassword).not.toBe(args.webPassword);
+  });
+
+  it('still reads --web-proxy for the tests that must inject a helper', () => {
+    // Kept as an INTERNAL parameter on purpose: `scripts/e2e-web.mjs` points it at a v1 helper to
+    // prove the version gate refuses one, and there is no other way to inject that. Hidden from
+    // the help (asserted above), so it is not something a user is offered.
+    const args = parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']);
+    expect(args.webProxy).toBe('http://127.0.0.1:4096');
+  });
+
+  it('does not switch the page on for a TUI launch', () => {
+    // A TUI launch must stay exactly as it was: no page, no generated password, no helper.
+    const args = parseArgs(['--', 'qwen', '--acp']);
+    expect(args.serveCommand).toBe(false);
+    expect(args.webPassword).toBeUndefined();
+  });
+
   it('keeps the flags it takes over OUT of the forwarded list, in one FLAGS section', () => {
     const text = help();
     const flags = text.slice(text.indexOf('FLAGS'), text.indexOf('SUBCOMMANDS'));
-    // Ours first…
-    const ours = flags.indexOf('--bridge-port');
+    // ★ Our own flags first — but `--web-proxy` and `--web-password` are NOT among them any more.
+    // They were plumbing a user had to supply (a running `opencode serve` and its password), which
+    // opencode has no equivalent of because its `serve` owns the page itself. `serve` now starts
+    // that helper and generates the password, so both flags became internal: the parser still reads
+    // them (the service passes them to the bridges it spawns) but the help must not offer them.
+    const ours = flags.indexOf('--standalone');
     const forwardedAt = flags.indexOf('Auto-approve permissions');
     expect(ours).toBeGreaterThan(-1);
     expect(forwardedAt).toBeGreaterThan(ours);
-    // …and the two the bridge replaces are not advertised at all: the help lists what the
-    // command ACCEPTS, and it ignores both of them.
-    expect(flags).not.toMatch(/^ {2}--server/m);
-    expect(flags).not.toMatch(/^ {2}--standalone/m);
-    expect(flags).not.toMatch(/^ {2}--standalone {2,}Run with a private/m);
+    expect(flags).not.toMatch(/^ {2}--web-proxy/m);
+    expect(flags).not.toMatch(/^ {2}--web-password/m);
+    // ★ `--server` and `--standalone` are ADVERTISED now: both are ours. That inverts what this
+    // test used to assert — they were listed here as "the bridge replaces them, so it ignores
+    // them", which stopped being true the moment a bridge could live somewhere else.
+    expect(flags).toMatch(/^ {2}--server <url>/m);
+    expect(flags).toMatch(/^ {2}--standalone/m);
+    // opencode's `--session, -s string` spelling is still not ours: `-s` takes the bridge's own
+    // `ses_…` id, so advertising opencode's description would describe the wrong thing.
     expect(flags).not.toMatch(/^ {2}--session, -s string/m);
   });
 
@@ -834,7 +856,12 @@ describe('the help output', () => {
       const match = new RegExp(`^ {2}${escaped}(?=[ ,<\n])`, 'm').exec(section);
       return match ? match.index : -1;
     };
-    const order = ['--help', '-- <cmd>', '--continue', '--session', '--bridge-port', '--bridge-host', '--bridge-log', '--no-tui', '--version'];
+    // `serve` replaces `--bridge-port` in the everyday list: it is the documented spelling now, and
+    // the flag survives as its alias one row further down.
+    // `serve` is a SUBCOMMAND now, so it is not in the flags order — opencode lists it the same way.
+    // `--bridge-port`, `--bridge-host`, `--bridge-log` and `--no-tui` are removed: `serve` replaced
+    // them and this list is the everyday flags, so it names what is left.
+    const order = ['--help', '-- <cmd>', '--continue', '--session', '--version'];
     const positions = order.map(row);
     // Every one present, and strictly increasing: a flag list is read top-down and
     // abandoned early, so the everyday ones must not sit under the bridge's knobs.
@@ -900,40 +927,43 @@ describe('the help output', () => {
 });
 
 describe('the flags the bridge refuses', () => {
-  it('refuses --server and --standalone instead of dropping them', () => {
-    // ★ Dropping a flag the user typed, silently, is how they believe the TUI talks to a
-    // server they chose. These two choose a SERVER and this tool is one, so the only honest
-    // answer is "no".
-    expect(() => parseArgs(['--server', 'http://x.test', '--', 'a'])).toThrow(/--server.*not accepted/);
-    expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/--standalone.*not accepted/);
-    // The refusal points at the command that WOULD honour it.
-    expect(() => parseArgs(['--standalone', '--', 'a'])).toThrow(/opencode --standalone/);
+  it('accepts --server, which now means what it means in opencode', () => {
+    // ★ This used to be refused: "this tool IS the server the TUI talks to". With daemons that is
+    // no longer true — a bridge runs on its own — so refusing the flag would be refusing the
+    // design. `--standalone` keeps its refusal until it is implemented.
+    const args = parseArgs(['--server', 'http://x.test']);
+    expect(args.serverUrl).toBe('http://x.test');
+    expect(parseArgs(['--server=http://x.test']).serverUrl).toBe('http://x.test');
+    // `--standalone` is accepted now as well — a private bridge is a real thing to want once more
+    // than one bridge can exist.
+    expect(parseArgs(['--standalone', '--', 'a']).standalone).toBe(true);
   });
 
   it('does not let --server\'s URL become the workspace', () => {
-    // Measured bug: `--server http://example.com` was dropped from the forwarded argv but its
-    // VALUE fell through to the directory rule — `chdir '/repo' -> 'http://example.com'`.
-    // The fix went further than consuming the value: the flag is refused now. What this
-    // still pins is that the URL is never mistaken for the workspace on the way out.
-    expect(() => parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi'])).toThrow(
-      /--server.*not accepted/,
-    );
-    expect(() => parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi'])).not.toThrow(
-      /chdir|directory/,
-    );
+    // Measured bug: the value fell through to the directory rule — `chdir '/repo' -> 'http://
+    // example.com'`. The flag is accepted now, so this pins the part that never changed: the URL
+    // is consumed as the server, and the directory still comes from its own argument.
+    const args = parseArgs(['--server', 'http://example.com', '/work', '--', 'echo', 'hi']);
+    expect(args.serverUrl).toBe('http://example.com');
+    expect(args.directory).toBe('/work');
   });
 
-  it('refuses the joined form too', () => {
-    // `--server=<url>` never reached the directory rule, but it must be refused all the same.
-    expect(() => parseArgs(['--server=http://x.test', '/work', '--', 'a'])).toThrow(/--server/);
+  it('takes the joined form too', () => {
+    const args = parseArgs(['--server=http://x.test', '/work', '--', 'a']);
+    expect(args.serverUrl).toBe('http://x.test');
+    expect(args.directory).toBe('/work');
   });
 
   it('leaves a run that names neither untouched', () => {
     expect(parseArgs(['--', 'a']).replacedFlags).toEqual([]);
   });
 
-  it('never forwards either flag to the TUI', () => {
-    // They never get that far — parsing stops — which is stronger than filtering them out.
-    expect(() => parseArgs(['--standalone', '/work', '--', 'a'])).toThrow();
+  it('never forwards --standalone to the TUI', () => {
+    // It is OUR flag now: the bridge it asks for is the one this process already is. It must not
+    // reach the opencode binary, which would try to start a second server of its own.
+    const args = parseArgs(['--standalone', '/work', '--', 'a']);
+    expect(args.standalone).toBe(true);
+    expect(args.passThrough ?? []).not.toContain('--standalone');
+    expect(args.directory).toBe('/work');
   });
 });

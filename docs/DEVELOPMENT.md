@@ -36,19 +36,22 @@ child never produced output. Use an absolute path (`node "$PWD/tests/fake-acp-ag
 or a command on `PATH` (e.g. `npx -y @agentclientprotocol/claude-agent-acp`). It cost this project a confusing
 round: the probe looked like a broken client, and was a broken command.
 
-## Server-only mode (`--bridge-port <n>`, or `--no-tui`)
+## Server-only mode (`serve`)
 
-`--bridge-port <n>` serves the HTTP/SSE surface on that port and starts no TUI (it
-implies `--no-tui`); `--no-tui` alone serves on a random port. This is also how
-another client attaches; the TUI is the only client verified
-end to end here.
+`serve --port <n> <dir> -- <agent>` serves the HTTP/SSE surface on that port and starts no TUI;
+`serve` without `--port` takes a free one and names it in the ready line. It is the same word
+opencode uses for the same thing, which is why there is no separate switch for "do not start the
+TUI" — not starting one is what `serve` means.
+
+That is also how another client attaches (`--server <url>`), though the TUI remains the only client
+verified end to end here.
 
 That surface is the published v2 OpenAPI surface: the TUI is the only client
 verified end to end here. The test harness needs it without a TTY, and looking at
 the raw surface by hand is also the fastest way to debug it:
 
 ```bash
-node dist/index.js --bridge-port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
+node dist/index.js serve --port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
 ```
 
 It prints a ready line with the URL — always one JSON object on stdout:
@@ -76,11 +79,11 @@ nothing" into "the client sent nothing", and it is the fastest way to see the ne
 missing piece. Pair it with the client's own logs:
 
 ```bash
-OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js --no-tui --bridge-port 4096 -C /tmp -- <agent command>
+OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js serve --port 4096 -C /tmp -- <agent command>
 opencode --server http://127.0.0.1:4096 --print-logs      # watch the TUI
 ```
 
-**To watch `[http]` logs you must use `--no-tui`**: in the default mode the TUI
+**To watch `[http]` logs you must use `serve`**: in the default mode the TUI
 owns the terminal, so our logs go to a file under `$TMPDIR` (a single stray output
 line tears its rendering apart). stdout is always reserved for the ready line and
 the ACP wire.

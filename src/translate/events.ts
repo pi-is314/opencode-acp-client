@@ -665,6 +665,34 @@ export class AcpTranslator {
       .some((part) => part.type === 'tool' && (part.state.status === 'pending' || part.state.status === 'running'));
   }
 
+  /**
+   * Settle a turn this record can never finish, and drop its turn bookkeeping.
+   *
+   * Called when a restore is abandoned (`BridgeServer.abandonRestore`): the tab stays remembered
+   * but unbound, and nothing will ever send the `PromptResponse` that normally closes a turn. If a
+   * frame reached this record before the failure and opened one (`beginTurn`), the client is left
+   * with `session.execution.started`, `session.status busy` and a spinner that never settles — the
+   * measured symptom of the cross-session leak. So close exactly when there IS something to close
+   * (`busy` or an active assistant message); a clean record emits nothing, so a normal failed
+   * restore is not mislabelled `interrupted`.
+   */
+  abandon(record: SessionRecord): void {
+    const messageId = this.activeMessage.get(record.session.id);
+    if (record.busy || messageId !== undefined) {
+      this.endTurn(record, { interrupted: true });
+    }
+    this.activeMessage.delete(record.session.id);
+    this.turnStartedAt.delete(record.session.id);
+    this.turnPromptTokens.delete(record.session.id);
+    this.turnSawUsageUpdate.delete(record.session.id);
+    const prefix = `${record.session.id}/`;
+    for (const key of [...this.openParts.keys()]) {
+      if (key.startsWith(prefix)) this.openParts.delete(key);
+    }
+    for (const message of record.messages) this.stepEmitted.delete(message.id);
+    record.busy = false;
+  }
+
   /** Handle one ACP `session/update`. */
   apply(record: SessionRecord, update: SessionUpdate): void {
     if (this.muted) return;

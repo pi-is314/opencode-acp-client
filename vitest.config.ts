@@ -10,12 +10,26 @@ import { defineConfig } from 'vitest/config';
  */
 export default defineConfig({
   test: {
-    testTimeout: 20_000,
-    // ★ HOOKS need their own headroom. `testTimeout` covers the body only; vitest keeps 10 s for
-    // `beforeEach`/`afterEach`. Teardown here closes real HTTP servers and disposes spawned agents
-    // (SIGTERM → 3 s → SIGKILL), and under the parallel suite that blew 10 s — measured as
-    // `Hook timed out in 10000ms` in `tests/scenarios-tools.test.ts`, on a test whose body passed.
-    // A teardown is not a behaviour: a busy machine must not fail a test that already passed.
+    // ★ 60 s, not 20 s. The suite runs 60 files in parallel and several cases open a real socket,
+    // drive HTTP + SSE and a permission round trip; on the Windows VM under a loaded gate two
+    // different cases hit the 20 s wall with NO failed assertion (the same tests passed on the
+    // very next run, and in isolation). A timeout is a failure-latency knob, not a hang licence:
+    // 60 s only changes how long a genuinely stuck test takes to report.
+    testTimeout: 60_000,
+    // ★ The HOOKS need the same headroom, and they did not have it.
+    //
+    // `testTimeout` covers the body only: vitest keeps its own 10 s default for `beforeEach` /
+    // `afterEach`. Teardown here closes real HTTP servers one at a time (`servers.pop()?.close()`),
+    // and with 33 files in parallel one close took longer than 10 s — measured as
+    // `Error: Hook timed out in 10000ms` in `tests/scenarios.test.ts`, on the test that spawns a
+    // deliberately non-existent agent binary, so teardown was walking a path the rest of the block
+    // never reached. It never failed when that file ran alone.
+    //
+    // Same reasoning as the line above: this is headroom for a real socket, not a licence to hang.
+    //
+    // ★ Raised past the production timeouts on purpose: a teardown is not a behaviour, and a test
+    // must never fail because the machine was busy while it closed sockets. `BridgeServer.close()`
+    // now force-closes its connections, so this is the belt to that fix, not the only remedy.
     hookTimeout: 60_000,
     // The bridge writes its session-id map from inside the test process; this points it at a
     // scratch file so the suite can never touch the user's real state directory.

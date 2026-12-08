@@ -38,6 +38,13 @@ case "$AGENT" in
 esac
 BRIDGE_PID=""
 MAP_DIR="$(mktemp -d)"
+# ★ The entry point attaches to / starts the SHARED service. With only the session map redirected,
+# that service lives in the default state dir: on Windows this step started one and never stopped it
+# (the cleanup below looked for it with `pgrep`, which Git for Windows does not have, and the
+# failure was swallowed) — a green step that leaked a bridge, twice in a row. Redirect the STATE and
+# stop it with the CLI itself, which is portable and is the same code path a user runs.
+export OPENCODE_ACP_CLIENT_STATE="$MAP_DIR/state"
+mkdir -p "$OPENCODE_ACP_CLIENT_STATE"
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP_DIR/sessions.json"
 
 # A leftover check may only see *this* run's processes. Anything already matching
@@ -48,6 +55,7 @@ export OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP_DIR/sessions.json"
 # nothing would fail the assignment and silently kill the whole script.
 matching_pids() { { pgrep -f "$1" 2>/dev/null || true; } | sort | tr '\n' ' '; }
 snapshot_matching() { matching_pids "$1"; }
+SERVICE_BEFORE="$(matching_pids 'dist/index\.js serve --service')"
 no_leftovers() {  # $1 = pattern, $2 = pids that belonged to this run, $3 = label, $4 = seconds
   # Waiting *before* the assertion is not enough — that version could see nothing
   # and have the very next check see something, which is how this failed one run in
@@ -160,6 +168,37 @@ else
 fi
 
 no_leftovers 'fake-opencode-tui\.mjs' "$TUI_BEFORE" leftovers || true
+
+# ★ The DEFAULT launch attaches to the shared service, which — by design — OUTLIVES the TUI. So
+# unlike the TUI and the agent, a service still running here is not a leak: it is the feature. What
+# must be asserted is that the run's own service is then stopped cleanly, not that it died with the
+# client.
+#
+# Measured before this: the gate printed `✓ no leftover agent` while
+# `dist/index.js serve --service --service-port 57065` (ppid 1, env `FAKE_TUI_EXIT=7`, set only by this
+# file) outlived the run by twenty minutes and held `service.json`. The check below closes that
+# loop: stop what this run started, and only then require nothing of ours is left.
+# Stop the service through the product (portable: no `pgrep`, no `kill` of a detached child).
+if [ -f "$OPENCODE_ACP_CLIENT_STATE/service.json" ]; then
+  echo "  · this run started a service; stopping it"
+  node dist/index.js service stop >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do [ -f "$OPENCODE_ACP_CLIENT_STATE/service.json" ] || break; sleep 0.5; done
+  if [ -f "$OPENCODE_ACP_CLIENT_STATE/service.json" ]; then
+    echo "  ! the service this run started did not stop (service.json still present)" >&2
+  fi
+fi
+if command -v pgrep >/dev/null 2>&1; then
+  no_leftovers 'dist/index\.js serve --service' "$SERVICE_BEFORE" service || true
+else
+  # Git for Windows has no pgrep and `ps -W` shows only executable paths, so the state file is the
+  # honest oracle here: it is what `service stop` removes, and the gate's own stray check covers the
+  # process side on that platform.
+  if [ -f "$OPENCODE_ACP_CLIENT_STATE/service.json" ]; then
+    echo "  ! a service registration survived the entry run" >&2
+  else
+    echo "  ✓ no leftover service (registration removed; pgrep unavailable here)"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 echo

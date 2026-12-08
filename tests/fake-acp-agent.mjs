@@ -5,6 +5,24 @@
  * Configuration comes from env so a test can describe the agent it wants:
  *
  *   FAKE_ACP_CAPS_LOAD_SESSION=0     do not advertise session/load
+ *   FAKE_ACP_LOAD_FAILS=1            advertise session/load, then reject it (`-32000`)
+ *   FAKE_ACP_LOAD_FAILS_DETAILS="…"  …with this sentence in `error.data.details`, the way
+ *                                    dsh explains a failure its `message` cannot (`Internal error`)
+ *   FAKE_ACP_LOAD_FAILS_MESSAGE="…"  …with THIS as `error.message` instead of the default
+ *                                    `session/load failed: unknown session <id>`. Use it to
+ *                                    reproduce dsh's opaque `Internal error` (a lock held by
+ *                                    another process) while keeping the failure releasable
+ *                                    through FAKE_ACP_LOAD_FAILS_FILE.
+ *   FAKE_ACP_LOAD_FAILS_FILE=<path>  advertise session/load, reject it while <path> exists, and
+ *                                    succeed once it is gone. A RELEASABLE lock: dsh's "one writer
+ *                                    still holds it" failure is transient, and a switch read once
+ *                                    at spawn cannot model it across two requests in one bridge.
+ *   FAKE_ACP_LOAD_FAILS_FOR_SESSION=<id>
+ *                                    advertise session/load, but reject it for THAT id only; every
+ *                                    other id loads normally. The owner's host had one conversation
+ *                                    that restored and two that failed on the SAME connection — a
+ *                                    global switch cannot reproduce "one good, one unbound" and so
+ *                                    cannot reproduce the cross-session leak those two showed.
  *   FAKE_ACP_CAPS_LIST_SESSIONS=1    advertise session/list and return a titled old session
  *   FAKE_ACP_CAPS_RESUME=1           advertise session/resume and accept it (reconnect
  *                                    WITHOUT replaying history — the backend's plain ACP
@@ -85,7 +103,10 @@ const CAPS = {
   // `session/load` handler already answers -32601, so advertising the capability is
   // all it takes to reproduce "promised, then did not deliver".
   loadSession:
-    process.env.FAKE_ACP_CAPS_LOAD_SESSION === '1' || process.env.FAKE_ACP_LOAD_FAILS === '1',
+    process.env.FAKE_ACP_CAPS_LOAD_SESSION === '1' ||
+    process.env.FAKE_ACP_LOAD_FAILS === '1' ||
+    process.env.FAKE_ACP_LOAD_FAILS_FILE !== undefined ||
+    process.env.FAKE_ACP_LOAD_FAILS_FOR_SESSION !== undefined,
   sessionCapabilities: (() => {
     const caps = {}
     if (process.env.FAKE_ACP_CAPS_LIST_SESSIONS === '1') caps.list = {}
@@ -207,6 +228,14 @@ function respondError(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } })
 }
 
+/**
+ * The same, with `error.data` attached — how a real agent explains a failure it could not put
+ * in `message` (`{details: "…"}`, which is what dsh sends while `message` stays "Internal error").
+ */
+function respondErrorWithData(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, data } })
+}
+
 function notify(method, params) {
   send({ jsonrpc: '2.0', method, params })
 }
@@ -233,10 +262,15 @@ function effortOption(currentValue = 'off') {
     category: 'other',
     type: 'select',
     currentValue,
+    // ★ dsh's effort picker has a `default` entry (measured: `off`/`high`/`max`/… plus `default`),
+    // and the bridge's "go back to default" path keys off its presence. A fixture without it made
+    // that path unreachable, so a regression that reset the agent to `default` on every re-post
+    // passed the suite while the real client showed `Switched variant to high → default → high`.
     options: [
       { value: 'off', name: 'off' },
       { value: 'high', name: 'high' },
       { value: 'max', name: 'max' },
+      { value: 'default', name: 'default' },
     ],
   }
 }
@@ -1016,6 +1050,21 @@ async function runPrompt(sessionId, prompt) {
     }
   }
 
+  // ★ `FAKE_ACP_LEAVE_TOOL_OPEN=1` is kimi's shape, measured against its own wire log: an agent
+  // that starts a DETACHED background task reports the "start" as a completed tool call and answers
+  // `end_turn` immediately, while the work keeps running with no channel to report it. What the
+  // client does with a turn that ends while a tool is still open is therefore a real question, not
+  // a synthetic one.
+  if (process.env.FAKE_ACP_LEAVE_TOOL_OPEN === '1') {
+    update(sessionId, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-detached',
+      title: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'long-running-background-task' },
+    })
+  }
   if (process.env.FAKE_ACP_TOOL === '1') {
     update(sessionId, {
       sessionUpdate: 'tool_call',
@@ -1642,7 +1691,13 @@ async function onMessage(msg) {
         respond(msg.id, { configOptions: updatedOptions })
       }
       if (msg.params?.configId === 'effort' || msg.params?.configId === 'thought_level') {
-        const levels = msg.params.configId === 'thought_level' ? ['low', 'medium', 'high', 'xhigh'] : ['off', 'high', 'max']
+        // Must match the option's own list exactly — a value the option advertises but the
+        // handler refuses is a fixture bug that reads like a bridge bug (a `default` reset came
+        // back as `Invalid params: effort must be one of off, high, max`).
+        const levels =
+          msg.params.configId === 'thought_level'
+            ? ['low', 'medium', 'high', 'xhigh']
+            : ['off', 'high', 'max', 'default']
         if (!levels.includes(msg.params?.value)) {
           respondError(msg.id, -32602, `Invalid params: ${msg.params.configId} must be one of ${levels.join(', ')}`)
           return
@@ -1749,13 +1804,38 @@ async function onMessage(msg) {
           setTimeout(resolve, Number(process.env.FAKE_ACP_DELAY_SESSION_LOAD_MS) || 0),
         )
       }
-      if (process.env.FAKE_ACP_LOAD_FAILS === '1') {
+      // A RELEASABLE failure: while this file exists a load is refused; delete it and the same
+      // agent loads the same id. This is the transient lock a real agent reports ("another
+      // process still holds the session"), and it has to be readable at REQUEST time — an env
+      // flag is frozen when this child was spawned, so it could never be turned off between two
+      // requests served by one bridge.
+      const failsWhile = process.env.FAKE_ACP_LOAD_FAILS_FILE
+      const loadFails =
+        process.env.FAKE_ACP_LOAD_FAILS === '1' ||
+        process.env.FAKE_ACP_LOAD_FAILS_FOR_SESSION === sessionId ||
+        (failsWhile !== undefined && existsSync(failsWhile))
+      if (loadFails) {
         // Advertised the capability and then failed anyway — the case a client gets
         // wrong by assuming "the agent said it could" means "it did". My first
         // fixture only turned the capability ON, and the handler below then
         // *succeeded*, which is how a test can look like it exercises a failure and
         // exercise nothing.
-        respondError(msg.id, -32000, `session/load failed: unknown session ${sessionId}`)
+        //
+        // FAKE_ACP_LOAD_FAILS_DETAILS adds `error.data.details`, the second half of a real
+        // failure: dsh answers `message: "Internal error"` and puts the sentence that
+        // explains it in `data.details`. A client that logs only `message` loses it.
+        const details = process.env.FAKE_ACP_LOAD_FAILS_DETAILS
+        // dsh answers an opaque `Internal error` and puts the explanation in `details`; the
+        // default here is the other measured shape, an id the agent never had. Both must be
+        // producible because the bridge classifies them differently for the user.
+        const message =
+          process.env.FAKE_ACP_LOAD_FAILS_MESSAGE ??
+          `session/load failed: unknown session ${sessionId}`
+        if (details) {
+          respondErrorWithData(msg.id, -32000, message, { details })
+          return
+        }
+        respondError(msg.id, -32000, message)
         return
       }
       if (!CAPS.loadSession) {

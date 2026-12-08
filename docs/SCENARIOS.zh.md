@@ -94,8 +94,9 @@ TUI 发 `POST /api/session/:id/shell`；桥会等命令结束后发
 | `crash` | 回合中途退出 | smoke 18、单测 | 它死前发的东西；回合仍然收尾 | |
 | `error-turn` | 先回复，再以 `stopReason: 'error'` 结束 | smoke 9、单测 | 那半段文本 + 失败 | |
 | resume-capable（`FAKE_ACP_CAPS_RESUME=1`） | 宣告 `session/resume` 并接受，但不重放任何东西 | 单测 + **真 TUI `scripts/e2e-epilogue.sh`** | tab 保留**真名**（无标记），屏幕从空白开始，并有一条 `◈ Notice` 说明 agent 没有 `session/load` | ACP 把 `session/resume` 定义为「重连但**不**重放历史」。真机实测（plain `acp`，）：下一轮能跑，而**模型是否记得这段对话随模型而变**——所以假 agent 不重放、文档两种都不承诺 |
-| resume-fails（`FAKE_ACP_RESUME_FAILS=1`） | 宣告 `session/resume` 之后拒绝 | 单测 | 一个**新**对话，标题 `[new conversation] <目录名>`，会话区一条 `◈ Notice` 说明旧会话打不开，日志写原因 | 旧会话接不回来；桥用可用的 tab 兜底并如实说明 |
-| 完全不能重连（假 agent 的默认） | 既不宣告 `loadSession` 也不宣告 `session/resume` | 单测 | 新对话，标题 `[new conversation] <目录名>`，会话区一条 `◈ Notice` 说明 agent 不能重开会话；两个方法都不调用 | ACP 规定没有对应能力就不能调 |
+| load-fails（`FAKE_ACP_LOAD_FAILS=1`；`FAKE_ACP_LOAD_FAILS_FILE=<path>` 是可解除的锁；`FAKE_ACP_LOAD_FAILS_MESSAGE="Internal error"` 复现 dsh 的不透明报错） | 宣告 `session/load` 之后拒绝 | 单测 | tab **还在但未绑定**（`acpSessionId` 清空、标题不动、无 `[new conversation]`），一行 `◈ Notice` 说明失败类别（agent 没有该 id / 被另一个进程占用 / 引用 agent 原话），日志带 agent 自己的原话；**第一条 prompt** 才建会话 | 失败的 load 绝不建会话（原生 `opencode --session <unknown-id>` 保留 id，由第一条 prompt 落成会话）；建了就会把真实会话盖住 |
+| resume-fails（`FAKE_ACP_RESUME_FAILS=1`） | 宣告 `session/resume` 之后拒绝 | 单测 | tab 还在但**未绑定**，一条 `◈ Notice` 说明会话无法恢复，日志写原因；不新建；第一条 prompt 才建 | 旧会话接不回来，且没有兜底：映射表保留配对，下次运行还能再试 |
+| 完全不能重连（假 agent 的默认） | 既不宣告 `loadSession` 也不宣告 `session/resume` | 单测 | tab 还在但**未绑定**，一条 `◈ Notice` 说明 agent 不支持恢复已有会话；两个方法都不调用；第一条 prompt 在那里建会话 | ACP 规定没有对应能力就不能调 |
 | `error-response` | 对 `session/prompt` 回 JSON-RPC 错误 | 单测 | 失败 | |
 | `late-reasoning`（`FAKE_ACP_LATE_REASONING=1`） | 在 prompt 结果**之后**才发 `agent_thought_chunk`（dsh 的后台任务） | 单测：`session.step.ended` 之后不再出现 `session.reasoning.*` | 没有多余行 | 回合已关闭，迟到的推理被丢弃 |
 | `hostile` | 发未宣告的、未知的、缺字段的更新，还给**不存在的工具**发 update | smoke 8、单测 | 回复；未知更新只记日志、不渲染 | |

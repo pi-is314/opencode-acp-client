@@ -65,6 +65,11 @@ ALLOWED = {
     "/api/session/{}/todo": "v2 has no todo surface by design; answered empty",
     "/api/session/{}/abort": "legacy spelling of session.interrupt; both are served",
     "/api/health": "added after 2.0.27: the desktop app's Add-server probe uses it, and the published spec only has /api/info — both are served",
+    # The launcher reads these at TUI exit to decide what the `Continue` line names. In SERVICE
+    # mode the bridge that served the session lives in another process, so the in-process server
+    # the launcher holds answered no traffic and knew nothing — measured: the epilogue fell back
+    # to the native `opencode -s …` line, the exact failure the rewrite exists to prevent.
+    "/api/info": "we add `prompted`/`viewed` — the two session ids the exit epilogue ranks",
     # ★ `worktree` / `expanded` / `directory` on the project object are GONE: `90d3282` added them
     # for the desktop, the published `Project` schema has none of them, and the desktop ships on its
     # own branch. `sandboxes` and `time` stay — `Project` requires them, and the TUI's own /open
@@ -183,8 +188,14 @@ def main() -> int:
     # for a post-mortem instead of discarding it.
     log_path = os.path.join(map_dir, "probe.log")
     log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+    # ★ `serve` is the spelling now: `--no-tui` / `--bridge-port` were removed when the command
+    # surface was aligned with opencode's (`feat(cli)!: drop everything opencode already names`),
+    # and this script kept the old flags — the bridge exited on the first line with
+    # "`--no-tui` is gone: `serve` replaced it", and every probe after it waited out a 30 s deadline
+    # for a ready line that could never arrive. Measured: the fixed command answers in ~1.2 s.
     server = subprocess.Popen(
-        [sys.executable and "node", args.node, "--no-tui", "--bridge-port", str(args.port),
+        [sys.executable and "node", args.node, "serve",
+         "--port", str(args.port), "--hostname", "127.0.0.1",
          os.getcwd(), "--", "node", os.path.abspath("tests/fake-acp-agent.mjs")],
         stdout=log_file, stderr=subprocess.STDOUT, text=True, env=env,
     )

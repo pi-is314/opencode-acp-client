@@ -1,6 +1,6 @@
 {
   "name": "opencode-acp-client",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -28,7 +28,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node -e \"try{require('fs').chmodSync('dist/index.js',0o755)}catch{}\"",
+    "build": "tsc -p tsconfig.json && node scripts/build-info.mjs && node -e \"try{require('fs').chmodSync('dist/index.js',0o755)}catch{}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -38,6 +38,7 @@
     "watch:opencode": "bash scripts/watch-opencode-releases.sh --once",
     "e2e": "bash scripts/e2e-smoke.sh",
     "e2e:entry": "bash scripts/e2e-entry.sh",
+    "e2e:service": "node scripts/e2e-service.mjs",
     "e2e:agent": "bash scripts/e2e-real-agent.sh",
     "e2e:tui": "bash scripts/e2e-real-tui.sh",
     "e2e:epilogue": "bash scripts/e2e-epilogue.sh",
@@ -53,6 +54,8 @@
     "e2e:matrix": "node scripts/e2e-matrix-real.mjs",
     "e2e:conversation": "node scripts/e2e-real-conversation.mjs",
     "verify:win": "node scripts/verify-windows.mjs",
+    "e2e:web": "node scripts/e2e-web.mjs",
+    "e2e:capabilities": "bash scripts/e2e-capabilities.sh",
     "verify:provision": "bash scripts/verify-provision.sh",
     "verify:private": "bash scripts/verify-run.sh",
     "verify:all": "bash scripts/verify-all.sh"
@@ -80,6 +83,8 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.8.0",
+    "@opentunnel/client": "0.4.0",
+    "effect": "^4.1.7",
     "zod": "^4.6.7"
   }
 }

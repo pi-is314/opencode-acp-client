@@ -335,12 +335,26 @@ export function prepareWork(prefix) {
 export function killTree(proc) {
   if (!proc || !proc.pid) return;
   if (typeof proc.exitCode === 'number') return;
-  // A node-pty handle has no `exitCode` at all. Its own `kill()` asks the ConPTY helper for the
-  // console process list and terminates the tree; calling taskkill first makes that helper's
-  // AttachConsole fail (the shell is already gone) and prints a stack trace into the gate log.
+  // ★ A node-pty handle has no `exitCode`. Its `kill()` asks the ConPTY helper for the console's
+  // process list (`conpty_console_list_agent` → `getConsoleProcessList`), and with NO console (SSH,
+  // or this gate's pipes) that helper dies with `AttachConsole failed` — the PTY's child tree is
+  // then never reaped. Measured on the VM: the three modes printed `✓ … passed` and each leaked its
+  // `serve --service` bridge; the gate's classifier cannot see it because the mode exited 0, and the
+  // orphan kept a port (and an agent) alive after the run.
+  //
+  // With a console, node-pty's own kill is the right call (it knows the tree). Without one, kill the
+  // shell's tree with taskkill and never invoke the helper.
   if (proc.exitCode === undefined) {
+    if (process.stdout.isTTY) {
+      try {
+        proc.kill();
+      } catch {
+        /* already gone */
+      }
+      return;
+    }
     try {
-      proc.kill();
+      spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
     } catch {
       /* already gone */
     }
@@ -360,14 +374,20 @@ export function killTree(proc) {
 }
 
 /**
- * The bridge in server-only mode (`--no-tui --bridge-port`, the spelling this client has), with
+ * The bridge in server-only mode (`serve --port <n>`, the spelling this client has), with
  * stdout+stderr captured: in server-only mode the `[http]` lines are the other oracle ("did the
  * TUI really send the interrupt / the permission reply / a `/message` read?").
  */
 export function startBridge({ work, port, env, tag = 'bridge' }) {
   const proc = spawn(
     process.execPath,
-    [ENTRY, '--no-tui', '--bridge-port', String(port), work, '--', process.execPath, AGENT],
+    // ★ `serve`, not the removed `--no-tui --bridge-port`: those flags went away with the CLI
+    // alignment (`serve` replaced them), and these four Windows PTY modes kept the old spelling —
+    // so once `node-pty` was installed they failed with
+    //     `--no-tui` is gone: `serve` replaced it
+    // at the very first line. Measured on the VM: permission/cancel/restore-tab were 0 passed,
+    // 1 failed ("the bridge never came up") and had been unable to run at all since the rename.
+    [ENTRY, 'serve', '--port', String(port), work, '--', process.execPath, AGENT],
     {
       cwd: ROOT,
       env: { ...process.env, OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'), ...env },

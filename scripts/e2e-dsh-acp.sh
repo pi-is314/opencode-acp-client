@@ -148,7 +148,7 @@ cat >"$WORK/run1.sh" <<EOF
 #!/bin/bash
 cd "$WORK"
 exec env OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP" OPENCODE_BIN="$OC" \\
-  node "$HERE/dist/index.js" --bridge-log "$LOG1" -- $AGENT
+  OPENCODE_ACP_CLIENT_LOG="$LOG1" node "$HERE/dist/index.js" -- $AGENT
 EOF
 chmod +x "$WORK/run1.sh"
 tmux new-session -d -s "$CLIENT1" -x 130 -y 44 "$WORK/run1.sh"
@@ -322,7 +322,7 @@ cat >"$WORK/run2.sh" <<EOF
 #!/bin/bash
 cd "$WORK"
 exec env OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP" OPENCODE_BIN="$OC" \\
-  node "$HERE/dist/index.js" --bridge-log "$LOG2" -s "$SESSION_ID"
+  OPENCODE_ACP_CLIENT_LOG="$LOG2" node "$HERE/dist/index.js" -s "$SESSION_ID"
 EOF
 chmod +x "$WORK/run2.sh"
 tmux new-session -d -s "$CLIENT2" -x 130 -y 44 "$WORK/run2.sh"

@@ -29,6 +29,26 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
+
+# ★ This run owns its state directory.
+#
+# `verify-run.sh` (the private gate) already redirected it; this entry point did not, so
+# `pnpm verify` / `verify:version` used the OWNER'S `~/.opencode-acp-client` — and the service step
+# then attached the owner's leftover `service` instead of starting one (measured: `verify:version
+# 2.4.4` reused an orphan service from 01:35, that service took the fake agent's bridge, and the
+# real-TUI step's own `serve` was refused by the one-writer guard, so the gate failed at
+# "the adapter never came up" with an empty bridge log). A gate must never depend on what the owner
+# happens to have running, and must never leave its bridges in the owner's registry.
+if [ -z "${OPENCODE_ACP_CLIENT_STATE:-}" ]; then
+  VERIFY_OWN_STATE="$(mktemp -d)"
+  export OPENCODE_ACP_CLIENT_STATE="$VERIFY_OWN_STATE"
+  # ★ Three more state paths do not derive from `_STATE` and have their own switches, so without
+  # these the gate still wrote the owner's files: `sessions.json` (the TUI's remembered ids),
+  # `daemons/` (bridge records) and the per-agent XDG roots (tabs.json, db). Measured on
+  # `verify:version 2.4.4`: a session row and a tab were written into `~/.opencode-acp-client`.
+  export OPENCODE_ACP_CLIENT_SESSION_MAP="$VERIFY_OWN_STATE/sessions.json"
+  export OPENCODE_ACP_CLIENT_DAEMONS="$VERIFY_OWN_STATE/daemons"
+fi
 SPEC="${OPENCODE_SPEC:-$REPO/.cache/openapi.json}"
 PY="${PYTHON:-python3}"
 SPEC_URL="https://opencode.ai/v2/openapi.json"
@@ -103,6 +123,8 @@ cleanup_verify() {
   fi
   [ -n "$TEST_OUT" ] && rm -f "$TEST_OUT"
   [ -n "$TUI_RUN_DIR" ] && rm -rf "$TUI_RUN_DIR"
+  # ★ The gate owns its state directory (per-agent XDG roots, session map, daemons under it).
+  [ -n "$VERIFY_OWN_STATE" ] && rm -rf "$VERIFY_OWN_STATE"
 }
 trap cleanup_verify EXIT
 trap 'cleanup_verify; exit 130' INT
@@ -152,7 +174,11 @@ elif [ "${OPENCODE_SPEC_MAX_AGE:-86400}" = "0" ] \
   # and the check then died on `JSONDecodeError: char 0`, wasting a whole 15-minute gate).
   # `curl -f` only guards the HTTP status, so the body is checked before it replaces a
   # working cache: a stale contract beats an empty one.
-  if curl -fsS -o "$SPEC.tmp" "$SPEC_URL" \
+  # ★ `-L` is not optional. upstream 301s `openapi.ai/v2/openapi.json` -> `/docs/openapi.json`
+  # (measured 2026-12-01); without it curl writes the 0-byte redirect body, the JSON check fails,
+  # and every run silently validated against a cache from Nov 21 while printing a warning nobody
+  # reads. A redirect is not a failure — it is where the spec now lives.
+  if curl -fsSL -o "$SPEC.tmp" "$SPEC_URL" \
     && python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$SPEC.tmp" 2>/dev/null; then
     mv "$SPEC.tmp" "$SPEC"
     fetched=1
@@ -252,6 +278,16 @@ spawn_case() {
   local slot_env=(HOME="$slot_home" XDG_CONFIG_HOME="$slot_home/.config" XDG_STATE_HOME="$slot_home/.local/state" XDG_DATA_HOME="$slot_home/.local/share" XDG_CACHE_HOME="$slot_home/.cache")
 
   local slug="$1" port="$2" art_dir="$3" log_file="$4"
+  # ★ One state root PER SLOT. #29 parallelised these modes while every slot shared the gate's single
+  # `OPENCODE_ACP_CLIENT_STATE`, and that root also holds the agent-endpoint registry
+  # (`agents/<slug>.json`). Every real-TUI mode starts a bridge for the same agent command
+  # (`node tests/fake-acp-agent.mjs`), so the second slot's `serve` was refused by the one-writer
+  # guard — measured: 17 of 21 modes died at "the adapter never came up" with a 0-byte bridge log,
+  # deterministically, in two independent runs. A per-slot state root keeps the isolation property
+  # ("never touch the owner's state") and removes the collision.
+  local slot_state="${VERIFY_OWN_STATE:-$(dirname "$art_dir")}/slot-${port:-0}"
+  mkdir -p "$slot_state"
+  local slot_env=(OPENCODE_ACP_CLIENT_STATE="$slot_state" OPENCODE_ACP_CLIENT_SESSION_MAP="$slot_state/sessions.json" OPENCODE_ACP_CLIENT_DAEMONS="$slot_state/daemons")
   case "$slug" in
     rendering)
       env "${slot_env[@]}" PORT="$port" ARTIFACTS_DIR="$art_dir" bash scripts/e2e-real-tui.sh >"$log_file" 2>&1 &
@@ -326,9 +362,37 @@ else
   add_case "todo"             "v2.1's todo list is fed by a todowrite call"
   add_case "stale-prompt"     "a stale active prompt is cancelled and retried"
   add_case "shell"            "!command renders its output in the card"
+  # ★ The daemon's two lifecycles, both measured end to end rather than argued from code:
+  # `service restart` typed in ANOTHER shell while a TUI is attached (it must reconnect, the new
+  # bridge must re-attach the agent on the same port and replay the session, and a prompt after the
+  # restart must run), and `--standalone` (a private bridge inside the launcher that dies with the
+  # TUI, leaves no service.json, and still writes the shared map so `-s` resumes later).
+  # ★ Single quotes: the label contains backticks, and inside double quotes bash EXECUTES them —
+  # measured on Linux: `service restart` ran during argument construction and the label printed as
+  # "survives  and runs again" with a stray "service: command not found".
+  add_case "service-restart"  'a TUI attached to the daemon survives `service restart` and runs again'
+  add_case "standalone"       '--standalone is a private bridge that dies with the TUI, and its session resumes via the service'
 
   total="${#CASE_SLUGS[@]}"
-  step "e2e: real TUI ($total modes, VERIFY_JOBS=$JOBS)"
+  # ★ The service has its own step because nothing else in this file goes near it. Every real-TUI
+# mode below drives a `serve` or a `--standalone` bridge — one server, one process — so the whole
+# thirteen would have stayed green if the service (one process, one bridge PER AGENT) were broken.
+step "e2e: service (one process, one bridge per agent, several clients)"
+node scripts/e2e-service.mjs || fail "e2e-service"
+
+# ★ The COMMAND SURFACE, not the service internals: `service start|stop|status|restart` idempotency,
+# `pair`'s password/URL, the refusals (`pair --remote`, a dead registration, `service bogus`). It is a
+# NODE script with no bash/tmux, so the Windows gate runs the same file.
+step "e2e: commands (service/pair surface, refusals, dead registrations)"
+node scripts/e2e-commands.mjs || fail "e2e-commands"
+
+# ★ The web UI, in a headless browser. It needs an `opencode` binary that ships the web bundle AND a
+# Chrome to drive; the script SKIPs (exit 0) and says why when either is missing, so a clean machine
+# does not turn into a red gate — what it must not do is pass quietly, and it does not.
+step "e2e: web UI (headless browser; SKIPs without opencode or Chrome)"
+node scripts/e2e-web.mjs || fail "e2e-web"
+
+step "e2e: real TUI ($total modes, VERIFY_JOBS=$JOBS)"
 
   next_idx=0
   ACTIVE_IDXS=()

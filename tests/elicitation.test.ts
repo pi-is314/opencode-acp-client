@@ -334,9 +334,16 @@ describe('formFromElicitation', () => {
       'frm_1',
       form({ a: { type: 'string' } }, { toolCallId: 'call-7' }),
     );
-    // `kind` rides along: without it the web UI's request tree drops the form (see
-    // FORM_KIND_ELICITATION), so the tool call and the kind are both part of the contract.
     expect(mapped.metadata).toEqual({ kind: 'mcp-elicitation', toolCallId: 'call-7' });
+  });
+
+  it('always publishes the metadata.kind the opencode web UI requires to show the form', () => {
+    // `packages/app/src/session/requests/session-request-tree.ts:73-86` (v2.4.3, identical in
+    // v2.4.1) drops every form whose `metadata.kind` is not `question`, `websearch.provider` or
+    // `mcp-elicitation`; with no kind at all the browser page showed the blocked tool row and no
+    // form while the bridge log said the form had been emitted. This is the unit-level guard.
+    const mapped = formFromElicitation('ses_1', 'frm_1', form({ a: { type: 'string' } }));
+    expect(mapped.metadata).toEqual({ kind: 'mcp-elicitation' });
   });
 
   it('refuses a schema it cannot render completely, rather than showing part of it', () => {

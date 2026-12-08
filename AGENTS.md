@@ -14,12 +14,21 @@
 | | |
 |---|---|
 | **What it is** | an **ACP client**, whose **interface is opencode v2's TUI** |
-| **How you use it** | `opencode-acp-client -- <any ACP agent command>`: one command starts the TUI + the adapter layer (`oc-acp-client` is the short command alias) |
+| **How you use it** | `opencode-acp-client -- <any ACP agent command>`: one command starts the TUI and attaches it to a **daemon** (`oc-acp-client` is the short command alias). The daemon outlives the TUI, so a desktop or a browser stays connected — see [docs/DAEMON.md](docs/DAEMON.md) |
 | **Direction** | the **reverse** of projects that "treat opencode as the agent": **borrow opencode v2's TUI as the interface and use it to consume any ACP agent** |
 | **Bound to no agent** | anything that speaks ACP over stdio works; which ones have actually been driven is in the README's "Connecting an agent" |
 | **Protocol surface** | **outward = ACP** (the product's protocol surface); **inward, opencode v2 `/api/*` + SSE = the UI adapter layer (an implementation detail)** |
 | **Outward identity** | community-maintained, not affiliated with opencode |
 
+
+> ★ **The command surface mirrors opencode's**, with one systematic difference: every command that
+> starts a context takes `-- <agent>`, because a daemon is keyed on the agent. `oc-acp-client -- agent`
+> attaches to a daemon; `--server <url>` attaches to one already running; `--standalone` runs a private
+> bridge in this process; `serve` is the foreground bridge;
+> `service start|stop|status` and `pair` manage the supervisor. Filtering by agent is
+> `-- <agent>`, matched exactly, on `session list` / `pair`. The design and every decision behind it
+> are in [COMMAND-DESIGN.md](COMMAND-DESIGN.md), and **every place this surface deliberately
+> differs from opencode's** is registered in [docs/UPSTREAM-DELTAS.md](docs/UPSTREAM-DELTAS.md).
 
 > ★ **This repository starts from a single commit.** The older history lives in the old working
 > directory, which is frozen (`pre-commit` / `pre-push` refuse to write) and exists to be read.
@@ -39,7 +48,10 @@
 | 6 | [docs/ACP-COMPAT.md](docs/ACP-COMPAT.md) | Runtime capability degradation and opencode v2 TUI surfaces with no ACP counterpart (**not** per-agent measurements) |
 | 6.5 | [docs/AGENT-CAPABILITIES.md](docs/AGENT-CAPABILITIES.md) | ★ **per-agent capability measurements**: the `initialize` reply from each agent, and what each gap costs you in this project (e.g. dsh's built-in `acp` has no `loadSession` → resume works but shows no history, keeps the real name, and adds a `◈ Notice`) |
 | 7 | [docs/SCENARIOS.md](docs/SCENARIOS.md) | ★ **the fake-agent scenario matrix**: what it can simulate, what asserts each behaviour, what renders on screen, and what cannot |
-| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **development notes**: server-only mode (`--no-tui`), how to watch a run, and the traps to know before touching the bridge |
+| 7.7 | [docs/WEB-UI.md](docs/WEB-UI.md) | ★ **serving the opencode web UI from the bridge**: the page is compiled, so it is borrowed from a running `opencode serve` and re-served on our origin (`/api/*` is never proxied); the password rule, the conflicts, and what a helper that is gone does. |
+| 7.5 | [docs/DESKTOP.md](docs/DESKTOP.md) | ★ **running opencode desktop against the bridge**: only the bridge's side — how to start one for a desktop, which routes the desktop decodes (and why a field the TUI ignores can crash it), `service status`/`service stop`, and the two reconnects worth expecting in the log. **It does not teach the desktop**: adding a server, a project, `/agent`, the terminal tab are the desktop's own. |
+| 7.8 | [docs/DAEMON.md](docs/DAEMON.md) | ★ **the daemon**: the supervisor owns the children (one daemon per agent, one shared web-UI helper); a daemon reaps itself when its supervisor is killed; a version change restarts the tree; `serve` is unchanged on purpose. |
+| 8 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | ★ **development notes**: server-only mode (`serve`), how to watch a run, and the traps to know before touching the bridge |
 | 9 | [docs/UPSTREAM-TUI-TESTS.md](docs/UPSTREAM-TUI-TESTS.md) | ★ **the official TUI test → bridge contract mapping, plus the per-release check pass** (start here for a new upstream release) |
 | 10 | [docs/SESSION-LIFECYCLE.md](docs/SESSION-LIFECYCLE.md) | ★ **The whole session machinery**: dual ids and the map, the three resume paths, `-c`/`--session`/adoption, ordering and the epilogue, five timing traps (each tied to a measured failure) |
 | 11 | [docs/E2E-PITFALLS.md](docs/E2E-PITFALLS.md) | ★★ **pitfalls when writing e2e scripts**: pinned ports, waiting for durations, asserting on UI wording, cleanup killing other runs, modal dialogs — **each one has already cost a whole gate run**. Read before editing `scripts/e2e-*.sh` |
@@ -140,7 +152,7 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ this process ──ACP stdio (
 
 | File | Responsibility |
 |---|---|
-| `src/index.ts` | CLI parsing, single-entry lifecycle (starts the TUI by default, `--no-tui` degrades), agent command preflight, opencode v2 binary resolution/version gate, signal and exit cleanup, the ready line |
+| `src/index.ts` | CLI parsing, single-entry lifecycle (starts the TUI by default, `serve` degrades), agent command preflight, opencode v2 binary resolution/version gate, signal and exit cleanup, the ready line |
 | `src/server.ts` | routes, session verbs, prompt/turn lifecycle, session rename/title, the permission queue |
 | `src/sse.ts` | `/api/event`: fan-out, the `server.connected` handshake, `Last-Event-ID` ring replay, `: keepalive` every 15s |
 | `src/state.ts` | sessions / messages / parts (in memory) |
@@ -153,6 +165,15 @@ opencode v2 TUI ──HTTP + SSE(/api/*)──▶ this process ──ACP stdio (
 | `src/opencode-bin.ts` | opencode v2 binary resolution (`$OPENCODE_BIN` → PATH) + the major-version gate (`MIN_MAJOR_VERSION = 2`) |
 
 **One ACP connection per agent program, spawned lazily** (spawned only on the first prompt), with sessions multiplexed over it: each session keeps its own catalog, translator and history, while the process is shared. The cost: an agent crash takes every session on that connection.
+
+★ **Above that sits ONE `service` process** (what used to be `supervisor` + a daemon per agent), holding one `BridgeServer` per agent, each on its own port, listed in `service.json`
+(`{id, version, url, password, pid, agents: {name: url}}` — opencode's own fields verbatim, plus `agents`). `--standalone` and `serve` are the exceptions: they run a
+private server in their own process, exactly as opencode's do. Measured before merging: two
+`BridgeServer`s in one process stayed isolated (own `location`, own sessions, no reply cross-talk),
+because `BridgeServer.state` is per instance and nothing reads `process.cwd()`. The price is that an
+agent crash can now take the whole service, which is why it installs process-level
+`unhandledRejection` / `uncaughtException` guards that log and never exit — a segfault and an OOM
+kill are still the OS's. See [docs/DAEMON.md](docs/DAEMON.md).
 
 ---
 
@@ -252,7 +273,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   The CLI parser counts as large in particular: it is the entry to every path, and
   one lexical misclassification hides a branch from the whole e2e suite (a native
   subcommand's arguments were claimed as the directory, and every e2e script starts with
-  `--no-tui` so never hit it).
+  `serve` so never hit it).
 - ★ **Run the full gate inside a SUBAGENT, in the background**: never in the foreground of the main session, and not merely
   `&`-ed from it either — `pnpm verify` takes ~15 minutes and blocks interaction.
   Have a subagent run `bash scripts/verify.sh > /tmp/verify.log 2>&1` and report
@@ -260,10 +281,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   - When unsure, lean towards asking rather than guessing.
 - **If you changed the shape of the HTTP surface, run the spec conformance check**: `pnpm verify` runs it; to run it on its own use
   `python3 scripts/check-openapi.py --spec .cache/openapi.json`. Its `ALLOWED` table is the register of "we deliberately differ",
-  and every entry states why. Current baseline: **39 pass / 20 notes, each informed / 0 fail** (59 probes).
-  ★ The branch that serves the web UI carries one more note and one fewer pass: its `/api/info`
-  adds the `agents` map the service needs, which the published spec does not describe — so that
-  line reads **33 pass / 21 notes** there, and both are correct for their tree.
+  and every entry states why. Current baseline: **38 pass / 21 notes, each informed / 0 fail** (59 probes).
   Explicitly registered examples: the `location` envelope is only `{directory}`, `parts` coexists with the typed message fields,
   both the `/api/form` and `/api/form/request` spellings are served, and both `/api/health` and `/api/info` are served (the client's health-probe endpoint moved).
 - **Do not let a unit test depend on a real opencode v2 install**: the version-gate path just needs `OPENCODE_BIN=<path>` pointing at a fake binary
@@ -515,7 +533,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   scripts clean up after themselves; ad-hoc probes do not.
 - Turn debug switches **off when you are done**: `OPENCODE_ACP_CLIENT_TRACE` writes every HTTP request and every ACP frame to the log (very loud);
   `OPENCODE_ACP_CLIENT_MESSAGE_PROBE` is the observer for the "messages disappear" bug.
-- **To watch `[http]` logs you must use `--no-tui`**: in the default mode the TUI owns the terminal, so we write the logs to a file under `$TMPDIR`
+- **To watch `[http]` logs you must use `serve`**: in the default mode the TUI owns the terminal, so we write the logs to a file under `$TMPDIR`
   (**a single stray output line tears the TUI's rendering apart**); in server-only mode the logs go straight to stderr. stdout is always reserved
   (the ready line / the ACP wire).
 - **Only one "start the TUI" process at a time**: a random port + one TUI child process; do not run two concurrently.

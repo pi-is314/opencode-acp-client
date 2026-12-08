@@ -72,6 +72,8 @@ const argOf = (name) => {
 };
 const onlyTui = argOf('tui')?.split(',');
 const onlyAgents = argOf('agents')?.split(',');
+/** `--service`: one service holding TWO real agents at once, instead of one bridge per cell. */
+const serviceMode = args.includes('--service');
 
 /**
  * The TUI builds to test, discovered rather than hard-coded.
@@ -371,7 +373,8 @@ async function runCell(tui, agent) {
   const kiroHome = agent.id === 'kiro' ? join(work, 'kiro-home') : undefined;
   const bridge = spawn(
     process.execPath,
-    [ENTRY, '--no-tui', '--bridge-port', port, work, '--', ...agent.command],
+    [ENTRY, 'serve',
+        '--port', port, work, '--', ...agent.command],
     {
       cwd: ROOT,
       env: {
@@ -573,6 +576,132 @@ async function runCell(tui, agent) {
   }
 }
 
+
+/**
+ * TWO REAL AGENTS under ONE service, each driven to a real answer.
+ *
+ * ★ Why this exists. Every other cell here — and every real-TUI mode in `verify.sh` — drives a
+ * `serve` or a `--standalone` bridge: one server, one process, one agent. None of them exercises
+ * the shape this branch is built for: a single `service` process holding several agents on several
+ * ports, with several clients attached. `scripts/e2e-service.mjs` proves that shape with the fake
+ * agent; this proves it with the REAL ones, where "two agent processes under one service" also has
+ * to survive two agents' own startup, credentials and catalogs.
+ *
+ * The agents come from the normal cell list, so whatever this run was told to test is what runs
+ * here. It grades on the transcript, like every other cell.
+ */
+/** Poll a predicate until it is truthy, or give up. Never a fixed sleep. */
+async function waitUntil(check, timeoutMs, stepMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await Promise.resolve(check()).catch(() => false)) return true;
+    await new Promise((done) => setTimeout(done, stepMs));
+  }
+  return false;
+}
+
+/** The one prompt this cell sends: short, unambitious, and the same for every agent. */
+const SERVICE_CELL_PROMPT = 'In one short sentence: what is a protocol?';
+
+async function runServiceCell(tui, agents) {
+  const work = mkdtempSync(join(tmpdir(), 'oac-svc-mx-'));
+  const state = mkdtempSync(join(tmpdir(), 'oac-svc-state-'));
+  const port = String(6200 + Math.floor(Math.random() * 200));
+  const service = spawn(process.execPath, [ENTRY, 'supervisor', '--supervisor-port', port], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PATH: withSystemBinaries(process.env.PATH),
+      OPENCODE_ACP_CLIENT_STATE: state,
+      OPENCODE_ACP_CLIENT_SESSION_MAP: join(state, 'sessions.json'),
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  service.stdout.on('data', (d) => { log += String(d); });
+  service.stderr.on('data', (d) => { log += String(d); });
+
+  const serviceUrl = `http://127.0.0.1:${port}`;
+  const report = [];
+  try {
+    // The ready line, then one bridge per agent.
+    const up = await waitUntil(async () => {
+      try {
+        const response = await fetch(`${serviceUrl}/health`, { signal: AbortSignal.timeout(1000) });
+        return response.ok;
+      } catch {
+        return false;
+      }
+    }, 60_000);
+    if (!up) return { verdict: 'FAIL', reason: 'the service never started answering', log, report };
+
+    const endpoints = [];
+    for (const agent of agents) {
+      const asked = await fetch(`${serviceUrl}/agents`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          command: agent.command[0],
+          args: agent.command.slice(1),
+          directory: work,
+          name: agent.id,
+        }),
+        signal: AbortSignal.timeout(120_000),
+      }).catch((error) => ({ status: 0, text: async () => String(error) }));
+      if (asked.status !== 200) {
+        report.push(`${agent.id}: the service refused to start it (${asked.status})`);
+        continue;
+      }
+      const endpoint = await asked.json();
+      endpoints.push({ id: agent.id, base: `http://${endpoint.host}:${endpoint.port}`, endpoint });
+    }
+    if (endpoints.length < 2) {
+      return { verdict: 'FAIL', reason: `only ${endpoints.length} agent(s) came up under the service`, log, report };
+    }
+    if (new Set(endpoints.map((e) => e.endpoint.port)).size !== endpoints.length) {
+      return { verdict: 'FAIL', reason: 'two agents were given the SAME port', log, report };
+    }
+
+    // Each agent gets its own session and one real turn — through the service, on its own port.
+    for (const { id, base } of endpoints) {
+      const created = await fetch(`${base}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ location: { directory: work } }),
+      });
+      const sessionId = (await created.json())?.data?.id;
+      if (!sessionId) { report.push(`${id}: no session`); continue; }
+      await fetch(`${base}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ parts: [{ type: 'text', text: SERVICE_CELL_PROMPT }] }),
+      });
+      const answered = await waitUntil(async () => {
+        const rows = (await (await fetch(`${base}/api/session/${sessionId}/message`)).json()).data ?? [];
+        return rows.some((row) => row.info?.role === 'assistant' || row.role === 'assistant');
+      }, 180_000);
+      report.push(`${id}: ${answered ? 'answered' : 'NO ANSWER'} on port ${new URL(base).port}`);
+    }
+
+    const answered = report.filter((line) => line.endsWith('answered') || line.includes(': answered')).length;
+    const ok = report.every((line) => line.includes('answered') && !line.includes('NO ANSWER'));
+    return {
+      verdict: ok ? 'PASS' : 'FAIL',
+      reason: `${endpoints.length} agents under one service: ${report.join('; ')}`,
+      log: '',
+      report,
+    };
+  } finally {
+    try { service.kill('SIGTERM'); } catch { /* gone */ }
+    await new Promise((done) => setTimeout(done, 2000));
+    try { service.kill('SIGKILL'); } catch { /* gone */ }
+    for (const dir of [work, state]) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* the OS collects temp */ }
+    }
+  }
+}
+
 // ---------------------------------------------------------------- the run
 const tuis = discoverTuis().filter((t) => !onlyTui || onlyTui.includes(t.version));
 // ★ Hermes and Kiro are global-only in the private harness (no cheap private install). A private
@@ -604,6 +733,33 @@ if (tuis.length === 0) {
 console.log(`▸ TUI versions: ${tuis.map((t) => t.version).join(', ')}`);
 console.log(`▸ agents:       ${agents.map((a) => a.id).join(', ')}`);
 console.log(`▸ cells:        ${tuis.length * agents.length}\n`);
+
+// ---------------------------------------------------- the service cell (--service)
+//
+// ★ A separate phase, not another row of cells: the point is the SHARING — one service process,
+//   several agents, several ports — and a per-cell loop would give each agent its own service and
+//   prove nothing. Pairs are taken from the front of the discovered list so `--agents a,b` picks
+//   exactly those two.
+if (serviceMode) {
+  const pair = agents.slice(0, 2);
+  if (pair.length < 2) {
+    console.error('--service needs two agents; discovered ' + pair.length);
+    process.exit(2);
+  }
+  const tui = tuis[0];
+  console.log(`▸ service cell: ${pair.map((a) => a.id).join(' + ')} under one service, TUI ${tui.version}\n`);
+  let result;
+  try {
+    result = await runServiceCell(tui, pair);
+  } catch (error) {
+    result = { verdict: 'FAIL', reason: error instanceof Error ? error.message : String(error) };
+  }
+  const mark = result.verdict === 'PASS' ? '✓' : '·';
+  console.log(`${mark} service × ${pair.map((a) => a.id).join('+')}  ${result.verdict}  ${result.reason}`);
+  process.exit(result.verdict === 'PASS' ? 0 : 1);
+}
+
+
 
 const results = [];
 for (const tui of tuis) {

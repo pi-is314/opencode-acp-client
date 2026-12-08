@@ -28,17 +28,19 @@
 请用绝对路径（`node "$PWD/tests/fake-acp-agent.mjs"`）或 PATH 上的命令（如 `npx -y @agentclientprotocol/claude-agent-acp`）。
 本仓为这个坑白花了一轮：看起来像客户端坏了，其实是命令写错了。
 
-## 纯服务端模式（`--bridge-port <n>`，或 `--no-tui`）
+## 纯服务端模式（`serve`）
 
-`--bridge-port <n>` 在该端口只提供 HTTP/SSE 接口面，不启动 TUI（隐含 `--no-tui`）；
-`--no-tui` 不带端口则用随机端口。别的客户端也是接同一个面；
-本仓端到端验证过的客户端只有 TUI。
+`serve --port <n> <dir> -- <agent>` 在该端口只提供 HTTP/SSE 接口面，不启动 TUI；不带 `--port`
+就取一个空闲端口，并在 ready 行里说明。它用的词和 opencode 一样，所以没有单独的"不启动 TUI"
+开关 —— 不启动 TUI 就是 `serve` 的意思。
+
+别的客户端也是这样接上来的（`--server <url>`）；不过本仓端到端验证过的客户端仍然只有 TUI。
 
 这个接口面是公开的 v2 OpenAPI 面：TUI 是唯一做过端到端验收的客户端。
 测试框架需要它，手工调接口时它也是最快的方式：
 
 ```bash
-node dist/index.js --bridge-port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
+node dist/index.js serve --port 4096 ~/project -- npx -y @agentclientprotocol/claude-agent-acp
 ```
 
 它会打印一行带 URL 的 ready 行 —— stdout 上永远是**一个** JSON 对象：
@@ -63,11 +65,11 @@ opencode --server http://127.0.0.1:4096
 变成了「客户端什么都没发」，也是看下一个缺口最快的方式。配合客户端自己的日志一起用：
 
 ```bash
-OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js --no-tui --bridge-port 4096 -C /tmp -- <agent 命令>
+OPENCODE_ACP_CLIENT_TRACE=1 node dist/index.js serve --port 4096 -C /tmp -- <agent 命令>
 opencode --server http://127.0.0.1:4096 --print-logs      # 看 TUI
 ```
 
-**要看 `[http]` 日志就得用 `--no-tui`**：默认模式下 TUI 占着终端，我们把日志落到
+**要看 `[http]` 日志就得用 `serve`**：默认模式下 TUI 占着终端，我们把日志落到
 `$TMPDIR` 下的文件（**任何一行杂散输出都会撕裂 TUI 渲染**）。stdout 永远是保留的
 （ready 行 / ACP 线）。
 

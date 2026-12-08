@@ -4,7 +4,7 @@
 
 > 本文件只记录**实测的 agent 能力**，以及它在本项目（`oc-acp-client`）里造成的**用户可见后果**。
 > 通用降级规则见 [ACP-COMPAT.md](ACP-COMPAT.md)；协议方法清单见 [ACP-MATRIX.md](ACP-MATRIX.md)；
-> 会话机制（双 id、三条恢复链路）见 [SESSION-LIFECYCLE.zh.md](SESSION-LIFECYCLE.zh.md)。
+> 会话机制（双 id、恢复链路，以及「失败的 load 绝不新建」）见 [SESSION-LIFECYCLE.zh.md](SESSION-LIFECYCLE.zh.md)。
 
 ## 0. 怎么读（证据等级）
 

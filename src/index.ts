@@ -29,16 +29,18 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { createHash } from 'node:crypto';
-import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { daemonsDir, isAlive, listDaemons, pruneDaemons, registerDaemon, unregisterDaemon } from './daemons.js';
-import { agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
+import { findService, serviceDir } from './service.js';
+import { agentBindingKey, agentBindingLabel, SessionMap, sessionMapPath } from './session-map.js';
 import { PACKAGE_NAME, PACKAGE_VERSION, planUpgrade, runUpgrade } from './upgrade.js';
+import { readServiceConfig } from './service-config.js';
 import {
   countSessions,
   DEFAULT_PAGE,
@@ -47,6 +49,7 @@ import {
   type SessionListOptions,
 } from './sessions-command.js';
 import { launchSpec } from './acp/client.js';
+import { isLoopbackHost } from './web-proxy.js';
 import { BridgeServer } from './server.js';
 import {
   ENV_BIN,
@@ -94,10 +97,7 @@ const OPENCODE_OWNED_WORDS = new Set([
   'mini',
   'run',
   'session',
-  'service',
   'reload',
-  'pair',
-  'serve',
 ]);
 
 /**
@@ -146,13 +146,53 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'sessions' | 'upgrade';
+  bridgeCommand?: 'sessions' | 'upgrade' | 'service' | 'pair';
+  /** `service start|stop|status`. */
+  serviceAction?: 'start' | 'stop' | 'status' | 'restart';
+  /** `--agent-name <name>`: the identity this daemon answers to. */
+  agentName?: string;
+  /** `--no-service`: run alone, without the shared service. */
+  noService: boolean;
+  /** `--stdin-lease`: this bridge dies when its stdin pipe closes. Unused since the service merged
+   *  the daemons into one process; kept because third-party launchers may still pass it. */
+  stdinLease: boolean;
+  /** `--server <url>`: attach to a bridge that is already running. */
+  serverUrl?: string;
+  /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
+  serveCommand: boolean;
+  /** `pair --remote`: print the tunnel address instead of the local one. */
+  pairRemote?: boolean;
+  /** `pair --url <base>`: build the links against this origin instead of the server's own. */
+  pairUrl?: string;
+  /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
+  serviceMode: boolean;
+  /** `serve --cors`: allowed origins; empty means `*` (the bridge's long-standing answer). */
+  corsOrigins: string[];
+  /** `--standalone`: a private bridge owned by this process. */
+  standalone: boolean;
+  /**
+   * `--service-port <n>`: the port the SERVICE listens on. Internal — set by `ensureService` when it
+   * starts the background service, never typed by a user. opencode spells the same idea
+   * `serve --service`; the port is still `serve --port`.
+   */
+  servicePort?: number;
+  /** `--opencode-bin <path>`: what the web-UI helper is started from. */
+  opencodeBin?: string;
+  /**
+   * `--resume-agent-session <id>`: the AGENT's own session id, set by the service when a client
+   * asked for `-s`/`-c`. Not a user flag: `--session` means the visible `ses_…` id and is refused
+   * alongside `-- <agent>`, which a daemon always has.
+   */
+  resumeAgentSession?: string;
+  /** `--web-proxy <url>`: serve the opencode web UI, borrowed from that server. */
+  webProxy?: string;
+  /** `--web-password <pass>`: what the web UI must present. */
+  webPassword?: string;
   sessionsJson: boolean;
   /** 0 means every row (`--all`). */
   sessionsLimit: number;
   sessionsOffset: number;
   sessionsDirectory?: string;
-  sessionsAgent?: string;
   sessionsUnknown: string[];
   refusedWord?: string;
   replacedFlags: string[];
@@ -163,6 +203,75 @@ interface ParsedArgs {
   sessionsWidth?: number;
 }
 
+
+/**
+ * Which agents a `service restart` should bring back.
+ *
+ * ★ Pure on purpose: the interesting decision is "what is worth restoring", and it is testable
+ * without a service. Only agents whose bridge is actually alive are restored (a record with a dead
+ * pid is debris), de-duplicated by agent name, and ordered so the output is stable.
+ */
+export function agentsToRestore(
+  endpoints: ReadonlyArray<{
+    agent: string;
+    command?: string;
+    args?: readonly string[];
+    typed?: string;
+    directory: string;
+    port?: number;
+    pid?: number;
+    alive?: boolean;
+  }>,
+  isAliveFn: (pid: number) => boolean = isAlive,
+): Array<{ agent: string; command: string; args: string[]; directory: string; port?: number }> {
+  const seen = new Set<string>();
+  const out: Array<{ agent: string; command: string; args: string[]; directory: string; port?: number }> = [];
+  for (const endpoint of endpoints) {
+    if (seen.has(endpoint.agent)) continue;
+    if (!endpoint.command) continue;
+    if (typeof endpoint.pid === 'number' && !isAliveFn(endpoint.pid)) continue;
+    if (endpoint.alive === false) continue;
+    seen.add(endpoint.agent);
+    // ★ Restore with the command the user typed: registering the resolved path invents a second
+    // identity for the same program (see the `typed` comment in `service-server.ts`).
+    const typed = endpoint.typed ?? endpoint.command;
+    const spoken = typed.split(' ');
+    out.push({
+      agent: endpoint.agent,
+      command: spoken[0] ?? endpoint.command,
+      args: spoken.length > 1 ? spoken.slice(1) : [...(endpoint.args ?? [])],
+      directory: endpoint.directory,
+      ...(typeof (endpoint as { port?: number }).port === 'number'
+        ? { port: (endpoint as { port?: number }).port! }
+        : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * The note a cross-directory `-s` prints.
+ *
+ * ★ Native opencode allows it and does NOT switch the tab group: `findSession` looks the id up
+ * globally, the API `location` becomes the session's own directory, but the TUI's tabs are grouped by
+ * `paths.cwd` (`packages/tui/src/app.tsx` sets it from `process.cwd()`; `session-tabs.tsx` keys
+ * `store.cwd[paths.cwd]`). So a session from another project is filed as a tab of the directory you
+ * typed the command in — correct, and confusing the first time. Saying it at launch costs one line
+ * and answers "why is there a tab from another project".
+ */
+export function crossDirectoryNote(input: {
+  sessionDirectory?: string;
+  cwd: string;
+  agent?: string;
+}): string | undefined {
+  if (!input.sessionDirectory) return undefined;
+  if (sameDirectory(input.sessionDirectory, input.cwd)) return undefined;
+  const who = input.agent ? ` (agent: ${input.agent})` : '';
+  return (
+    `note: this session belongs to ${input.sessionDirectory}${who}; you are in ${input.cwd}.\n` +
+    `      Its tab will be filed under the CURRENT directory, as native opencode does.`
+  );
+}
 
 function sameDirectory(a: string, b: string): boolean {
   const normalise = (path: string): string => {
@@ -182,7 +291,15 @@ function sameDirectory(a: string, b: string): boolean {
  */
 export function newestContinueEntry(
   entries: Array<
-    [string, { directory?: string; agent?: { command: string; args: string[] }; updatedAt: number }]
+    [
+      string,
+      {
+        directory?: string;
+        title?: string;
+        agent?: { command: string; args: string[] };
+        updatedAt: number;
+      },
+    ]
   >,
   directory: string,
 ): { visibleId: string; agent: { command: string; args: string[] } } | undefined {
@@ -194,7 +311,18 @@ export function newestContinueEntry(
         sameDirectory(entry.directory, directory),
     )
     .sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  const top = matches[0];
+  // ★ Prefer a conversation the user actually PROMPTED, not merely a fresher row.
+  //
+  // The bridge pre-creates a shell session for the agent catalog, and that shell is written to the
+  // map with `updatedAt = now` (a NEW row has to carry a date for the cap). So after any launch it
+  // outranks a conversation used yesterday, and `-c` opened a blank tab: measured end to end on the
+  // upgrade path (session created by 0.3.1 → upgrade to 0.4.0 → one launch → `-c` picked the blank
+  // shell). A prompted session always carries a title — our fallback title IS the first prompt, and
+  // an agent-provided one is a real title — while a shell never does. Fall back to every row when
+  // none is titled, so a fresh install still has something to continue.
+  const prompted = matches.filter(([, entry]) => (entry.title ?? '').trim().length > 0);
+  const pool = prompted.length > 0 ? prompted : matches;
+  const top = pool[0];
   return top ? { visibleId: top[0], agent: top[1].agent! } : undefined;
 }
 
@@ -219,7 +347,7 @@ export function resolveSessionId(
   if (launch) {
     const owner = map.agentFor(requested);
     const ownLabel = agentBindingLabel({ command: launch.command, args: [...(launch.args ?? [])] });
-    if (owner && agentBindingLabel(owner) !== ownLabel) {
+    if (owner && agentBindingKey(owner) !== agentBindingKey({ command: launch.command, args: [...(launch.args ?? [])] })) {
       throw new Error(
         `session ${requested} belongs to '${agentBindingLabel(owner)}', not '${ownLabel}'\n` +
           `  One client drives one agent: launch with '${agentBindingLabel(owner)}' ` +
@@ -253,6 +381,49 @@ export function resolveSessionId(
   return requested;
 }
 
+/**
+ * The resume fields a BridgeServer may be given.
+ *
+ * ★ In ATTACHED mode the session belongs to the REMOTE bridge — it is the one the service asked to
+ * load it (`attachThroughService` → `requestAgent({ resume })`). Passing the resume here as well
+ * made this process build a BridgeServer that spawned its OWN agent for the same session: two
+ * writers, so the remote load was refused and the tab the TUI actually talks to showed "could not
+ * load this session" while an invisible second agent had succeeded.
+ *
+ * Measured (one `-s`, clean machine): two `dsh` processes — one child of this launcher, one of the
+ * service — and the TUI was pointed at the service's URL, which was the one that failed.
+ */
+export function bridgeResumeFields(input: {
+  attached: boolean;
+  resolvedSession?: string;
+  resumeAgentSession?: string;
+  visibleSessionId?: string;
+}): { resumeSession?: string; resumeVisibleSessionId?: string } {
+  if (input.attached) return {};
+  const session = input.resolvedSession ?? input.resumeAgentSession;
+  return {
+    ...(session ? { resumeSession: session } : {}),
+    ...(input.visibleSessionId ? { resumeVisibleSessionId: input.visibleSessionId } : {}),
+  };
+}
+
+/**
+ * ` (abc1234)` for a build that recorded its commit, or `''`.
+ *
+ * Read at runtime from `dist/build-info.json` (written by `scripts/build-info.mjs`) rather than
+ * compiled in, so the value travels with the shipped artefact and never goes stale against it.
+ */
+function buildStamp(): string {
+  try {
+    const raw = readFileSync(new URL('./build-info.json', import.meta.url), 'utf8');
+    const info = JSON.parse(raw) as { commit?: unknown; dirty?: unknown };
+    if (typeof info.commit !== 'string' || info.commit.length === 0) return '';
+    return ` (${info.commit}${info.dirty === true ? '+dirty' : ''})`;
+  } catch {
+    return '';
+  }
+}
+
 export function parseArgs(argv: readonly string[]): ParsedArgs {
   let port = 0;
   let host = '127.0.0.1';
@@ -260,6 +431,36 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let portSpecified = false;
   /** `--bridge-host` was given (it is only meaningful with a server). */
   let hostSpecified = false;
+  /** `--web-proxy <url>`: serve the opencode web UI from this bridge, borrowed from that server. */
+  let webProxy: string | undefined;
+  /** `--web-password <pass>` (or OPENCODE_WEB_PASSWORD): what that page must present. */
+  let webPassword: string | undefined;
+  /** `--agent-name`: the identity a daemon answers to, and what a client attaches by. */
+  let agentName: string | undefined;
+  /** `--no-service`: this process is deliberately alone, not owned by the background service. */
+  let noService = false;
+  /** `--stdin-lease`: the service holds our stdin open; EOF on it means it is gone. */
+  let stdinLease = false;
+  /** `serve --service`: the background service, not a foreground bridge. */
+  let serviceMode = false;
+  /** `pair --url <base>`. */
+  let pairUrl: string | undefined;
+  /** `pair --remote`: print the tunnel address instead of the local one (`service set remote true`). */
+  let pairRemote = false;
+  /** `--server <url>`: attach the TUI to a bridge that is already running. */
+  let serverUrl: string | undefined;
+  /** `serve`: the foreground bridge, spelled the way opencode spells it. */
+  let serveCommand = false;
+  /** `serve --cors <origin>`: repeatable, and an empty list means the permissive default. */
+  const corsOrigins: string[] = [];
+  /** `--standalone`: a private bridge that dies with this process, not the service's. */
+  let standalone = false;
+  /** `--service-port`: where the service itself listens. */
+  let servicePort: number | undefined;
+  /** `--opencode-bin`: the binary the web-UI helper is started from. */
+  let opencodeBin: string | undefined;
+  /** `--resume-agent-session`: the agent's own id, from the service. */
+  let resumeAgentSession: string | undefined;
   // The bridge's workspace: the FIRST bare positional (opencode's own
   // `opencode [flags] [<directory>]` spelling), defaulting to the cwd.
   let directory: string | undefined;
@@ -291,13 +492,17 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
-  let bridgeCommand: 'sessions' | 'upgrade' | undefined;
+  let bridgeCommand: 'sessions' | 'upgrade' | 'service' | 'pair' | undefined;
+  /** The next bare word after `service` is its subcommand. */
+  /** `session` was typed, so its next word (`list`) belongs to it. */
+  let sawSessionWord = false;
+  /** `service start|stop|status`. */
+  let serviceAction: 'start' | 'stop' | 'status' | 'restart' | undefined;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
   let sessionsLimit = DEFAULT_PAGE;
   let sessionsOffset = 0;
   let sessionsDirectory: string | undefined;
-  let sessionsAgent: string | undefined;
   /** Explicit table width; `stdout.columns` is undefined when piped. */
   let sessionsWidth: number | undefined;
   /**
@@ -338,14 +543,30 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // IS the server — silently ignoring them is how a flag the user typed stops mattering.
     // The value is consumed first: without that, `--server <url>` left the URL to be
     // claimed as the workspace directory (measured: `chdir '/repo' -> 'http://example.com'`).
+    // ★ Accepted now, and it means what it means in opencode: the bridge is somewhere else, start
+    // the TUI against it. It was refused while this tool WAS the server for every client; with
+    // daemons that is no longer true, and refusing the flag would be refusing its own design.
     if (arg === '--server' || arg.startsWith('--server=')) {
-      if (arg === '--server') index += 1;
-      replacedFlags.push('--server');
+      const serverValue = arg === '--server' ? String(argv[++index] ?? '') : arg.slice('--server='.length);
+      // ★ Same rule as opencode v2.4.6: a bare host is accepted, and loopback gets http:// while
+      // anything else gets https:// — the guess goes towards TLS because the service password
+      // travels in this URL.
+      try {
+        serverUrl = inferServerUrl(serverValue);
+      } catch (error) {
+        throw new Error(`--server ${serverValue}: ${(error as Error).message}`);
+      }
       lastWasForwardedFlag = false;
       continue;
     }
+    // ★ `--standalone`: the bridge is this process's child and dies with it.
+    //
+    // opencode's shape (`standalone.ts`): spawn the server with `stdin: "pipe"`, treat EOF on that
+    // pipe as the end of the ownership lease, and never touch `service.json`. So a machine can run
+    // any number of standalone bridges without disturbing the shared one — and `opencode` /
+    // `oc-acp-client` with no arguments still find the same server they did before.
     if (arg === '--standalone') {
-      replacedFlags.push('--standalone');
+      standalone = true;
       lastWasForwardedFlag = false;
       continue;
     }
@@ -357,6 +578,30 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       if (arg === '--completions') index += 1;
       cliOnlyFlags.push(arg.split('=')[0]!);
       lastWasForwardedFlag = false;
+      continue;
+    }
+    // ★ The action word after `service`. It has to be claimed HERE, beside `upgrade`'s version and
+    // `stop`'s pid, because `!sawFirstBare` already consumed the command name — a second bare word
+    // never reaches that branch and fell through to the directory rule instead. Measured: every
+    // `service <action>` answered "service needs an action".
+    // ★ `session list`. Claimed here, beside `service`'s action, because `!sawFirstBare` has
+    // already consumed the command name — a second bare word never reaches that branch.
+    if (bridgeCommand === 'sessions') {
+      if (arg === 'list') {
+        sawSessionWord = false;
+        continue;
+      }
+      if (arg.startsWith('--')) {
+        // flags fall through to the sessions handlers below
+      } else if (sawSessionWord) {
+        throw new Error(
+          `session ${arg}: only \`session list\` is implemented here ` +
+            `(opencode's session delete/export/import manage ITS store, not this bridge's)`,
+        );
+      }
+    }
+    if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
+      serviceAction = arg;
       continue;
     }
     if (!arg.startsWith('-') && arg !== '' && !lastWasForwardedFlag) {
@@ -374,12 +619,72 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       // corrupt. Everything before `--` forwards untouched.
       if (!sawFirstBare) {
         sawFirstBare = true;
-        // `sessions` and `ls` are ours too: opencode has both words (`opencode session`),
-        // so `ls` only claims the slot when nothing has been parsed as native — the
-        // `OPENCODE_SUBCOMMANDS` check below still wins for the bare `opencode` words.
-        if (arg === 'sessions' || (arg === 'ls' && !nativeCommand)) {
+        // ★ `ps` and `stop` are GONE. With the service hosting every bridge, it IS the
+        // agent list, so `service status` answers what `ps` did and `service stop` does what `stop
+        // --all` did. Neither word exists in opencode, and keeping a second name for a job that
+        // already has one is how a command surface doubles in size for nothing.
+        //
+        // Refused by name rather than forwarded: opencode has no `ps`, and a passthrough would
+        // answer about its own server — a different product, silently.
+        if (arg === 'sessions' || arg === 'ls') {
+        throw new Error(
+          `\`${arg}\` is gone: it is \`oc-acp-client session list\`, the spelling opencode uses`,
+        );
+      }
+      // ★ `ps` / `daemons` were RELEASED (v0.1.0 through v0.3.0), so they are refused by name with
+      //   the replacement: someone has them in their fingers or in a script.
+      //
+      //   `stop` is NOT in this list, and the reason is worth writing down: it existed only between
+      //   the commit that added it and the commit that removed it, both inside v0.3.1's history, so
+      //   NO RELEASE EVER HAD IT. A message telling a user "`stop` is gone, try `service stop`"
+      //   invents a migration that nobody has to make, and teaches a command that never shipped.
+      if (arg === 'ps' || arg === 'daemons') {
+          throw new Error(
+            `\`${arg}\` is gone: \`oc-acp-client service status\` lists the agents the background ` +
+              `service is running, and \`oc-acp-client service stop\` stops it (with every daemon it owns)`,
+          );
+        }
+        // ★ `serve` is the name this behaviour has in opencode ("Start the v2 API and web server"),
+        // and the flag it used to be spelled with — `--bridge-port` — keeps working as an alias with
+        // a warning. Renaming outright would break every script and systemd unit that pins a port;
+        // keeping both silently would leave two names for one thing in the docs forever.
+        // ★ `serve` is the only spelling. opencode has no `daemon` and no `supervisor`, and neither
+        // do we: the service builds each `BridgeServer` in its own process, so there is nothing for
+        // a per-agent child command to do.
+        if (arg === 'serve') {
+          serveCommand = true;
+          // ★ This IS the first bare word, and saying so is what lets the directory argument
+          // through: without it the next bare word re-entered this branch and was forwarded as an
+          // opencode argument, so `serve /work -- agent` built a bridge for the PROCESS'S cwd.
+          // Measured on all three platforms — every web/e2e run was serving the wrong directory.
+          sawFirstBare = true;
+          lastWasForwardedFlag = false;
+          continue;
+        }
+        // ★ `service` and `pair` are opencode's words for "manage the background server" and
+        // "print a link to it". Both now mean the same here, over the service.
+        if (arg === 'service') {
+          bridgeCommand = 'service';
+          lastWasForwardedFlag = false;
+          continue;
+        }
+        if (arg === 'pair') {
+          bridgeCommand = 'pair';
+          lastWasForwardedFlag = false;
+          continue;
+        }
+        // ★ `session list` — opencode's spelling, and the rule for everything here: what we
+        // implement must look like what opencode implements. `sessions` and `ls` remain as
+        // aliases so existing muscle memory and scripts keep working; the documented form is
+        // opencode's.
+        // ★ Only opencode's spelling. `sessions` and `ls` were our aliases; with compatibility off
+        // the table there is one name for this, and it is the one opencode uses.
+        if (arg === 'session') {
           bridgeCommand = 'sessions';
           lastWasForwardedFlag = false;
+          // `session` takes `list` as its subcommand; its absence is handled where the command
+          // runs (a bare `session` means `session list`, which is the only verb we have).
+          sawSessionWord = true;
           continue;
         }
         // Our own updater. It was a passthrough once, which meant `oc-acp-client upgrade`
@@ -430,18 +735,130 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     // Bridge-only concerns, named so they cannot be confused with opencode's.
-    if (arg === '--bridge-port' || arg.startsWith('--bridge-port=')) {
-      port = arg === '--bridge-port' ? Number(argv[++index]) : Number(arg.slice('--bridge-port='.length));
+    // ★ `serve` takes opencode's three flags, spelled the same way. `--port` is NOT a passthrough
+    // on `serve` — opencode's own top level has no `--port`, so the brief is unambiguous once the
+    // word `serve` has been seen; the top-level passthrough rule still applies everywhere else.
+    if (serveCommand && (arg === '--port' || arg.startsWith('--port='))) {
+      port = arg === '--port' ? Number(argv[++index]) : Number(arg.slice('--port='.length));
       portSpecified = true;
+      // ★ Cleared, because this flag is OURS now. The marker means "the previous word was a flag
+      // opencode owns, so the next bare word is its VALUE — never a directory"; leaving it set made
+      // `serve --port 8080 /work -- agent` drop `/work` and serve the process's own cwd. Measured:
+      // every e2e run was pointing at the wrong directory while all the HTTP checks still passed.
+      lastWasForwardedFlag = false;
       continue;
     }
-    if (arg === '--bridge-host' || arg.startsWith('--bridge-host=')) {
-      host = arg === '--bridge-host' ? String(argv[++index]) : arg.slice('--bridge-host='.length);
+    // ★ `--cors`, spelled and repeated as opencode spells it: "Additional allowed CORS origin
+    // (repeat for multiple origins)". The default stays `*` because the desktop's renderer is
+    // `oc://renderer` — a real cross-origin page — and the bridge is loopback-only unless somebody
+    // widens it. Passing the flag narrows the answer instead of widening it, which is what makes it
+    // worth having: an operator who exposed the bridge can say who may talk to it.
+    if (serveCommand && (arg === '--cors' || arg.startsWith('--cors='))) {
+      corsOrigins.push(arg === '--cors' ? String(argv[++index]) : arg.slice('--cors='.length));
+      lastWasForwardedFlag = false;
+      continue;
+    }
+    // ★ `serve --directory D` is the workspace, the same value opencode's own `--directory` names.
+    // Without this the argument reached only the TUI (which `serve` does not start) and the bridge
+    // quietly served its own cwd — the same shape of failure as the lost positional directory.
+    if (serveCommand && (arg === '--directory' || arg.startsWith('--directory='))) {
+      directory = arg === '--directory' ? String(argv[++index]) : arg.slice('--directory='.length);
+      lastWasForwardedFlag = false;
+      continue;
+    }
+    if (serveCommand && (arg === '--hostname' || arg.startsWith('--hostname='))) {
+      host = arg === '--hostname' ? String(argv[++index]) : arg.slice('--hostname='.length);
       hostSpecified = true;
+      lastWasForwardedFlag = false;
       continue;
     }
-    if (arg === '--bridge-log' || arg.startsWith('--bridge-log=')) {
-      logPath = arg === '--bridge-log' ? String(argv[++index]) : arg.slice('--bridge-log='.length);
+    if (arg === '--agent-name' || arg.startsWith('--agent-name=')) {
+      agentName = arg === '--agent-name' ? String(argv[++index]) : arg.slice('--agent-name='.length);
+      continue;
+    }
+    if (arg === '--no-service') {
+      noService = true;
+      continue;
+    }
+    if (arg === '--stdin-lease') {
+      stdinLease = true;
+      continue;
+    }
+    // ★ `serve --service` — opencode's own spelling: its service command is built as
+    //   `[...selfCommand(), "serve", "--service"]` (`packages/cli/src/services/service-config.ts`).
+    // ★ opencode's `pair` flags. `--url` and `--remote` are both honoured: `--url` builds the links
+    //   against an address you reach, and `--remote` prints the tunnel address the service derived
+    //   (`service set remote true`, `src/remote.ts` via `@opentunnel/client`). `--yes`/`-y` are
+    //   refused BY NAME — they answer a confirmation prompt this CLI does not have, and a flag that
+    //   silently does nothing is worse than one that says it cannot.
+    //
+    //   ★ This used to consume `--remote` into a dead flag and then reach a refusal that repeated
+    //   `--remote` too: the branch below returned early, so the sentence was unreachable, and a
+    //   later "cleanup" that deleted the setter turned a documented feature into a refusal. The
+    //   register in docs/UPSTREAM-DELTAS.md is the authority: `--remote` is added, `--yes` is not.
+    if (bridgeCommand === 'pair' && arg === '--remote') {
+      pairRemote = true;
+      continue;
+    }
+    if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
+      const urlValue = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
+      // Mirrors opencode's `--url` rule: a printed link must not carry credentials, a query or a
+      // fragment (the browser would drop the last two), and trailing slashes are noise.
+      try {
+        pairUrl = parseServerUrl(urlValue);
+      } catch (error) {
+        throw new Error(`--url ${urlValue}: ${(error as Error).message}`);
+      }
+      continue;
+    }
+    if (bridgeCommand === 'pair' && (arg === '--yes' || arg === '-y')) {
+      throw new Error(
+        `\`${arg}\` is not supported: it exposes the service through a tunnel provider, and this ` +
+          `tool has none. Pass \`--url <base>\` to build the links against an address you already ` +
+          `reach (a proxy, a tunnel you run yourself).`,
+      );
+    }
+    // ★ opencode's `serve --stdio` speaks the API over the process's own stdio instead of a port.
+    //   This bridge IS the HTTP surface the TUI talks to; a stdio transport would be a second one,
+    //   and nothing here implements it. Refused by name so a script gets a sentence, not silence.
+    if (arg === '--stdio') {
+      throw new Error(
+        '`--stdio` is not supported: this bridge serves the opencode v2 API over HTTP only. ' +
+          'Drop it and use `--port` / `--hostname`.',
+      );
+    }
+    if (arg === '--service') {
+      serviceMode = true;
+      continue;
+    }
+    if (arg === '--service-port' || arg.startsWith('--service-port=')) {
+      servicePort = Number(
+        arg === '--service-port' ? argv[++index] : arg.slice('--service-port='.length),
+      );
+      continue;
+    }
+    if (arg === '--resume-agent-session' || arg.startsWith('--resume-agent-session=')) {
+      resumeAgentSession =
+        arg === '--resume-agent-session' ? String(argv[++index]) : arg.slice('--resume-agent-session='.length);
+      continue;
+    }
+    if (arg === '--opencode-bin' || arg.startsWith('--opencode-bin=')) {
+      opencodeBin = arg === '--opencode-bin' ? String(argv[++index]) : arg.slice('--opencode-bin='.length);
+      continue;
+    }
+    // ★ `--web-proxy` / `--web-password` are INTERNAL now, not flags a user types.
+    //
+    // opencode's `serve` sits at the address its own page is served from; this bridge does not own
+    // that page, so it borrows one from an `opencode serve` the SERVICE starts. The address and the
+    // password are therefore the service's to supply, not the user's — asking for them was asking
+    // a user to know our plumbing, and it put two flags in the help that opencode does not have.
+    // They stay readable on argv because the service passes them to the bridges it spawns.
+    if (arg === '--web-proxy' || arg.startsWith('--web-proxy=')) {
+      webProxy = arg === '--web-proxy' ? String(argv[++index]) : arg.slice('--web-proxy='.length);
+      continue;
+    }
+    if (arg === '--web-password' || arg.startsWith('--web-password=')) {
+      webPassword = arg === '--web-password' ? String(argv[++index]) : arg.slice('--web-password='.length);
       continue;
     }
     if (bridgeCommand === 'upgrade') {
@@ -458,8 +875,17 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       else if (arg.startsWith('--offset=')) sessionsOffset = Math.max(0, Number(arg.slice('--offset='.length)) || 0);
       else if (arg === '--directory' || arg === '-C') sessionsDirectory = String(argv[++index] ?? '');
       else if (arg.startsWith('--directory=')) sessionsDirectory = arg.slice('--directory='.length);
-      else if (arg === '--agent' || arg === '-A') sessionsAgent = String(argv[++index] ?? '');
-      else if (arg.startsWith('--agent=')) sessionsAgent = arg.slice('--agent='.length);
+      // ★ Removed on purpose, and refused LOUDLY rather than ignored. It used to accept a
+      // fragment (`--agent kimi` matching `kimi acp`), which was ambiguous; every filter that
+      // names an agent now takes `-- <agent>` and compares exactly. Swallowing the flag would
+      // turn "my filter stopped working" into "this command lists too much".
+      else if (arg === '--agent' || arg === '-A' || arg.startsWith('--agent=')) {
+        throw new Error(
+          '--agent is gone: name the agent after `--`, exactly as you launch it ' +
+            "(e.g. `oc-acp-client sessions -- kimi acp`). For a partial match, pipe through grep: " +
+            '`oc-acp-client sessions | grep kimi`',
+        );
+      }
       else if (arg === '--width') sessionsWidth = Number(argv[++index]) || undefined;
       else if (arg.startsWith('--width=')) sessionsWidth = Number(arg.slice('--width='.length)) || undefined;
       else if (arg === '--next') sessionsOffset = -1;
@@ -468,9 +894,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
       continue;
     }
-    if (arg === '--no-tui') {
-      launch = false;
-      continue;
+    // ★ Removed, and refused by name. Falling through would hand them to opencode, which would
+    // answer about ITS port — a different product answering a question nobody asked.
+    if (
+      arg === '--bridge-port' || arg.startsWith('--bridge-port=') ||
+      arg === '--bridge-host' || arg.startsWith('--bridge-host=') ||
+      arg === '--bridge-log' || arg.startsWith('--bridge-log=') ||
+      arg === '--no-tui'
+    ) {
+      throw new Error(
+        `\`${arg.split('=')[0]}\` is gone: \`serve\` replaced it ` +
+          `(\`serve --port N --hostname H <dir> -- <agent>\` and it prints the ready line itself)`,
+      );
     }
     if (arg === '--help' || arg === '-h') {
       printHelp();
@@ -481,7 +916,10 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // state its own version. The number is this package's; the opencode binary it pairs
     // with is a separate question and deliberately not mixed in here.
     if (arg === '--version' || arg === '-v') {
-      process.stdout.write(`${PACKAGE_NAME} ${PACKAGE_VERSION}\n`);
+      // ★ The commit too, when `dist/build-info.json` is beside us. Two builds of the same
+      // version are otherwise indistinguishable, and that ambiguity once sent a session-recovery
+      // investigation after a version skew nobody could see.
+      process.stdout.write(`${PACKAGE_NAME} ${PACKAGE_VERSION}${buildStamp()}\n`);
       process.exit(0);
     }
     // Anything else is opencode's: TUI flags (`--auto`, `--prompt …`,
@@ -494,6 +932,25 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // ★ Specifying a port means "serve, do not start the TUI" (the other-v2
   // client use case). A host alone is not a server request: it only has meaning
   // with a port (or an explicit --no-tui for the random-port server).
+  if (standalone && serverUrl) {
+    // opencode refuses this pair in as many words: one says "use mine", the other "use that one".
+    throw new Error('--server and --standalone cannot be combined');
+  }
+  // ★ `serve --service` is NOT a foreground bridge: it is the background service, which has no
+  //   agent of its own (it hosts one bridge per agent). Everything below about "be the server, serve
+  //   the page, name a port" belongs to the foreground case, and applying it here made the command
+  //   fall through to "serve needs an agent" and print the help page.
+  if (serveCommand && !serviceMode) {
+    // `serve` means "be the server"; it does not require a pinned port (a free one is fine, and the
+    // ready line names it).
+    portSpecified = true;
+    // ★ And it serves the page, exactly as `opencode serve` does. The page's bytes come from an
+    //   `opencode serve` the SERVICE owns — started on first use, one per machine, shared by every
+    //   bridge — so neither the address nor the password is the user's to supply. A generated
+    //   password lands in `service.json` beside opencode's own `password` field; loopback callers
+    //   never present it, which is the same rule a real `opencode serve` follows.
+    webPassword ??= process.env['OPENCODE_WEB_PASSWORD'] ?? randomBytes(16).toString('hex');
+  }
   if (portSpecified) launch = false;
   if (hostSpecified && !portSpecified && launch) {
     throw new Error(
@@ -509,6 +966,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // One client = one agent: a resumed session (or -c) carries its agent in the map,
   // so an agent command alongside it is either redundant or the old ambiguity —
   // refuse it. `--` is for STARTING a new session only.
+  // ★ `--standalone` needs an agent, but a RESUMED session already names one: the map stores the
+  // command that created it (`agent: {command, args}`), and that is exactly what the private bridge
+  // reattaches. Refusing here made `--standalone -s <id>` impossible — which is the form every
+  // epilogue case uses, so `scripts/e2e-epilogue.sh` launched a client that exited on its first
+  // line (0-byte log, `Pane is dead (status 1)`).
+  //
+  // So the requirement is "an agent is known", not "an agent was typed": the resume path resolves
+  // it from the map, and only a bare `--standalone` with neither shapes an error — refused below,
+  // where the agent command is finally resolved, because only there can the map be consulted.
+  if (standalone && !agentCommand && session === undefined && !continueSession) {
+    throw new Error('--standalone needs an agent: the private bridge must know whom to drive');
+  }
   if ((session || continueSession) && agentCommand) {
     throw new Error(
       'do not pass an agent command with -s/-c: the session (or -c\'s newest session) ' +
@@ -545,9 +1014,28 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // A native subcommand IS opencode: no agent, no bridge, no `--`. The only
   // syntactic difference from the bridge usage, so the check must not demand
   // what that mode never has.
-  if (!agentCommand && !nativeCommand && !bridgeCommand && !session && !continueSession) {
+  // `--server <url>` names the bridge, so there is no agent to name — the same reason `-s` / `-c`
+  // are exempt.
+  if (
+    !agentCommand &&
+    !nativeCommand &&
+    !bridgeCommand &&
+    !session &&
+    !continueSession &&
+    !serverUrl &&
+    // `serve --service` hosts every agent's bridge itself; it is not one agent's launch.
+    !serviceMode
+  ) {
     printHelp();
     throw new Error('missing agent command (put it after --)');
+  }
+  // ★ `service` is the one subcommand whose meaning is entirely its action, so an absent or
+  // mistyped one is refused HERE — before any process, port or state file is touched. It used to be
+  // accepted (and `service bogus` was even claimed as a directory), with the failure surfacing later
+  // inside `runServiceCommand`; a parser that accepts a word it cannot honour is the same defect
+  // class as `pair --remote`: the user reads success until something else breaks.
+  if (bridgeCommand === 'service' && !serviceAction) {
+    throw new Error('`service` needs an action: start, stop, restart, status');
   }
   return {
     port,
@@ -560,7 +1048,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     sessionsLimit,
     sessionsOffset,
     ...(sessionsDirectory ? { sessionsDirectory } : {}),
-    ...(sessionsAgent ? { sessionsAgent } : {}),
     sessionsUnknown,
     ...(refusedWord ? { refusedWord } : {}),
     replacedFlags,
@@ -569,6 +1056,22 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(upgradeTarget ? { upgradeTarget } : {}),
     unknownUpgrade,
     ...(sessionsWidth ? { sessionsWidth } : {}),
+    webProxy,
+    webPassword,
+    agentName,
+    noService,
+    stdinLease,
+    serviceMode,
+    pairUrl,
+    pairRemote,
+    serverUrl,
+    serveCommand,
+    standalone,
+    corsOrigins,
+    serviceAction,
+    servicePort,
+    opencodeBin,
+    resumeAgentSession,
     agentCommand,
     agentArgs,
     launch,
@@ -577,6 +1080,64 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     session,
     continueSession,
   };
+}
+
+/**
+ * The `--server` rule, mirrored from opencode v2.4.6 (`inferServerURL`, `packages/cli/src/services/
+ * service-urls.ts`): a bare host is accepted and its scheme is inferred — `http://` for loopback
+ * (a local server rarely has TLS), `https://` for anything else. Guessing `http://` for a remote
+ * host would send the service password in cleartext, which is why the guess goes the other way.
+ * An explicit scheme is kept as typed, but only http(s) is accepted.
+ *
+ * The message is upstream's own sentence, so a user who typed it into `opencode` reads the same
+ * answer here.
+ */
+export function inferServerUrl(value: string): string {
+  const invalid = new Error('Expected an http(s) server URL or a host such as example.com');
+  if (value.includes('://')) {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(value);
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) throw invalid;
+    // ★ Kept as typed: upstream returns the value unchanged on this branch (the trailing-slash
+    // normalisation belongs to `parseServerURL`, used by `--url`), and the TUI tolerates either.
+    return value;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${value}`);
+  } catch {
+    throw invalid;
+  }
+  return `${isLoopbackHost(parsed.hostname) ? 'http' : 'https'}://${value}`;
+}
+
+/**
+ * The `--url` rule, mirrored from the same file (`parseServerURL`): a full http(s) URL only, with
+ * no credentials, query or fragment, and trailing slashes removed. Used by `pair --url`, which puts
+ * this address in front of a link a user will click — a fragment or query there would be silently
+ * dropped by the browser, and credentials do not belong in a printed link.
+ */
+export function parseServerUrl(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error('Expected an HTTP(S) server URL without credentials, query parameters, or a fragment');
+  }
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new Error('Expected an HTTP(S) server URL without credentials, query parameters, or a fragment');
+  }
+  return parsed.href.replace(/\/+$/, '');
 }
 
 /**
@@ -695,7 +1256,14 @@ export function printHelp(): void {
       const description = match?.[2];
       if (!name || !description) continue;
       // A flag this tool takes over never reaches the TUI, so it does not belong in the list.
-      if (/^--(server|standalone|session|continue|help|version|wizard|completions)\b/.test(name)) continue;
+      // ★ `--auto` and `--prompt` are listed in OUR section now: they are ours as much as
+      // opencode's — they change how this tool behaves — so repeating them below would say the
+      // opposite of what the two sections mean.
+      if (
+        /^--(server|standalone|session|continue|help|version|wizard|completions|auto|prompt)\b/.test(name)
+      ) {
+        continue;
+      }
       rows.push([name, description]);
     }
     forwarded = rows;
@@ -714,7 +1282,9 @@ export function printHelp(): void {
       H('USAGE'),
       '  oc-acp-client [flags] [<directory>] -- <agent command> [args…]',
       '  oc-acp-client -s <session> | -c [flags]',
-      '  oc-acp-client sessions | ps | upgrade | --help | --version',
+      // ★ No `ps`: it existed in v0.1–v0.3 and is refused by name now. Help must not advertise a
+      //   command that answers with an error — the subcommand list below is the authority.
+      '  oc-acp-client session | upgrade | --help | --version',
       '',
       H('FLAGS'),
       ...helpRows(paint, [
@@ -732,10 +1302,10 @@ export function printHelp(): void {
         // injected into the child we spawn, and no other client can be given them — so its
         // tabs are not isolated per agent while ours are. Until that is solved, pointing
         // users at it would be advertising a trap.
-        ['--bridge-port <n>', 'Pin the port instead of choosing a free one; no TUI'],
-        ['--bridge-host <a>', 'Listen address (default 127.0.0.1; 0.0.0.0 accepts other machines, and the bridge has no auth)'],
-        ['--bridge-log <p>', 'Bridge log path (default: stderr, or a file under TMPDIR once the TUI starts)'],
-        ['--no-tui', 'Serve HTTP/SSE only; prints a ready line carrying the chosen port, for a script to read'],
+        ['--server <url>', 'Attach the TUI to a bridge that is already running (probes it first)'],
+        ['--standalone', 'Run with a private bridge in this process, instead of the background service'],
+        ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
+        ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
         ['--version, -v', "Show this package's version"],
       ]),
       '',
@@ -749,15 +1319,19 @@ export function printHelp(): void {
         // history (finished conversations included), `ps` is the live process table. One
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
-        ['sessions', 'History: conversations this tool remembers, newest first'],
+        ['session list', 'History: conversations this tool remembers, newest first'],
+        ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
+        ['service <a>', 'start | restart | stop | status the background server'],
+        ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
+        ['pair', 'Print the service password and a tokenised link for each running agent'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
       H('ENVIRONMENT'),
       ...helpRows(paint, environmentRows()),
       '',
-      'The ready line (one JSON object on stdout) is printed when stdout is not a',
-      'terminal — scripts read the port from it — and always with --no-tui.',
+      'The ready line (one JSON object on stdout) is what `serve` names its port with,',
+      'and is printed whenever stdout is not a terminal.',
       '',
     ].join('\n'),
   );
@@ -1060,7 +1634,11 @@ export function isolatedTuiRoots(binding?: {
   // restore an opencode tab, and the model picker then answered with the wrong
   // agent's catalog (reported 2026-10-19). Separate roots make that impossible:
   // each agent's TUI only ever sees the tabs it created.
-  const base = join(homedir(), '.opencode-acp-client', 'opencode');
+  // ★ The state DIRECTORY can be relocated (`OPENCODE_ACP_CLIENT_STATE`, which every test and gate
+  // uses), so the per-agent roots must follow it: they were hardcoded to `~`, so a gate that
+  // redirected the state dir still wrote each TUI's tabs into the owner's home (measured: the
+  // v2.4.4 gate wrote a tab for its fake agent into `~/.opencode-acp-client/opencode/`).
+  const base = join(serviceDir(), 'opencode');
   const root = binding ? join(base, agentStateSlug(binding.command, binding.args)) : base;
   const env: Record<string, string> = {
     XDG_STATE_HOME: join(root, 'state'),
@@ -1345,7 +1923,10 @@ function productVersion(): string {
 }
 
 /**
- * `oc-acp-client ps` — every bridge this tool recorded, newest first.
+ * Every bridge this tool recorded, newest first — the data `service status` reads.
+ *
+ * (The `ps` command that used to print it was removed with the resident-bridge work; the reader
+ * stayed because `service status` and `pair` both use it.)
  *
  * Stale entries (a pid that no longer exists) are exactly the cleanup signal:
  * a bridge that exits cleanly removes its own record, so a leftover means
@@ -1376,7 +1957,9 @@ function runSessionsCommand(args: ParsedArgs): void {
   const map = new SessionMap(() => {});
   const filter: SessionListOptions = {
     ...(args.sessionsDirectory ? { directory: args.sessionsDirectory } : {}),
-    ...(args.sessionsAgent ? { agent: args.sessionsAgent } : {}),
+    // ★ `sessions -- <agent>` is the one spelling every command uses now. The agent is compared
+    // exactly against what the session map recorded for the session that created it.
+    ...(args.agentCommand ? { agent: [args.agentCommand, ...(args.agentArgs ?? [])].join(' ') } : {}),
   };
   const total = countSessions(map, filter);
   const limit = args.sessionsLimit === 0 ? Math.max(total, 1) : args.sessionsLimit;
@@ -1444,6 +2027,426 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
   process.exitCode = await runUpgrade(plan, (line) => process.stdout.write(`${line}\n`));
 }
 
+/**
+ * `oc-acp-client serve --service`
+ *
+ * The parent of every daemon and the web-UI helper on this machine. It is started detached by
+ * whichever command needs an agent first, and it is the only process that knows what it started —
+ * so stopping it stops everything, and a SIGKILL on it cannot orphan an agent.
+ *
+ * ★ It is not a router: each daemon keeps its own port. A desktop or a browser points at a URL and
+ * gets exactly one agent, which is the shape users already had.
+ */
+/**
+ * `oc-acp-client service start|stop|status`
+ *
+ * opencode's word for managing its background server, and the same three answers here — over the
+ * service, which is what owns the daemons.
+ *
+ * ★ `status` is the one that earns its keep: with several agents it is the only place a person can
+ * see WHICH agents are being served and on what port, without reading `ps` output.
+ */
+async function runServiceCommand(args: ParsedArgs): Promise<void> {
+  const { findService } = await import('./service.js');
+  const { ensureService, stopService } = await import('./service-server.js');
+  const action = args.serviceAction;
+  if (!action) {
+    throw new Error('service needs an action: start, stop, or status');
+  }
+  // ★★ The output contract is opencode's, and it is deliberately small:
+  //
+  //     service start   -> the URL, one line
+  //     service status  -> the URL, one line; `stopped` when nothing runs
+  //     service stop    -> nothing
+  //
+  // Measured against the real binary: `opencode service status` prints `http://127.0.0.1:49374` or
+  // the single word `stopped`, `start` prints the URL, and `stop` prints nothing at all. Nobody
+  // parsing that output has to know what our internals are called, because it never says the words.
+  //
+  // ★ The one addition is the agent list under `status`, and it is not decoration: OUR service
+  // serves several agents on several ports, so "which agents, where" is a question opencode's
+  // single background server never has to answer. Without this list the only ways to find out are
+  // `pair` (which hands out a password and tokens to answer a question nobody asked it) or reading
+  // `service.json` by hand — and `ps` shows one pid for every agent, so the process table cannot
+  // tell them apart either. It sits BELOW the first line so `service status | head -1` still
+  // behaves exactly like opencode's.
+  if (action === 'restart') {
+    // opencode has `service restart`; stop-then-start is exactly what it does, and doing it here
+    // rather than as two commands keeps the window where neither is running as short as the stop.
+    //
+    // ★ But the new service starts with NO agents, and nothing asks it for them: a TUI already on
+    // screen keeps retrying its old bridge URL (`reconnectDelay = 1 s`, and it cannot be told a new
+    // address — the TUI is another process, so the `reconnect` callback opencode injects into its own
+    // in-process client is not available to us). Without this, every open TUI stayed in
+    // "reconnecting" forever. So the agents that were running are re-requested here, and
+    // `#ensureAgent`'s `reusablePort()` binds them back to the SAME ports — the waiting TUIs then
+    // reconnect on their own, about a second later. An in-flight turn is still lost (the agent
+    // process is disposed); no restart can avoid that.
+    const restore = agentsToRestore(readSupervisedEndpoints());
+    // ★ The shutdown deletes each agent's record, and that file is where `reusablePort()` reads the
+    // port to bind again. Save the raw records BEFORE the stop and write them back after it, or the
+    // bridge comes up on a fresh port and the waiting TUIs (which only know the old one) never
+    // reconnect — measured: restored on 52867 while the clients retried 52791.
+    const savedRecords = snapshotAgentRecords();
+    const running = findService();
+    if (running) await stopService(running.record, 'service restart');
+    const record = await ensureService({
+      version: PACKAGE_VERSION,
+      onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
+      ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+    });
+    process.stdout.write(`${record.url}\n`);
+    restoreAgentRecords(savedRecords);
+    if (restore.length > 0) {
+      const { requestAgent } = await import('./service.js');
+      for (const agent of restore) {
+        try {
+          const endpoint = await requestAgent(record, {
+            command: agent.command,
+            args: agent.args,
+            directory: agent.directory,
+            // The exact port the clients are still retrying — not "whatever the record says".
+            ...(agent.port !== undefined ? { port: agent.port } : {}),
+          });
+          process.stderr.write(
+            `  restored ${agent.agent} on http://${endpoint.host}:${endpoint.port}/ — clients already on screen reconnect by themselves\n`,
+          );
+        } catch (error) {
+          process.stderr.write(
+            `  could not restore ${agent.agent}: ${String(error)} (start it again with \`oc-acp-client -- <agent>\`)\n`,
+          );
+        }
+      }
+    }
+    return;
+  }
+  if (action === 'start') {
+    const record = await ensureService({
+      version: PACKAGE_VERSION,
+      onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
+      ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+    });
+    process.stdout.write(`${record.url}\n`);
+    return;
+  }
+  const running = findService();
+  if (action === 'stop') {
+    if (!running) return;
+    await stopService(running.record, 'service stop');
+    return;
+  }
+  // status
+  if (!running) {
+    // ★ Upstream prints `stopped` and exits **0** (`service/status.ts`: `found?.url ?? "stopped"`).
+    // Ours used to exit 1 like `systemctl is-active`, which is a different contract: a script that
+    // asks "what is the URL?" must not treat "stopped" as a command failure.
+    process.stdout.write('stopped\n');
+    return;
+  }
+  // ★ The first line is opencode's, byte for byte, and nothing is added to it: a script that runs
+  //   `service status | head -1` gets exactly what `opencode service status` prints. The pid belongs
+  //   to the SERVICE, not to any one agent — every line below would repeat the same number — so it
+  //   is not printed at all. `service stop` is how a person stops it; a pid is for `kill`, which is
+  //   not something this output should invite.
+  process.stdout.write(`${running.record.url}\n`);
+  for (const endpoint of readSupervisedEndpoints()) {
+    process.stdout.write(
+      // ★ The directory is the bridge's DEFAULT location (the first requester's), not a property of
+      // the agent: one bridge serves sessions from many directories, and those carry their own.
+      // Labelling it keeps `status` from reading as "this agent belongs to that directory".
+      `  ${endpoint.agent}  http://${endpoint.host}:${endpoint.port}  default dir:${endpoint.directory}\n`,
+    );
+    // ★ The public address goes BELOW the local one: `service status | head -1` keeps behaving
+    // exactly like opencode's, and the remote line only appears when remote access is on.
+    if (endpoint.remoteUrl) process.stdout.write(`    remote: ${endpoint.remoteUrl}\n`);
+  }
+  // ★ Then the one child that has no agent name: the shared web-UI helper.
+  //
+  // It is an `opencode serve` the service started to lend us the page's bytes. Nothing else can
+  // show it — `ps` lists it as a bare `opencode serve`, indistinguishable from one the user started
+  // themselves, and `pair` only prints agent bridges. A person asking "what is this service
+  // actually running" gets the whole answer here.
+  const helper = readHelperEndpoint();
+  if (helper) {
+    process.stdout.write(
+      `  web UI helper  http://${helper.host}:${helper.port}  ${helper.binary ?? 'opencode serve'}\n`,
+    );
+  }
+}
+
+/**
+ * The web-UI helper the service started, if it is still alive.
+ *
+ * Written by the service when it spawns the helper and removed when that child exits; a record
+ * whose pid is gone is stale (a crash, a `kill -9`) and is dropped here rather than printed.
+ */
+function readHelperEndpoint(): { host: string; port: number; binary?: string } | undefined {
+  const file = join(serviceDir(), 'helper.json');
+  try {
+    const record = JSON.parse(readFileSync(file, 'utf8')) as {
+      host?: string;
+      port?: number;
+      pid?: number;
+      binary?: string;
+    };
+    if (typeof record.port !== 'number' || record.port <= 0) return undefined;
+    if (typeof record.pid === 'number' && record.pid > 0 && !isAlive(record.pid)) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* nothing to clean */
+      }
+      return undefined;
+    }
+    return {
+      host: record.host ?? '127.0.0.1',
+      port: record.port,
+      ...(record.binary ? { binary: record.binary } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The bridges the running service holds, read from the endpoint files it writes.
+ *
+ * A dead pid is skipped: the file of a daemon that crashed outlives it (it is also the port memory
+ * the next start reuses), and a `status` that lists a process nobody can talk to is worse than one
+ * that lists nothing.
+ */
+/**
+ * The raw `agents/*.json` records, as text.
+ *
+ * Read before a restart and written back after it, so `reusablePort()` can bind each bridge to the
+ * port it had. The shutdown removes these files on purpose (they are its own trace), which is right
+ * for a stop and wrong for a restart whose whole point is that open clients keep working.
+ */
+function snapshotAgentRecords(): Array<{ file: string; body: string }> {
+  const directory = join(serviceDir(), 'agents');
+  if (!existsSync(directory)) return [];
+  const out: Array<{ file: string; body: string }> = [];
+  for (const name of readdirSync(directory)) {
+    if (!name.endsWith('.json')) continue;
+    const file = join(directory, name);
+    try {
+      out.push({ file, body: readFileSync(file, 'utf8') });
+    } catch {
+      /* a half-written record is not worth failing a restart for */
+    }
+  }
+  return out;
+}
+
+/** Put them back, but never overwrite a record the new service already wrote. */
+function restoreAgentRecords(saved: ReadonlyArray<{ file: string; body: string }>): void {
+  for (const { file, body } of saved) {
+    if (existsSync(file)) continue;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, body, { mode: 0o644 });
+    } catch {
+      /* the port is then simply chosen fresh; the client's own retry is the fallback */
+    }
+  }
+}
+
+function readSupervisedEndpoints(): Array<{
+  agent: string;
+  pid: number;
+  host: string;
+  port: number;
+  directory: string;
+  command?: string;
+  args?: string[];
+  typed?: string;
+  remoteUrl?: string;
+}> {
+  const directory = join(serviceDir(), 'agents');
+  if (!existsSync(directory)) return [];
+  const rows: Array<{
+    agent: string;
+    pid: number;
+    host: string;
+    port: number;
+    directory: string;
+    command?: string;
+    args?: string[];
+    remoteUrl?: string;
+  }> = [];
+  for (const name of readdirSync(directory)) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const record = JSON.parse(readFileSync(join(directory, name), 'utf8')) as {
+        agent?: string;
+        pid?: number;
+        host?: string;
+        port?: number;
+        directory?: string;
+        command?: string;
+        args?: string[];
+        typed?: string;
+        remoteUrl?: string;
+      };
+      if (!record.agent || typeof record.pid !== 'number' || !isAlive(record.pid)) continue;
+      rows.push({
+        agent: record.agent,
+        pid: record.pid,
+        host: record.host ?? '127.0.0.1',
+        ...(typeof record.command === 'string' ? { command: record.command } : {}),
+        ...(typeof record.typed === 'string' ? { typed: record.typed } : {}),
+        ...(Array.isArray(record.args) ? { args: record.args as string[] } : {}),
+        ...(record.remoteUrl ? { remoteUrl: record.remoteUrl } : {}),
+        port: record.port ?? 0,
+        directory: record.directory ?? '',
+      });
+    } catch {
+      /* a half-written record is not worth failing status for */
+    }
+  }
+  return rows;
+}
+
+/**
+ * `oc-acp-client pair [-- <agent>]`
+ *
+ * A link that signs a browser in without anyone typing a password — opencode's `pair` prints the
+ * same thing as a QR code. The token is the `?auth_token=` form the web UI and this bridge both
+ * accept, so the link works against either.
+ *
+ * ★ Printed to stdout and NOT to a log. It is a credential for anything that can reach the port.
+ */
+async function runPairCommand(args: ParsedArgs): Promise<void> {
+  const { findService } = await import('./service.js');
+  const running = findService();
+  if (!running) {
+    throw new Error('no service is running; start one with `oc-acp-client service start`');
+  }
+  const password = running.record.password;
+  if (!password) {
+    throw new Error('the running service has no web password; restart it to generate one');
+  }
+  const token = Buffer.from(`opencode:${password}`).toString('base64');
+  const wanted = args.agentCommand
+    ? [args.agentCommand, ...(args.agentArgs ?? [])].join(' ')
+    : undefined;
+  const agents = readSupervisedAgents();
+  const shown = wanted ? agents.filter((agent) => agent === wanted) : agents;
+  if (wanted && shown.length === 0) {
+    throw new Error(`no agent named ${wanted} is running (see \`oc-acp-client service status\`)`);
+  }
+  process.stdout.write(`\n  The service is at ${running.record.url}\n`);
+  process.stdout.write(`  Password: ${password}\n`);
+  // ★ `pair --url <base>` — opencode's flag for "build the links against THIS address instead of
+  //   the one the server bound to": a reverse proxy, a tunnel, or another machine's view of this
+  //   host. The path and the token are ours; only the origin changes.
+  const base = args.pairUrl ? args.pairUrl.replace(/\/+$/, '') : undefined;
+  // ★ `pair --remote` answers the tunnel address. It is not `--url`'s job: this address is derived
+  // (salt + agent), not typed, and it only exists when `service set remote true` ran.
+  const remote = readServiceConfig().remote;
+  const remoteOn = remote !== undefined && remote !== false;
+  process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
+  for (const agent of shown) {
+    const endpointPath = join(serviceDir(), 'agents');
+    const files = readdirSync(endpointPath).filter((name) => name.endsWith('.json'));
+    for (const file of files) {
+      try {
+        const endpoint = JSON.parse(readFileSync(join(endpointPath, file), 'utf8')) as {
+          agent?: string;
+          host?: string;
+          port?: number;
+        };
+        if (endpoint.agent !== agent || !endpoint.port) continue;
+        // `--remote` answers the address the tunnel provider derived for THIS agent; without one
+        // (or without `service set remote true`) the link is the local origin, as before.
+        const tunnel =
+          remoteOn && args.pairRemote
+            ? readSupervisedEndpoints().find((e) => e.agent === agent)?.remoteUrl ?? undefined
+            : undefined;
+        const origin = base ?? tunnel ?? `http://${endpoint.host}:${endpoint.port}`;
+        process.stdout.write(`    ${agent}: ${origin}/?auth_token=${token}\n`);
+      } catch {
+        /* a half-written record is not worth failing the whole command for */
+      }
+    }
+  }
+  if (shown.length === 0) process.stdout.write('    (no agents are running yet)\n');
+  process.stdout.write('\n');
+}
+
+async function runServiceMode(args: ParsedArgs): Promise<void> {
+  const { Service } = await import('./service-server.js');
+  const { findService } = await import('./service.js');
+  const running = findService();
+  if (running && running.record.pid !== process.pid) {
+    process.stdout.write(`  a service is already running (pid ${running.record.pid})\n`);
+    return;
+  }
+  // ★ `service set password` wins, then `--web-password`, then the environment, then a fresh one.
+  // A pinned password is the difference between "remote access works tomorrow" and "the link in
+  // yesterday's chat no longer signs in".
+  const { readServiceConfig } = await import('./service-config.js');
+  const serviceConfig = readServiceConfig();
+  const password =
+    serviceConfig.password ??
+    args.webPassword ??
+    process.env['OPENCODE_WEB_PASSWORD'] ??
+    randomBytes(16).toString('hex');
+  // ★ The version every bridge answers `/api/info` with is OPENCODE's, resolved here once because
+  // the TUI compares it against its own and warns on a mismatch. `serve` already did this; the
+  // service did not, so its bridges fell back to a hardcoded `'2.1.0'` and every service user saw
+  // "Server at … has version 2.1.0; this client is 2.4.1" on every launch.
+  const serviceClientVersion = await readOpenCodeVersion(
+    resolveOpenCodeBinary(args.opencodeBin ? { OPENCODE_BIN: args.opencodeBin } : undefined),
+  );
+  const service = new Service({
+    // The control port stays loopback; `agentHost` is the surface people reach (see ServiceOptions).
+    host: '127.0.0.1',
+    port: args.servicePort ?? 0,
+    ...(serviceConfig.hostname ? { agentHost: serviceConfig.hostname } : {}),
+    ...(serviceConfig.port !== undefined ? { agentPort: serviceConfig.port } : {}),
+    ...(serviceConfig.env ? { agentEnv: serviceConfig.env } : {}),
+    ...(serviceConfig.cors ? { cors: serviceConfig.cors } : {}),
+    ...(serviceConfig.ports ? { agentPorts: serviceConfig.ports } : {}),
+    ...(typeof serviceConfig.remote === 'object' && serviceConfig.remote?.salt
+      ? { remoteSalt: serviceConfig.remote.salt }
+      : {}),
+    version: PACKAGE_VERSION,
+    // It is spawned detached with `stdio: 'ignore'`, so without this nothing it says survives.
+    logFile: defaultLogPath(),
+    ...(serviceClientVersion
+      ? {
+          clientVersion: `${serviceClientVersion.major}.${serviceClientVersion.minor}.${serviceClientVersion.patch}`,
+        }
+      : {}),
+    webPassword: password,
+    ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+    onLog: (line) => process.stdout.write(`${line}\n`),
+  });
+  const address = await service.listen();
+  process.stdout.write(`  service ready: http://${address.host}:${address.port} (pid ${process.pid})\n`);
+
+  const stop = (reason: string): void => {
+    void service.shutdown(reason).then(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('SIGINT', () => stop('SIGINT'));
+  // Keep the process alive: the HTTP server does, but say so explicitly for a reader wondering
+  // why nothing awaits here.
+  await new Promise<void>(() => {
+    /* the server holds the loop open */
+  });
+}
+
+/**
+ * `oc-acp-client daemon -- <agent>`
+ *
+ * One bridge, in the foreground, for the service to own — or, with `--no-service`, on its own.
+ * It is what `--bridge-port` already was, plus the identity it answers to and the credentials it
+ * shares with the rest of the machine.
+ */
+
+
 
 /** Send SIGTERM to one bridge and wait briefly for it to go, so the next command sees the truth. */
 function signalOne(pid: number): void {
@@ -1471,6 +2474,53 @@ function signalOne(pid: number): void {
   }
   process.stdout.write(`  ${pid} is still running after 3s; it will exit when its turn ends\n`);
   process.stdout.write(`  (the agent it spawned dies with it; SIGKILL would orphan the agent)\n`);
+}
+
+/**
+ * The agents the running service is driving, from the endpoint files it writes.
+ *
+ * Reading the files rather than asking the service keeps a listing usable when the service is being
+ * restarted, and costs one directory listing.
+ */
+/**
+ * The agents the service is really serving.
+ *
+ * ★ Files on disk are not agents. Every endpoint record outlives the process that wrote it — a
+ * killed service, a crashed bridge, an `agents/*.json` from a previous build — and listing them
+ * unfiltered is how `service status` came to show a bridge whose port nothing was listening on,
+ * and how `pair` handed out browser links for dead bridges. The record carries `pid`, so ask the
+ * OS: an entry whose process is gone is not listed, and its file is removed so the next restart
+ * starts clean.
+ */
+function readSupervisedAgents(): string[] {
+  const directory = join(serviceDir(), 'agents');
+  let names: string[];
+  try {
+    names = readdirSync(directory).filter((name) => name.endsWith('.json'));
+  } catch {
+    return [];
+  }
+  const alive: string[] = [];
+  for (const name of names) {
+    const file = join(directory, name);
+    let endpoint: { agent?: string; pid?: number; port?: number } = {};
+    try {
+      endpoint = JSON.parse(readFileSync(file, 'utf8')) as typeof endpoint;
+    } catch {
+      /* unreadable: treated as dead below */
+    }
+    const label = typeof endpoint.agent === 'string' ? endpoint.agent : name.replace(/\.json$/, '');
+    if (typeof endpoint.pid === 'number' && !isAlive(endpoint.pid)) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* nothing to do; it is simply not listed */
+      }
+      continue;
+    }
+    alive.push(label);
+  }
+  return alive;
 }
 
 
@@ -1681,8 +2731,32 @@ function runToCompletion(command: string, argv: string[], log: (line: string) =>
  * default sink is a file rather than stderr, and the path is printed once,
  * before the TUI starts, while the terminal is still ours.
  */
+/**
+ * Where a TUI-owning run writes its log: `<state>/log/<timestamp>.log`.
+ *
+ * The timestamp sorts, so `ls -t` gives the newest run first, and two runs in the same second get a
+ * distinct name rather than appending to one another — `bridge.log` used to mean the second run's
+ * evidence was mixed into the first's.
+ */
+function defaultLogPath(): string {
+  const dir = join(process.env['OPENCODE_ACP_CLIENT_STATE'] ?? join(homedir(), '.opencode-acp-client'), 'log');
+  mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace(/-?Z$/, '');
+  let file = join(dir, `${stamp}.log`);
+  for (let n = 2; existsSync(file); n += 1) file = join(dir, `${stamp}-${n}.log`);
+  return file;
+}
+
 function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: string } {
-  const path = args.logPath ?? (args.launch ? join(mkdtempSync(join(tmpdir(), 'acp-bridge-')), 'bridge.log') : undefined);
+  // ★ `--bridge-log` is gone; the file still needs a destination when the TUI owns the terminal.
+  // An environment switch is where every other debug knob already lives, and it keeps the flag list
+  // matching opencode's.
+  // ★ A FIXED directory, not a fresh temp dir per run. `mkdtemp` under `$TMPDIR` meant the log of a
+  //   service-hosted bridge could not be found afterwards at all — the terminal never printed a path
+  //   there, and a temp directory is collected on reboot — so "the tool misbehaved" had no evidence
+  //   to look at. opencode keeps its own at `<data>/log/<timestamp>.log`; this is the same idea in
+  //   our own state directory, so the newest run is always `ls -t ~/.opencode-acp-client/log | head -1`.
+  const path = process.env['OPENCODE_ACP_CLIENT_LOG'] || (args.launch ? defaultLogPath() : undefined);
   if (!path) return { log: (line) => process.stderr.write(`${line}\n`), where: 'stderr' };
   const stream = createWriteStream(path, { flags: 'a' });
   // Everything that writes to the terminal must go through here, or it tears the TUI's
@@ -1700,8 +2774,292 @@ function makeLogSink(args: ParsedArgs): { log: (line: string) => void; where: st
   return { log: (line) => stream.write(`${line}\n`), where: path };
 }
 
-async function main(): Promise<void> {
+/**
+ * Get a daemon for this agent from the service, then start the TUI against it.
+ *
+ * The service owns the bridge, so this process can exit whenever the user closes the TUI and the
+ * desktop or the browser keeps working. The TUI is started exactly as before — same environment,
+ * same state roots — with one difference: the URL is the daemon's.
+ *
+ * ★ State isolation is unchanged and still ours: `XDG_STATE_HOME`/`XDG_DATA_HOME` are injected into
+ * the TUI we spawn, which is the injection point that matters. Moving the bridge out of this
+ * process does not move that.
+ */
+async function attachThroughService(
+  args: ParsedArgs,
+  resume: {
+    resume?: { agentSessionId?: string; visibleSessionId?: string };
+    agent?: { command: string; args: string[] };
+  } = {},
+): Promise<void> {
+  const { ensureService, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
+    './service-server.js'
+  );
+  const { agentIdentity } = await import('./agent-identity.js');
+
+  const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
+  const service = await ensureService({
+    version: PACKAGE_VERSION,
+    // ★ A restart the user did not ask for must say so. Without this line the upgrade is invisible:
+    // the TUI starts, everything works, and nobody knows the previous service was replaced.
+    onLog: (line) => {
+      // Only what the user needs to see: a restart they did not ask for, and an upgrade that stopped
+      // bridges from an older build. Everything else is the service's own log.
+      if (line.includes('restarting') || line.includes('->') || line.startsWith('[upgrade]')) {
+        process.stderr.write(`  ${line.replace('[service] ', '')}\n`);
+      }
+    },
+    ...(password ? { webPassword: password } : {}),
+    ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+  });
+  // ★ A resume names no agent on the command line (that is forbidden); the binding was read from
+  // the session map instead, and it is what the daemon must be keyed on.
+  const command = args.agentCommand ?? resume.agent?.command;
+  const commandArgs = args.agentCommand ? (args.agentArgs ?? []) : (resume.agent?.args ?? []);
+  if (!command) throw new Error('cannot tell which agent this session belongs to');
+  const identity = agentIdentity(command, commandArgs, {
+    ...(args.agentName ? { name: args.agentName } : {}),
+  });
+  const endpoint = await requestAgent(
+    service,
+    {
+      // ★ The command as it will be SPOKEN, not the path that gets executed. `identity.command` is
+      // `resolveCommand`'s output (`dsh` → `…/@deepseek-ai/dsh/lib/bin.js`), and the service keys
+      // its agent list — and thus every state directory — on whatever name it is handed. Sending
+      // the resolved path is what named a daemon `…/lib/bin.js fish` while the user had typed
+      // `dsh fish`, so the same agent appeared twice and its sessions were refused between the two
+      // spellings.
+      command,
+      args: commandArgs,
+      directory: args.directory,
+      ...(args.agentName ? { name: args.agentName } : {}),
+      ...(resume.resume ? { resume: resume.resume } : {}),
+    },
+    AGENT_REQUEST_TIMEOUT_MS,
+  );
+  const url = `http://${endpoint.host}:${endpoint.port}`;
+  // ★ The hint names commands that EXIST. It used to say `ps`, which v0.3.1 removed — it was the
+  //   resident-bridge tool, and the service is what replaced it. A user following that line got
+  //   "`ps` is gone: use `oc-acp-client service status`", which is a fine message but a poor thing
+  //   to print at someone who has only just started a bridge.
+  process.stderr.write(
+    `  bridge for ${identity.name} is running in the background at ${url}\n` +
+      `  (it outlives this terminal; \`oc-acp-client service status\` lists it, \`oc-acp-client service stop\` stops it)\n`,
+  );
+  // ★ The URL is passed as a value, NOT through argv. `--server` is refused on this command line
+  //   on purpose ("this tool IS the server"), so a handover that re-typed it would be rejected by
+  //   our own parser — measured. `main()` takes the attach target directly, which is also honest:
+  //   no user ever typed it.
+  await main({ attachTo: url });
+}
+
+/**
+ * Check that a `--server` URL really is a bridge before the TUI is pointed at it.
+ *
+ * ★ Same shape as opencode's: one `/api/health` request, five seconds, and a message for each way it
+ * can fail. Pointing a TUI at a typo otherwise produces a screen full of failed requests and no clue
+ * which URL is wrong.
+ *
+ * The password comes from the environment, as it does there (`OPENCODE_PASSWORD`), so a bridge with
+ * `--web-password` on another machine can be reached without putting a secret in the argv.
+ */
+async function probeExistingBridge(url: string): Promise<{ version?: string }> {
+  const password = process.env['OPENCODE_PASSWORD'] ?? process.env['OPENCODE_SERVER_PASSWORD'];
+  const headers: Record<string, string> = {};
+  if (password) headers['authorization'] = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+  let response: Response;
+  try {
+    response = await fetch(`${url.replace(/\/+$/, '')}/api/health`, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch {
+    throw new Error(`could not reach a bridge at ${url}`);
+  }
+  if (response.status === 401) {
+    throw new Error(
+      password === undefined
+        ? `the bridge at ${url} requires a password; set OPENCODE_PASSWORD`
+        : `the bridge at ${url} rejected the password in OPENCODE_PASSWORD`,
+    );
+  }
+  if (!response.ok) {
+    throw new Error(`the server at ${url} did not answer like a bridge (HTTP ${response.status})`);
+  }
+  const body = (await response.json().catch(() => undefined)) as { healthy?: unknown; version?: unknown } | undefined;
+  if (body?.healthy !== true) {
+    throw new Error(`the server at ${url} did not answer like a bridge`);
+  }
+  return typeof body.version === 'string' ? { version: body.version } : {};
+}
+
+/**
+ * `service get|set|unset …` — opencode's configuration commands.
+ *
+ * ★ Parsed HERE, ahead of `parseArgs`, and deliberately narrow: only the three words and
+ * `--env-value` are accepted. The main parser decides between "launch the TUI", "attach", "serve"
+ * and "native opencode subcommand" from bare words — a second positional consumer inside it is
+ * exactly where a lexing bug hides a whole branch (this repo has been bitten twice). A recogniser
+ * that only fires on `service get|set|unset` cannot affect any launch path.
+ */
+export interface ServiceConfigInvocation {
+  action: 'get' | 'set' | 'unset';
+  key?: string;
+  value?: string;
+  name?: string;
+  envValue?: string;
+}
+
+export function parseServiceConfigInvocation(argv: readonly string[]): ServiceConfigInvocation | undefined {
+  if (argv[0] !== 'service') return undefined;
+  const action = argv[1];
+  if (action !== 'get' && action !== 'set' && action !== 'unset') return undefined;
+  const words: string[] = [];
+  let envValue: string | undefined;
+  for (let i = 2; i < argv.length; i++) {
+    const word = argv[i]!;
+    if (word === '--env-value') {
+      envValue = argv[++i];
+      continue;
+    }
+    if (word.startsWith('--env-value=')) {
+      envValue = word.slice('--env-value='.length);
+      continue;
+    }
+    if (word.startsWith('-')) throw new Error(`\`service ${action}\`: unknown flag ${word}`);
+    words.push(word);
+  }
+  if (action === 'get') {
+    // `service get env NAME` is upstream's form — only `env` takes a second word.
+    if (words.length > 1 && words[0] !== 'env') {
+      throw new Error(`Usage: oc-acp-client service get ${words[0]}`);
+    }
+    return { action, ...(words[0] ? { key: words[0] } : {}), ...(words[1] ? { name: words[1] } : {}) };
+  }
+  if (action === 'set') {
+    if (words.length === 0) throw new Error('`service set` needs a setting name');
+    if (words[0] === 'env') {
+      // ★ Upstream's form is three positionals: `service set env <key> <value>`. `--env-value` is
+      // kept as an alias because this CLI accepted it before the alignment; the positional form
+      // is what `opencode` users type and what the help now shows.
+      const name = words[1];
+      const value = words[2] ?? envValue;
+      if (name === undefined || value === undefined) {
+        throw new Error('Usage: oc-acp-client service set env <key> <value>');
+      }
+      return { action, key: 'env', name, value: name, envValue: value };
+    }
+    if (words.length < 2) throw new Error(`\`service set ${words[0]}\` needs a value`);
+    return { action, key: words[0], value: words.slice(1).join(' ') };
+  }
+  if (words.length === 0) throw new Error('`service unset` needs a setting name');
+  // `unset env NAME` removes one variable; every other key takes no second word.
+  if (words.length > 1 && words[0] !== 'env') {
+    throw new Error(`Usage: oc-acp-client service unset ${words[0]}`);
+  }
+  return { action, key: words[0], ...(words[1] ? { name: words[1] } : {}) };
+}
+
+async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Promise<void> {
+  const {
+    readServiceConfig,
+    setServiceConfig,
+    unsetServiceConfig,
+    formatServiceConfig,
+    ensureServicePassword,
+  } = await import('./service-config.js');
+
+  /**
+   * Stop the running service before a setting changes — upstream does exactly this (`Service.stop`
+   * before every `write` in `service-config.ts`), because the service reads its configuration at
+   * start: without the stop, `service set port 49374` would write the file and leave the old service
+   * on the old port, and the next `service start` would return the running one. A hint goes to
+   * stderr; stdout stays what the command promises.
+   */
+  const stopForSetting = async (): Promise<void> => {
+    const { findService } = await import('./service.js');
+    const running = findService();
+    if (!running) return;
+    const { stopService } = await import('./service-server.js');
+    await stopService(running.record, 'a setting changed');
+    process.stderr.write('  the running service was stopped; the new setting applies on the next start\n');
+  };
+
+  if (invocation.action === 'set') {
+    if (invocation.key === 'remote') {
+      const { ensureTunnel, newSalt } = await import('./remote.js');
+      const { readServiceConfig: read } = await import('./service-config.js');
+      if (invocation.value === 'false') {
+        // Forgetting the address is deliberate: enabling again issues a new unguessable one.
+        const { unsetServiceConfig } = await import('./service-config.js');
+        unsetServiceConfig('remote');
+        process.stderr.write('  remote access off; the address is forgotten\n');
+        return;
+      }
+      if (invocation.value !== 'true') {
+        throw new Error(`\`service set remote\` takes true or false, not "${invocation.value}"`);
+      }
+      process.stderr.write('  setting up remote access; this can take a minute...\n');
+      const hostname = await ensureTunnel((stage) => process.stderr.write(`  ${stage}\n`));
+      // Upstream stops the service before writing `remote`; the tunnel is attached when the next
+      // service starts, so an already-running one would sit there without it.
+      await stopForSetting();
+      const { patchServiceConfig } = await import('./service-config.js');
+      const existing = read().remote;
+      const salt = (typeof existing === 'object' && existing?.salt) || newSalt();
+      patchServiceConfig({ remote: { salt } });
+      process.stdout.write(`  ${hostname}\n`);
+      process.stderr.write('  the tunnel attaches on the next start: `oc-acp-client service start`\n');
+      return;
+    }
+    await stopForSetting();
+    if (invocation.key === 'env') {
+      // The variable NAME is the second word; `value` holds it from the recogniser above.
+      setServiceConfig('env', invocation.name, {
+        ...(invocation.envValue !== undefined ? { envValue: invocation.envValue } : {}),
+      });
+    } else {
+      setServiceConfig(invocation.key!, invocation.value);
+    }
+    // opencode prints nothing on success; the service was stopped above, so the next start uses it.
+    return;
+  }
+  if (invocation.action === 'unset') {
+    await stopForSetting();
+    unsetServiceConfig(invocation.key!, invocation.name);
+    return;
+  }
+  if (invocation.key === 'password') {
+    // `service get password` returns (and on first use, generates) the password, as upstream does.
+    process.stdout.write(`${ensureServicePassword()}\n`);
+    return;
+  }
+  const printed = formatServiceConfig(readServiceConfig(), invocation.key, invocation.name);
+  if (printed.length > 0) process.stdout.write(`${printed}\n`);
+}
+
+async function main(options: { attachTo?: string } = {}): Promise<void> {
+  // ★ A closed stdout is normal, not an error: `service status | head -1` (the spelling that gives
+  // the URL and nothing else, exactly like opencode) closes the pipe after one line, and the next
+  // write throws EPIPE — which took the whole process down with a stack trace. `status` prints one
+  // line per agent now, so the situation is easy to reach. opencode never hits it because its
+  // output fits in the pipe buffer; "it cannot happen upstream" is not a reason to crash here.
+  //
+  // The work still finishes; only writing to a reader that went away is dropped.
+  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE') process.exit(0);
+    throw error;
+  });
+
+  const configInvocation = parseServiceConfigInvocation(process.argv.slice(2));
+  if (configInvocation) {
+    await runServiceConfigCommand(configInvocation);
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
+  // Set when the service already owns the bridge for this agent: skip starting one here, and
+  // point the TUI at the daemon's URL.
+  const attachedUrl = options.attachTo;
 
   // `ps`: no agent, no TUI, no opencode binary — just the registry.
   if (args.bridgeCommand === 'upgrade') {
@@ -1710,6 +3068,18 @@ async function main(): Promise<void> {
   }
   if (args.bridgeCommand === 'sessions') {
     runSessionsCommand(args);
+    return;
+  }
+  if (args.bridgeCommand === 'service') {
+    await runServiceCommand(args);
+    return;
+  }
+  if (args.bridgeCommand === 'pair') {
+    await runPairCommand(args);
+    return;
+  }
+  if (args.serviceMode) {
+    await runServiceMode(args);
     return;
   }
 
@@ -1766,6 +3136,12 @@ async function main(): Promise<void> {
       }
       args.agentCommand = owner.command;
       args.agentArgs = [...owner.args];
+      const note = crossDirectoryNote({
+        sessionDirectory: map.directoryFor(args.session),
+        cwd: args.directory,
+        agent: [owner.command, ...owner.args].join(' '),
+      });
+      if (note) process.stderr.write(`  ${note}\n`);
     } else {
       const entry = newestContinueEntry(map.entries(), args.directory);
       if (!entry) {
@@ -1779,13 +3155,46 @@ async function main(): Promise<void> {
       log(`[bridge] -c -> ${entry.visibleId} (${agentBindingLabel(entry.agent)})`);
     }
   }
-  // Fail fast on an agent command that cannot run (see findExecutable). Fatal
-  // when we are about to start the TUI — there is a human waiting for one — and
-  // advice-only when serving, where the operator may be wiring things up.
-  if (args.agentCommand === undefined) {
+  // ★ `--server <url>`: attach to a bridge that is already running.
+  //
+  // The probe order and the messages follow opencode's (`server-connection.ts`): a health request
+  // with a 5 s timeout BEFORE anything else, then one of three answers — unreachable, password
+  // needed/rejected, or a version that differs (which is a warning, not a refusal: the operator may
+  // know exactly what they are connecting to).
+  // ★ `attachedUrl` guards the re-entry: `main({ attachTo })` re-parses the same argv, so the
+  // second pass would probe and warn again — measured, the warning printed twice.
+  // ★ Only the FIRST pass probes and hands over. `attachedUrl` means this call IS the handover, so
+  // the branch must not run again — the re-entry re-parses the same argv and would call `main`
+  // forever (measured: four nested runs and no TUI).
+  if (args.serverUrl && !attachedUrl) {
+    const target = args.serverUrl;
+    const probe = attachedUrl ? { version: undefined } : await probeExistingBridge(target);
+    if (probe.version) {
+      // The bridge reports the OPENCODE version it satisfies; ours comes from the binary this
+      // launcher would have used. Read it here rather than from `clientVersionLabel`, which is
+      // computed further down and would be a use-before-declaration.
+      const mine = await readOpenCodeVersion(resolveOpenCodeBinary()).then((found) =>
+        found ? `${found.major}.${found.minor}.${found.patch}` : undefined,
+      );
+      if (mine && probe.version !== mine) {
+        process.stderr.write(
+          `  warning: the bridge at ${target} runs opencode ${probe.version}; this client is ${mine}. Continuing anyway.\n`,
+        );
+      }
+    }
+    await main({ attachTo: target });
+    return;
+  }
+
+  // ★ A handover has its bridge: `--server` and the daemon path both call `main({ attachTo })` with
+  // an argv that names no agent, and the requirement below would reject it. `attachedUrl` is that
+  // promise, so it answers before the question is asked.
+  if (args.agentCommand === undefined && !attachedUrl) {
     throw new Error('missing agent command (put it after --)');
   }
-  if (!findExecutable(args.agentCommand, process.env, args.directory)) {
+  // A handover has no agent to check: it is not starting one, only a TUI against a bridge that
+  // already did.
+  if (args.agentCommand !== undefined && !findExecutable(args.agentCommand, process.env, args.directory)) {
     const problem = `agent command not found: ${args.agentCommand}`;
     if (args.launch) {
       throw new Error(`${problem} (put a runnable command after --, or pass --no-tui to serve without one)`);
@@ -1813,21 +3222,180 @@ async function main(): Promise<void> {
   const clientVersionLabel = clientVersion
     ? `${clientVersion.major}.${clientVersion.minor}.${clientVersion.patch}`
     : undefined;
+  // ★ `oc-acp-client -- <agent>` with no explicit port no longer starts a bridge inside this
+  // process: it asks the service for one and points the TUI at it. That is what lets the desktop
+  // and the browser stay connected after the terminal closes — the daemon is not this process's
+  // child, so this process exiting says nothing about it.
+  //
+  // `--bridge-port` still means "run it here, in the foreground": it is the scripted, one-shot
+  // spelling every e2e uses, and changing it would break them for no user's benefit.
+  // `--server <url>` in argv means a bridge already exists somewhere: never start another here.
+  const alreadyAttached = process.argv.some(
+    (value) => value === '--server' || value.startsWith('--server='),
+  );
+  // A `--bridge-port` launch is already `server-only` (`launch` is false for it), so `args.launch`
+  // alone is the question "does the user want a TUI"; if they do, the bridge belongs to the
+  // service unless they pointed us at one.
+  // ★ `attachedUrl` is the re-entry guard: `main()` calls itself with the daemon's URL, and the
+  //   argv it re-parses still looks exactly like "start a TUI for this agent". Without this the
+  //   second pass asked the service again — measured as the same daemon announced three times.
+  // ★ With `--standalone` the bridge IS this process, so the TUI exiting takes it down — which is
+  // what the flag promises and what a user who asked for a private bridge expects. Nothing else is
+  // needed: this process already owns the TUI child and its own lifetime.
+  if (args.standalone) {
+    log('[bridge] --standalone: this process owns the bridge; it ends when the TUI does');
+  }
+
+  // ★ `-s` / `-c` reach the service like any other launch, and the reason is simple: the
+  // launcher has ALREADY backfilled `agentCommand` from the session map by this point (see the
+  // `-s`/`-c` block above). Nothing extra is needed to know the agent — only the SESSION it should
+  // attach, which used to travel nowhere and left `-c` starting an empty bridge in this process.
+  const resumeIntent =
+    args.agentCommand && (args.session || args.continueSession) && resolvedSession
+      ? {
+          ...(resolvedSession ? { agentSessionId: resolvedSession } : {}),
+          ...(args.session ? { visibleSessionId: args.session } : {}),
+        }
+      : undefined;
+  if (
+    args.launch &&
+    args.agentCommand &&
+    !args.noService &&
+    !alreadyAttached &&
+    !attachedUrl &&
+    // ★ `--standalone` is the explicit opposite of "use the service's daemon". Routing it there
+    // would silently ignore the flag — the same class of mistake as dropping it.
+    !args.standalone
+  ) {
+    await attachThroughService(args, { ...(resumeIntent ? { resume: resumeIntent } : {}) });
+    return;
+  }
+
+  // ★★ One bridge per agent, machine-wide.
+  //
+  // ACP's agent programs are one-writer: two processes serving the same agent (the service's
+  // bridge, plus a `serve` or a launcher that started its own) take turns failing `session/load`
+  // with a bare "Internal error" while each log looks healthy. Measured on the owner's machine: one
+  // `-s` produced two `dsh` processes, the second load was refused, and the TUI showed "could not
+  // load this session" for a conversation that had loaded perfectly in the other process.
+  //
+  // `--standalone` is exempt on purpose: it is the documented "run a private bridge in this
+  // process" escape, and refusing it would remove the only way out of exactly this situation.
+  if (!attachedUrl && !args.standalone && args.agentCommand) {
+    const { readAgentEndpoint } = await import('./service.js');
+    const { agentIdentity } = await import('./agent-identity.js');
+    const identity = agentIdentity(args.agentCommand, args.agentArgs ?? []);
+    const running = readAgentEndpoint(identity);
+    if (running && running.pid !== process.pid) {
+      throw new Error(
+        `the agent '${identity.name}' is already served by pid ${running.pid} at ` +
+          `http://${running.host}:${running.port}\n` +
+          `  attach to it with that URL (\`--server\`), stop it (\`oc-acp-client service stop\`),\n` +
+          `  or run a private bridge for this process with \`--standalone\`.`,
+      );
+    }
+  }
+
   const server = new BridgeServer({
     command: args.agentCommand!,
+    // The user's own spelling, kept beside the resolved path so the map and the "is this your
+    // agent?" comparison both speak the language the user typed.
+    typedCommand: args.agentCommand,
     args: args.agentArgs,
     directory: args.directory,
     host: args.host,
     port: args.port,
     clientVersion: clientVersionLabel,
-    resumeSession: resolvedSession,
-    resumeVisibleSessionId: args.session,
+    // ★ The resume fields obey ONE rule, and it is exported so it can be tested: an attached
+    // launcher never asks its own BridgeServer to resume. See `bridgeResumeFields`.
+    ...bridgeResumeFields({
+      attached: attachedUrl !== undefined,
+      ...(resolvedSession !== undefined ? { resolvedSession } : {}),
+      ...(args.resumeAgentSession !== undefined ? { resumeAgentSession: args.resumeAgentSession } : {}),
+      ...(args.session !== undefined ? { visibleSessionId: args.session } : {}),
+    }),
+    eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
+    webProxy: args.webProxy,
+    // ★ A daemon does not run the helper — the service owns it — so it asks on first use. The
+    //   flag turns the page ON; where its bytes come from is the service's answer.
+    ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
+      ? {
+          webProxyResolver: async (): Promise<string | undefined> => {
+            const { findService, requestWebHelper } = await import('./service.js');
+            const service = findService();
+            if (service) {
+              const helper = await requestWebHelper(service.record);
+              return `http://${helper.host}:${helper.port}`;
+            }
+            // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
+            // Its page still has to come from somewhere, and opencode is the only place it can:
+            // start one here, borrow its bytes, and let this process's shutdown take it away.
+            // A named address from the caller (`--web-proxy`, internal) still wins.
+            if (args.webProxy) return args.webProxy;
+            const { startLocalWebHelper } = await import('./service-server.js');
+            return await startLocalWebHelper(args.opencodeBin);
+          },
+        }
+      : {}),
+    webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],
+    ...(args.corsOrigins.length > 0 ? { corsOrigins: args.corsOrigins } : {}),
     continueMode: false,
     onLog: log,
   });
 
-  const { host, port } = await server.listen();
-  const url = `http://${host}:${port}`;
+  // ★ When a service already runs this agent's bridge, this process starts no server at all:
+  //   it only launches the TUI. `server` stays unlistened, and the shutdown path tolerates that —
+  //   that is what makes closing the terminal leave the daemon (and the desktop, and the browser)
+  //   completely untouched.
+  const { host, port } = attachedUrl
+    ? { host: new URL(attachedUrl).hostname, port: Number(new URL(attachedUrl).port) }
+    : await server.listen();
+  const url = attachedUrl ?? `http://${host}:${port}`;
+  // ★ A private bridge registers itself too, and removes the record when it goes.
+  //
+  // The registry is how anyone asks "who serves this agent" without parsing `ps` (see
+  // `src/service.ts`), and it was only written by the SERVICE. So a `serve` was invisible: a second
+  // one for the same agent started happily, and both took turns failing `session/load` with a bare
+  // "Internal error". Measured: two `dsh` processes, one conversation loaded in each, neither able
+  // to work. Writing the record here is what makes the guard in `main` able to see it.
+  let registeredEndpointFile: string | undefined;
+  if (!attachedUrl && args.agentCommand) {
+    try {
+      const { agentEndpointFile } = await import('./service.js');
+      const { agentIdentity } = await import('./agent-identity.js');
+      const { writeFileSync, mkdirSync } = await import('node:fs');
+      const { dirname } = await import('node:path');
+      const identity = agentIdentity(args.agentCommand, args.agentArgs ?? []);
+      const file = agentEndpointFile(identity);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(
+        file,
+        `${JSON.stringify(
+          {
+            agent: identity.name,
+            command: identity.command,
+            args: identity.args,
+            host,
+            port,
+            directory: args.directory,
+            pid: process.pid,
+            version: PACKAGE_VERSION,
+            startedAt: Date.now(),
+          },
+          undefined,
+          2,
+        )}\n`,
+      );
+      registeredEndpointFile = file;
+      const cleanup = (): void => {
+        try { rmSync(file, { force: true }); } catch { /* already gone */ }
+      };
+      process.once('exit', cleanup);
+      for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, cleanup);
+    } catch (error) {
+      log(`[bridge] could not register this bridge: ${String(error)} (local serving is unaffected)`);
+    }
+  }
   // Same rule as the log line: the ready line is for scripts that need the port.
   // On a terminal the user never reads it, and it was part of the exit noise.
   if (!args.launch || !process.stdout.isTTY) {
@@ -1841,14 +3409,19 @@ async function main(): Promise<void> {
     );
   }
 
-  // Record this bridge so `ps` can find it even if the process is killed later
-  // (the record is removed on a clean shutdown; a leftover IS the stale signal).
-  registerDaemon({
+  // ★ Only a process that actually serves records itself. When attached, the bridge lives in the
+  // daemon (which registers its own record) — a second record here would make `ps` show two
+  // bridges for one agent and make `stop` have to choose between them.
+  if (!attachedUrl) registerDaemon({
     directory: args.directory,
     agent: args.agentCommand!,
     agentArgs: args.agentArgs ?? [],
     url,
     version: productVersion(),
+    // ★ `--service-port` is present exactly when the service started us (it passes the flag
+    // down). That is what makes this bridge the service's to stop — a `serve` or `--standalone`
+    // run must not be stopped by a service that starts later.
+    ...(args.servicePort !== undefined && !args.noService ? { supervised: true } : {}),
   });
 
   // Shutdown discipline. Installed before anything that can take real time:
@@ -1921,14 +3494,27 @@ async function main(): Promise<void> {
   const resumeTarget = args.session;
   // Kept in a named binding because the close handler below (which owns the
   // epilogue rewrite) needs the same closure.
-  const epilogueTarget = () =>
-    firstResolvableSessionId(
-      epilogueSessionCandidates({
-        prompted: server.promptedSessionId(),
-        intent: resumeTarget,
-        viewed: server.viewedSessionId(),
-      }),
-    );
+  // ★ In SERVICE mode the `server` above is a husk: the TUI talks to the bridge inside the
+  //   service, so this process's BridgeServer answered no traffic and both ids stayed undefined —
+  //   measured, the epilogue then fell back to the native `opencode -s …` line, which is the exact
+  //   failure the rewrite exists to prevent. `attachedUrl` is the bridge that actually served, so
+  //   ask THAT one; the in-process server is still the answer when we are the one serving.
+  // ★ In SERVICE mode the `server` above is a husk: the TUI talks to the bridge inside the
+  //   service, so this process's BridgeServer answered no traffic and both ids stayed undefined —
+  //   measured, the epilogue then fell back to the native `opencode -s …` line, which is exactly
+  //   the failure the rewrite exists to prevent.
+  //
+  //   The ids are fetched ONCE, when the child exits, from the bridge that actually served them
+  //   (`/api/info` carries them as a registered superset). They are kept in this binding because
+  //   `epilogueTarget` is synchronous by contract — the close handler calls it while the terminal
+  //   is still ours.
+  let remoteIds: { prompted?: string; viewed?: string } = {};
+  const epilogueTarget = () => {
+    const sources = attachedUrl
+      ? { prompted: remoteIds.prompted, intent: resumeTarget, viewed: remoteIds.viewed }
+      : { prompted: server.promptedSessionId(), intent: resumeTarget, viewed: server.viewedSessionId() };
+    return firstResolvableSessionId(epilogueSessionCandidates(sources));
+  };
   client = await handleClient(
     args,
     url,
@@ -1948,7 +3534,21 @@ async function main(): Promise<void> {
     // ★ 'close' (stdio drained), not 'exit': the epilogue is written by the TUI's
     // own scrollback writer, and rewriting on 'exit' interleaved with it —
     // measured: the first wordmark row was lost and the block shifted up by one.
-    client.on('close', (code) => {
+    client.on('close', async (code) => {
+      // ★ Fetch the ids the bridge actually recorded BEFORE rewriting. In service mode the ids
+      //   live in the service's process, not here, and the epilogue is written while the terminal
+      //   is still ours — so this is the one moment to ask.
+      if (attachedUrl) {
+        try {
+          const info = (await (await fetch(`${attachedUrl}/api/info`, { signal: AbortSignal.timeout(2000) })).json()) as {
+            prompted?: string;
+            viewed?: string;
+          };
+          remoteIds = { ...(info.prompted ? { prompted: info.prompted } : {}), ...(info.viewed ? { viewed: info.viewed } : {}) };
+        } catch {
+          /* the bridge is gone; the intent tier still decides */
+        }
+      }
       rewriteEpilogue(epilogueTarget, log);
       void shutdown('the TUI exited', code ?? 0);
     });

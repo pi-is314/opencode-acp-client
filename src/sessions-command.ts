@@ -87,16 +87,25 @@ export function matchesDirectory(sessionDirectory: string | undefined, wanted: s
   return sessionDirectory.toLowerCase().includes(asPath.toLowerCase());
 }
 
-/** Same shape for the agent: a path-like query matches exactly, a word matches anywhere. */
+/**
+ * The agent filter is EXACT, and that is a deliberate change.
+ *
+ * It used to fall back to a substring match so `--agent my-profile` found
+ * `dsh --profile my-profile`. That looked helpful and was not: `acp` matched `kimi acp`,
+ * `qwen --acp` and `dsh --profile acp` at once, and the person could not tell which rows they had
+ * asked for. `grep` does that job better, because it shows what it matched and can be narrowed
+ * without learning a second matching rule.
+ *
+ * Every filter that names an agent — `sessions`, `ps`, `pair` — now takes the same spelling,
+ * `-- <agent>`, and compares it for equality.
+ */
 export function matchesAgent(agent: string | undefined, wanted: string): boolean {
-  const query = wanted.trim().toLowerCase();
+  const query = wanted.trim();
   if (!query) return true;
   if (!agent) return false;
-  const label = agent.toLowerCase();
-  if (label === query) return true;
-  // `dsh --profile acp` typed whole, or just `<profile>` — both should find it, and a
-  // longer command that merely contains the word is a fragment match by design.
-  return label.includes(query);
+  // Whitespace is normalised so `kimi   acp` and `kimi acp` are the same command; the argv split
+  // makes them equal anyway, but a hand-typed filter may not.
+  return agent.trim().replace(/\s+/g, ' ') === query.replace(/\s+/g, ' ');
 }
 
 export const DEFAULT_PAGE = 20;

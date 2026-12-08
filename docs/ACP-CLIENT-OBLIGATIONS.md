@@ -7,7 +7,7 @@ one integer, sent on every `initialize`.
 
 ```bash
 oc-acp-client -- <agent command>                # TUI + adapter (default)
-oc-acp-client --no-tui -- <agent command>    # HTTP/SSE only; what the e2e harness drives
+oc-acp-client serve -- <agent command>        # HTTP/SSE only; what the e2e harness drives
 ```
 
 The ACP surface is the product's protocol face; the `/api/*` surface is the UI

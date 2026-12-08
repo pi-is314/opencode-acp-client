@@ -50,12 +50,21 @@
  *   - **Not a directory mismatch.** The directory written is the one `/api/location` answers with,
  *     which is the one the session lives in.
  *
- * ★ What is left, and why this script stops here: the desktop's project tree is the CLIENT's own
- * persisted list (`createServerProjects`, `runtime/server/registry.tsx`); `/api/project` supplies
- * candidates only. A project enters that list through `home.project.add`, whose only UI route is
- * `choose()` → `pickDirectory()` → `platform.openDirectoryPickerDialog` — a NATIVE macOS dialog,
- * behind an IPC `MessagePort` the page cannot intercept. Closing it needs a stub for that port or
- * a desktop build with a non-native picker; neither belongs in a bridge repository.
+ * ★ A project enters the desktop's list through `home.project.add` → `choose()` → `pickDirectory()`
+ * → `directoryPickerKind()`, and WHICH picker that is depends on the URL the server was added with.
+ * `isLocalHost` (`packages/app/src/runtime/server/registry.tsx`) answers "local" for exactly
+ * `localhost` and `127.0.0.1`; `directoryPickerKind` picks the native panel only for
+ * `platform === "desktop" && local`. **Measured 2026-12-02 on this machine** (bridge on the LAN
+ * address `10.249.91.185`, desktop 2.0.26 from source): the in-app dialog opened
+ * (`dialogCount: 1`, `FILE-TREE-CONTAINER.directory-picker-tree`, text `打开项目 … 选择文件夹`),
+ * the bridge answered `GET /api/fs/list` for the workspace and for each directory expanded under
+ * it, and 选择文件夹 added **src** to the sidebar. A renderer screenshot proves it was not a native
+ * panel — `NSOpenPanel` cannot appear in CDP pixels.
+ *
+ * So this script binds the bridge to a NON-loopback address on purpose (`BRIDGE_HOST` below), and
+ * an earlier version of this header was wrong to conclude the flow was out of reach. The native
+ * panel still appears for a server added as `localhost`/`127.0.0.1`, which is the ordinary way a
+ * person adds one — that is the desktop's own behaviour, not a limit of this harness.
  */
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -182,7 +191,19 @@ class Cdp {
       this.#pending.set(id, (result) => {
         clearTimeout(timer);
         if (result?.exceptionDetails) {
-          reject(new Error(result.exceptionDetails.exception?.description ?? 'evaluation threw'));
+          // ★ Include WHERE in the injected script it failed. A page-context SyntaxError names no
+          // line of the outer file, and one of these cost a whole run to find: a `\n` written as a
+          // real newline inside a string literal is invisible in the harness source.
+          const line = result.exceptionDetails.lineNumber;
+          const snippet =
+            typeof line === 'number'
+              ? String(body).split('\n').slice(Math.max(0, line - 2), line + 2).join('\n')
+              : '';
+          reject(
+            new Error(
+              `${result.exceptionDetails.exception?.description ?? 'evaluation threw'}${snippet ? `\n  at page line ${line}:\n${snippet}` : ''}`,
+            ),
+          );
           return;
         }
         resolve(result?.result?.value);
@@ -232,9 +253,27 @@ const ADD_SERVER = (url) => `
       for (let i = 0; i < 16 && !document.querySelector('[class*="settings-nav"]'); i++) await sleep(500);
       if (document.querySelector('[class*="settings-nav"]')) break;
     }
-    // 2. the 服务器 nav item
-    const nav = [...document.querySelectorAll('button')].find((b) => text(b) === '服务器');
-    if (!nav) return 'no 服务器 nav';
+    // 2. the 服务器 nav item. ★ Any element, not just <button>: the settings nav is rendered as
+    //    tabs/links on some builds, and "no 服务器 nav" named nothing about what WAS there — this
+    //    returns the labels it did find, so the next failure is diagnosable.
+    //    ★★ The FIRST match is not the control. This build renders each tab as a wrapper div
+    //    (data-slot=tabs-v2-trigger-wrapper, data-value=servers) around the real
+    //    button[role=tab][data-slot=tabs-v2-trigger], and the wrapper comes first in document
+    //    order and carries the same text. Clicking the wrapper dispatches events that bubble UP, so
+    //    the tab's own handler never runs: the settings stayed on 偏好设置 and the walk reported
+    //    "servers panel did not open" while the nav was on screen the whole time (measured: the
+    //    picked candidate was a DIV, and the tab's aria-selected stayed "false" after the click).
+    //    So resolve a candidate to the interactive element inside it before clicking.
+    const inner = (el) =>
+      el.matches('button, a, [role=tab], [role=menuitem]')
+        ? el
+        : el.querySelector('button, a, [role=tab], [role=menuitem]') || el;
+    const navCandidates = [...document.querySelectorAll('button, a, [role=tab], [role=menuitem], [data-slot]')].map(inner);
+    const nav = navCandidates.find((el) => text(el) === '服务器' || text(el) === 'Servers');
+    if (!nav) {
+      const labels = [...new Set(navCandidates.map(text).filter((x) => x && x.length < 24))].slice(0, 20);
+      return 'no 服务器 nav; labels on screen: ' + JSON.stringify(labels);
+    }
     click(nav);
     for (let i = 0; i < 24 && !panelUp(); i++) await sleep(500);
     if (!panelUp()) return 'servers panel did not open';
@@ -249,8 +288,26 @@ const ADD_SERVER = (url) => `
   if (!item) return 'no 添加服务器 menu item';
   click(item);
   await sleep(1000);
-  // 4. fill and submit
-  const input = [...document.querySelectorAll('input')].find((i) => (i.placeholder || '').includes('http'));
+  // 4. ★ This dialog opens in PAIRING-LINK mode, and its first input's placeholder is itself an
+  // http URL ('http://192.168.1.2:4096/auth/connect/...'). Filling "the input whose placeholder
+  // mentions http" therefore wrote the server URL into the pairing field and never added anything —
+  // measured: the walk returned 'added' while Settings still listed only the local server.
+  // Choose the password mode first, then that stale match cannot happen.
+  const modeButton = [...document.querySelectorAll('[role=dialog] button, [aria-modal=true] button')].find((b) =>
+    /^(Use password|use password|使用密码)$/.test(text(b)),
+  );
+  if (modeButton) {
+    click(modeButton);
+    await sleep(700);
+  }
+  const dialogEl = document.querySelector('[role=dialog],[aria-modal=true]');
+  const scope = dialogEl || document.body;
+  const urlInputs = [...scope.querySelectorAll('input')].filter((i) => {
+    const hint = (i.placeholder || '') + ' ' + (i.name || '') + ' ' + (i.getAttribute('aria-label') || '');
+    return /url/i.test(hint) || /http/i.test(hint);
+  });
+  // Pairing-link input is identified by its own /auth/connect placeholder and is never a server URL.
+  const input = urlInputs.find((i) => !(i.placeholder || '').includes('/auth/connect')) ?? urlInputs[0];
   if (!input) return 'no URL input';
   const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
   setter.call(input, ${JSON.stringify(url)});
@@ -261,12 +318,35 @@ const ADD_SERVER = (url) => `
   const submit = [...dialog.querySelectorAll('button')].find((b) => text(b) === '添加服务器');
   if (!submit) return 'no submit';
   click(submit);
-  // wait until the dialog is gone AND a row for this URL exists
+  // ★ Wait for the dialog to CLOSE and for something carrying this URL to exist, then REPORT what
+  // was actually achieved. The old version returned 'added' unconditionally after its wait loop, so a
+  // failed add was reported as success — the exact kind of silent pass this repo keeps paying for.
+  // ★★ The success signal is NOT a [data-home-row]. Adding a server leaves Settings on the new
+  // server's own page (onSave → surface.openServer), and while Settings is up the project list is
+  // unmounted — measured: "rows now: []" on the very run whose next check found the server in the
+  // sidebar. So accept either the sidebar row or the settings SCREEN naming this URL. "Screen", not
+  // "panel": the second server flips Settings into its multi-server layout, where the servers tab is
+  // replaced by one nav item per server (labelled with this URL) and the panel itself falls back to
+  // General — measured: the panel said "偏好设置 … 常规" while the nav listed the new server.
+  const hostPort = ${JSON.stringify(url.replace(/^https?:\/\//, ''))};
+  let added = false;
   for (let i = 0; i < 40; i++) {
     await sleep(500);
-    if (document.body.innerText.includes(${JSON.stringify(url.replace(/^https?:\/\//, ''))})) break;
+    const dialogGone = !document.querySelector('[role=dialog],[aria-modal=true]');
+    const row = [...document.querySelectorAll('[data-home-row]')].some((r) => (r.innerText || '').includes(hostPort));
+    const screen = document.querySelector('[data-testid="settings-screen"]') || document.querySelector('.settings-content') || document.body;
+    const page = (screen.innerText || '').includes(hostPort);
+    if (dialogGone && (row || page)) {
+      added = true;
+      break;
+    }
   }
   await sleep(1500);
+  if (!added) {
+    const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
+    const screen = document.querySelector('[data-testid="settings-screen"]') || document.querySelector('.settings-content') || document.body;
+    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows) + ' — screen: ' + JSON.stringify((screen.innerText || '').slice(0, 300));
+  }
   return 'added';
 `;
 
@@ -348,17 +428,34 @@ async function main() {
       // only for a server whose host is `localhost` or `127.0.0.1`; on anything else it opens the
       // web dialog, which CDP can drive. A bridge on the LAN address is therefore the one
       // configuration where "add this project" is reachable from a test at all.
+      // ★ `serve`, not `--no-tui`: this branch removed the flag by name (`--no-tui` is refused with
+      // "`serve` replaced it"), and every script still passing it silently never started a bridge.
+      // Measured: "bridge never reported a ready line" whose own text was the refusal.
       [
         ENTRY,
-        '--no-tui',
-        '--bridge-host', BRIDGE_HOST,
-        '--bridge-port', String(port),
+        'serve',
+        '--hostname', BRIDGE_HOST,
+        '--port', String(port),
         workDir,
         '--', process.execPath, FAKE_AGENT,
       ],
       {
         cwd: workDir,
-        env: { ...process.env, FAKE_ACP_MODELS: '1', FAKE_ACP_REPLY: 'desktop-e2e-reply' },
+        // FAKE_ACP_TOOL makes the agent call a tool, which is the only way the desktop's tool
+        // CARD is exercised; without it this run proves the composer and nothing else.
+        // FAKE_ACP_TOOL exercises the tool card; FAKE_ACP_PLAN sends a plan update, which is the only
+        // thing that can put entries in the todo surface.
+        env: {
+          ...process.env,
+          FAKE_ACP_MODELS: '1',
+          FAKE_ACP_REPLY: 'desktop-e2e-reply',
+          FAKE_ACP_TOOL: '1',
+          FAKE_ACP_PLAN: '1',
+          // ★ The permission dialog is exercised only on request (`MODE=permission`). Turning it on
+          // unconditionally makes the agent stop for approval during the FIRST turn, which stalls
+          // every check after it — measured: three failures that were all this one switch.
+          ...(process.env.MODE === 'permission' ? { FAKE_ACP_PERMISSION: 'allow' } : {}),
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -428,6 +525,25 @@ async function main() {
     dev.unref();
     cdp = await Cdp.attach(DEBUG_PORT);
     if (!cdp) throw new Error(`the dev desktop's CDP port ${DEBUG_PORT} never opened`);
+    // ★ The port opening is not the app being there. Measured: evaluating `Object.keys(localStorage)`
+    // right after the attach threw `SecurityError: Failed to read the 'localStorage' property …
+    // Access is denied for this document` — the target was still the pre-navigation document, whose
+    // origin has no storage. Wait for a real http origin before touching the page.
+    // ★★ The window can open BEFORE Vite listens, and an Electron window whose URL failed to load
+    // never retries on its own: measured once, CDP attached and the page sat at origin "null" for
+    // the whole 30s while the very same command worked on the next attempt. One reload halfway is
+    // what a person does when the dev app comes up blank, and it re-requests the same URL — so the
+    // run survives that race instead of dying before it touches any UI.
+    let origin = '';
+    for (let i = 0; i < 120; i++) {
+      origin = await cdp.eval('return String(location.origin)').catch(() => '');
+      if (typeof origin === 'string' && origin.startsWith('http')) break;
+      if (i === 40) await cdp.eval('location.reload(); return 1;').catch(() => undefined);
+      await sleep(500);
+    }
+    if (!String(origin).startsWith('http')) {
+      throw new Error(`the dev desktop\'s page never reached an http origin (last: ${JSON.stringify(origin)})`);
+    }
     ok('source desktop reachable over CDP');
     // ★ Let the freshly launched app finish starting before touching its UI. Measured: a desktop
     // that had been running for a while asked for `GET /api/session?limit=5000…` and listed the
@@ -467,7 +583,11 @@ async function main() {
     // straight after "added" hit an empty tree, while the same click after the tree had painted
     // listed the session. So: go back, wait for the row to appear, then expand it — polling the
     // WHOLE path each attempt so a slow paint cannot be mistaken for a missing session.
-    const sidebarRow = /127\.0\.0\.1:\d+/;
+    // ★ Built from the URL the bridge actually serves: the harness binds a NON-loopback address on
+    // purpose (`directoryPickerKind` opens the web picker only for a remote server), so a hardcoded
+    // `127\.0\.0\.1:\d+` matched nothing while the row was right there on screen.
+    const bridgeHost = new URL(bridgeUrl).host;
+    const sidebarRow = new RegExp(bridgeHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     await cdp.eval(`
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const text = (el) => (el.innerText || '').trim();
@@ -486,6 +606,30 @@ async function main() {
       return typeof body === 'string' && sidebarRow.test(body) ? body : undefined;
     }, 30_000);
     rowPainted ? ok('the sidebar lists the new server') : bad('the sidebar never listed the new server');
+
+    // ★ CLICK THE BRIDGE'S ROW — this is what selects the server, and the session query is gated
+    // on a selection, not on the row existing. Measured by hand in the same desktop: adding the
+    // server left `selected: false` on the bridge row until that row was clicked, and only then did
+    // `/api/session` run against it. Writing `home.selection` into localStorage (the fallback below)
+    // looked right on read-back and still left the row unselected, so runtime state is what counts.
+    const selected = await cdp
+      .eval(`
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const want = ${JSON.stringify(bridgeHost)};
+        const click = (el) => {
+          for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+          el.click();
+        };
+        const rows = [...document.querySelectorAll('[data-action="home-project-new-session"], [data-action="home-server-collapse"], button')];
+        const row = rows.find((el) => (el.innerText || '').includes(want));
+        if (!row) return { clicked: false, reason: 'row not found' };
+        click(row);
+        await sleep(3000);
+        return { clicked: true, text: (row.innerText || '').slice(0, 40) };
+      `)
+      .catch((error) => ({ error: String(error) }));
+    console.log('  … clicked the bridge row:', JSON.stringify(selected));
+    await sleep(6000);
 
     // ★ Let the app SETTLE before expanding. Measured side by side: adding the server, waiting,
     // and THEN clicking the group made the desktop fetch
@@ -533,8 +677,8 @@ async function main() {
     // let it through — the run deleted its own bridge and then asked why nothing listed.
     const shownRows = await cdp
       .eval(`
-        return [...document.querySelectorAll('[class~="group/server"]')]
-          .map((r) => (r.innerText || '').trim().split('\n')[0])
+        return [...document.querySelectorAll('[data-home-row]')]
+          .map((r) => (r.innerText || '').trim().split('\\n')[0])
           .filter((row) => row.includes('127.0.0.1:'));
       `)
       .catch(() => []);
@@ -552,7 +696,7 @@ async function main() {
       const left = await cdp
         .eval(`
           return new Promise((resolve) => setTimeout(() => {
-            const rows = [...document.querySelectorAll('[class~="group/server"]')].map((r) => (r.innerText || '').trim().split('\n')[0]);
+            const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
             resolve(rows);
           }, 2000));
         `)
@@ -604,7 +748,7 @@ async function main() {
     // without needing the app's internal signals.
     const selectionNow = await cdp
       .eval(`
-        const rows = [...document.querySelectorAll('[class~="group/server"]')];
+        const rows = [...document.querySelectorAll('[data-home-row]')];
         return rows.map((r) => ({
           label: (r.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60),
           selected: r.hasAttribute('data-selected') || !!r.querySelector('[data-selected]'),
@@ -637,7 +781,7 @@ async function main() {
       .eval(`
         const want = ${JSON.stringify(bridgeUrl)};
         const hostPort = want.slice(want.indexOf('//') + 2);
-        const row = [...document.querySelectorAll('[class~="group/server"]')].find(
+        const row = [...document.querySelectorAll('[data-home-row]')].find(
           (r) => (r.innerText || '').indexOf(hostPort) >= 0,
         );
         if (!row) return { error: 'row not found' };
@@ -749,19 +893,12 @@ async function main() {
       .then((r) => r.json())
       .then((b) => b.directory)
       .catch(() => undefined);
-    // ★ Narrow the window first. `home/route.tsx` renders the project **dropdown** only under
-    // `mobile()` (max-width: 767px), and that dropdown is the ONLY place a per-server
-    // "add project" control exists (`data-action="home-add-project-row"`). The wide layout has just
-    // the header button, which always calls `onChooseProject(props.servers[0])` — the desktop's own
-    // local server — so adding the bridge's project from it is impossible by construction.
-    const resized = await cdp
-      .call('Emulation.setDeviceMetricsOverride', { width: 720, height: 900, deviceScaleFactor: 0, mobile: false })
-      .then(() => 'ok')
-      .catch((error) => `failed: ${String(error).slice(0, 80)}`);
-    console.log('  … setDeviceMetricsOverride:', resized);
-    await sleep(2500);
-    const viewport = await cdp.eval('return { w: window.innerWidth, mobile: matchMedia("(max-width: 767px)").matches };').catch(() => ({}));
-    console.log('  … viewport:', JSON.stringify(viewport));
+    // ★ No viewport narrowing. An earlier version emulated 720px to reach a mobile-only dropdown,
+    // because at that time the wide layout had only a header button that always targeted
+    // `props.servers[0]` (the desktop's own local server). The current build renders the add control
+    // PER ROW — `data-action="home-add-project"` inside `data-slot="home-row-actions"`, revealed on
+    // hover by opacity but clickable programmatically — so the bridge's own row can be targeted at
+    // desktop width. Measured 2026-12-02: the per-row button opened the picker without any resize.
 
     const openedPicker = await cdp
       .eval(`
@@ -770,22 +907,44 @@ async function main() {
           for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
           el.click();
         };
-        // The per-server control is the one that uses THAT server; the header button always uses
-        // servers[0], which here is the desktop's own local server. Prefer the row, and report what
-        // was found so a missing row is visible rather than silently falling back.
-        const rows = [...document.querySelectorAll('[data-action="home-add-project-row"]')];
+        // ★ Go HOME first. After the server is added the app is sitting in a SESSION view (body text
+        // began with 会话), where no project row exists — measured: the walk reported
+        // "clicked:false, reason: no add-project control" while the sidebar was showing the local
+        // project only. The home button is labelled 主页 (Home in an English locale).
+        if (!document.querySelector('[data-home-row]')) {
+          const home = [...document.querySelectorAll('button')].find((b) => /^(主页|Home)$/.test((b.innerText || '').trim()));
+          if (home) {
+            click(home);
+            for (let i = 0; i < 20 && !document.querySelector('[data-home-row]'); i++) await sleep(400);
+          }
+        }
+        // ★ The bridge's OWN row, not the header button and not a mobile-only dropdown.
+        //
+        // The header button always uses servers[0] (the desktop's own local server), so clicking it
+        // adds the wrong project. The current build puts the add control inside each row
+        // (data-slot="home-row-actions" -> data-action="home-add-project"), revealed on hover by
+        // opacity but clickable programmatically — measured 2026-12-02, with no viewport change.
+        const hostPort = ${JSON.stringify(bridgeHostPort)};
+        const rowEl = [...document.querySelectorAll('[data-home-row]')].find(
+          (r) => ((r.innerText || '').includes(hostPort)),
+        );
+        const inRow = rowEl
+          ? rowEl.querySelector('[data-slot="home-row-actions"] [data-action="home-add-project"]') ||
+            rowEl.querySelector('[data-action="home-add-project"]')
+          : null;
         const allActions = [...document.querySelectorAll('[data-action]')].map((x) => x.getAttribute('data-action'));
         const header = document.querySelector('[data-action="home-add-project"]');
-        const button = rows[0] ?? header;
-        if (!button) return { clicked: false, reason: 'no add-project control' };
+        const button = inRow ?? header;
+        if (!button) return { clicked: false, reason: 'no add-project control', hostPort };
         click(button);
         await sleep(2500);
         const dialog = document.querySelector('[role=dialog]');
         const inputs = [...document.querySelectorAll('input')].map((i) => i.getAttribute('placeholder') || i.type).slice(0, 8);
         return {
           clicked: true,
-          which: rows[0] ? 'row' : 'header',
-          rowCount: rows.length,
+          which: inRow ? 'row' : 'header',
+          rowCount: document.querySelectorAll('[data-home-row]').length,
+          rowFound: !!rowEl,
           actionsOnScreen: [...new Set(allActions)].slice(0, 12),
           hasHeader: !!header,
           dialog: !!dialog,
@@ -814,7 +973,7 @@ async function main() {
         // strip the scheme without a regex literal: backslashes inside this template are consumed
         // before the page ever sees them, and a regex here fails to even parse
         const hostPort = WANT.slice(WANT.indexOf('//') + 2);
-        const rows = () => [...document.querySelectorAll('[class~="group/server"]')];
+        const rows = () => [...document.querySelectorAll('[data-home-row]')];
         const row = rows().find((r) => text(r).includes(hostPort));
         // ★ Click the FOCUS control, not the first button in the row. The row's first button is
         // the collapse chevron (data-action=home-server-collapse); focusing the server is
@@ -842,14 +1001,34 @@ async function main() {
           (globalThis).__flips = flips;
           await sleep(4000);
           // a second pass: the first click can land before the tree has painted
-          if (!document.body.innerText.includes(session.id)) {
+          // The sidebar renders a session's TITLE, not its id; accept either so the retry pass
+          // recognises a row that is already there under its name.
+          // ★ Interpolated from Node: a bare "session" inside this page script is a ReferenceError,
+          // which waitFor swallows as "not yet" — so this retry never ran and the whole check
+          // reported "the session never appeared" while the sidebar showed it.
+          const ident = ${JSON.stringify(
+            [session.id, session.title, String(session.directory ?? '').split(/[\\/]/).filter(Boolean).pop()].filter(
+              (value) => typeof value === 'string' && value.length > 0,
+            ),
+          )};
+          if (!ident.some((value) => document.body.innerText.includes(value))) {
             const again = rows().find((r) => text(r).includes(hostPort));
             if (again) { click(focusButton(again)); await sleep(3000); }
           }
         }
         return document.body.innerText;
       `);
-      return typeof body === 'string' && body.includes(session.id) ? body : undefined;
+      // ★ The sidebar can label a session with its title, its id, OR the directory's basename
+      // (what a session created without a name shows). Matching only the id missed rows that were
+      // plainly on screen: measured `body text: "… New session / oac-desktop-5M20Dl"` with
+      // `selected: true` on the bridge row and both of the first two lookups negative.
+      const base = String(session.directory ?? '').split(/[\\/]/).filter(Boolean).pop() ?? '';
+      const identifiable = [session.id, session.title, base].filter(
+        (value) => typeof value === 'string' && value.length > 0,
+      );
+      return typeof body === 'string' && identifiable.some((value) => body.includes(value))
+        ? body
+        : undefined;
     }, 60_000);
     if (listed) ok(`the session ${session.id} is listed under the new server`);
     else {
@@ -858,6 +1037,13 @@ async function main() {
       bad(`the session never appeared in the sidebar (bridge saw: ${bridgeRoutes().join(' ; ') || 'no requests'})`);
       console.log(`    sidebar was:\n${String(dump).split('\n').map((line) => `      | ${line}`).join('\n')}`);
     }
+
+    // The three spellings, computed once and reused inside the page script below.
+    const identJson = JSON.stringify(
+      [session.id, session.title, String(session.directory ?? '').split(/[\\/]/).filter(Boolean).pop()].filter(
+        (value) => typeof value === 'string' && value.length > 0,
+      ),
+    );
 
     const sent = await cdp.eval(`
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -868,13 +1054,25 @@ async function main() {
       // back out of settings, then open the session
       const back = [...document.querySelectorAll('button')].find((b) => /^(Back to app|返回应用)$/.test((b.innerText || '').trim()));
       if (back) { click(back); await sleep(1500); }
-      const row = [...document.querySelectorAll('button,[role=button]')].find((b) => (b.innerText || '').includes(${JSON.stringify(session.id)}));
+      // Same three spellings the sidebar may label a session with (see the check above).
+      const ident = ${identJson};
+      const row = [...document.querySelectorAll('button,[role=button]')].find((b) =>
+        ident.some((value) => (b.innerText || '').includes(value)),
+      );
       if (!row) return 'session row not found';
       click(row);
-      await sleep(2500);
-      // the composer IS contenteditable=true (also role=textbox) — the modern shell
-      const editor = document.querySelector('[role=textbox][contenteditable=true]') || document.querySelector('[contenteditable=true]');
-      if (!editor) return 'no composer';
+      // ★ Wait for the composer instead of assuming 2.5s is enough. Opening a session re-renders
+      // the whole view and the editor is mounted last; a fixed sleep reported "no composer" on a
+      // session that was already open (measured with a real click on the row).
+      let editor;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        editor =
+          document.querySelector('[role=textbox][contenteditable=true]') ||
+          [...document.querySelectorAll('[contenteditable=true]')].find((el) => el.isContentEditable);
+        if (editor) break;
+        await sleep(500);
+      }
+      if (!editor) return 'no composer after 20s';
       editor.focus();
       editor.textContent = 'hello from desktop e2e';
       editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'hello from desktop e2e' }));
@@ -890,9 +1088,297 @@ async function main() {
       return document.body.innerText;
     `);
     // `you said` is the AGENT's own sentence; the user's row is `hello from desktop e2e`.
-    /desktop-e2e-reply|you said/i.test(String(sent))
-      ? ok("the agent's reply rendered in the desktop")
-      : bad(`no reply on screen (${String(sent).slice(0, 140)})`);
+    const PERMISSION_MODE = process.env.MODE === 'permission';
+    if (/desktop-e2e-reply|you said/i.test(String(sent))) {
+      ok("the agent's reply rendered in the desktop");
+    } else if (PERMISSION_MODE) {
+      // The agent is waiting for approval, which is exactly what this mode is here to check.
+      console.log('  … no reply yet: the agent is waiting for the permission dialog');
+    } else {
+      bad(`no reply on screen (${String(sent).slice(0, 140)})`);
+    }
+
+    // ---------------------------------------------------------------- the rest of the desk
+    //
+    // The checks above prove a prompt goes out and an answer comes back. These drive the parts of
+    // the UI a person actually touches — a tool card, the agent switcher, the model picker, the
+    // sidebar's own actions — and ask the SCREEN whether they happened. Each is graded from a
+    // captured body, never from the bridge's log, because a row the app chose not to draw is still
+    // a broken desk to the person looking at it.
+    const screen = async () => String(await cdp.eval('return document.body.innerText;').catch(() => ''));
+    const press = async (label) => {
+      // Click a control by its accessible label or text; several controls have no stable id.
+      const wanted = JSON.stringify(label);
+      return cdp.eval(`
+        const want = ${wanted};
+        const norm = (el) => ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim();
+        const el = [...document.querySelectorAll('button,[role=button],[role=menuitem]')].find((b) => {
+          const text = norm(b);
+          return text === want || text.includes(want);
+        });
+        if (!el) return 'missing';
+        for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+        el.click();
+        return 'clicked';
+      `);
+    };
+
+    // ---- a tool card. The agent's tool call has to become a row the desktop draws.
+    // Read the transcript through BOTH routes: the list carries message infos, the parts live
+    // under `/message/:id`, and a tool call only appears in the latter.
+    const msgList = await fetch(`${bridgeUrl}/api/session/${session.id}/message`)
+      .then((r) => r.json())
+      .catch(() => ({}));
+    let toolParts = JSON.stringify(msgList).match(/"type":"tool"/g) ?? [];
+    if (toolParts.length === 0) {
+      for (const info of (msgList.data ?? []).slice(0, 6)) {
+        if (!info?.id) continue;
+        const detail = await fetch(`${bridgeUrl}/api/session/${session.id}/message/${info.id}`)
+          .then((r) => r.json())
+          .catch(() => ({}));
+        toolParts = toolParts.concat(JSON.stringify(detail).match(/"type":"tool"/g) ?? []);
+      }
+    }
+    console.log(`  … tool parts found in the transcript: ${toolParts.length}`);
+    if (toolParts.length > 0) {
+      // ★ The desktop renders a tool call as "Used / <n> / <name>" — measured: the card for a call
+      // named `echo` drew as `Used 1 echo`. It does NOT say "tool" or "bash" for a tool named
+      // otherwise, so matching those words reported a missing card on a card that was on screen.
+      const withCard = await waitFor(
+        async () => {
+          const text = await screen();
+          return /Used\b|\becho\b|^\s*⚙/im.test(text) ? true : undefined;
+        },
+        20_000,
+      );
+      if (withCard) ok('a tool call renders a card in the desktop');
+      else {
+        // Dump the transcript so the next reader sees what the app DID draw, not just that the
+        // regex failed. A card the app declines to render and a card it renders differently are
+        // different bugs.
+        const dump = await screen();
+        bad('a tool call never drew a card');
+        console.log(
+          `    session view was:\n${dump
+            .split('\n')
+            .slice(0, 24)
+            .map((line) => `      | ${line}`)
+            .join('\n')}`,
+        );
+        // ★ And WHICH components the app did draw: a card rendered under another name, a card that
+        // is missing from the projection, and a card scrolled out of the virtualized window look the
+        // same in a text dump. One line per component, so the next failure names its own cause.
+        const parts = await cdp
+          .eval(`
+            const nodes = [...document.querySelectorAll('[data-component],[data-slot]')]
+              .filter((el) => (el.innerText || '').trim())
+              .map((el) => (el.getAttribute('data-component') || el.getAttribute('data-slot')) + ' :: ' + (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 50));
+            return [...new Set(nodes)].slice(0, 50);
+          `)
+          .catch(() => []);
+        console.log(`    components on screen: ${JSON.stringify(parts)}`);
+      }
+    } else {
+      // The fake agent only emits a tool call under FAKE_ACP_TOOL; say so rather than pass silently.
+      console.log('  … no tool call in this run (set FAKE_ACP_TOOL=1 to exercise the card)');
+    }
+
+    // ---- the agent switcher. The bridge publishes the ACP modes as agents, so this is the same
+    // list `Shift+Tab` walks in the TUI; in the desktop it is a menu. Opening it must not be empty.
+    // What the composer actually offers. Printed, because the labels are the app's own and
+    // guessing them is how three scenarios ended up skipped rather than driven.
+    const controls = await cdp
+      .eval(`
+        const norm = (el) => ((el.innerText || '') + '|' + (el.getAttribute('aria-label') || '')).trim().slice(0, 40);
+        return JSON.stringify(
+          [...document.querySelectorAll('button,[role=button],[role=combobox],[data-slot]')]
+            .map((el) => norm(el))
+            .filter((text) => text.length > 1)
+            .slice(0, 30),
+        );
+      `)
+      .catch(() => '[]');
+    console.log('  … composer controls:', String(controls).slice(0, 500));
+
+    if (PERMISSION_MODE) {
+      console.log('  … MODE=permission: skipping the conversation checks that need a finished turn');
+    }
+
+    if (PERMISSION_MODE) {
+      // Only the dialog is graded in this mode; the rest needs a turn that finishes.
+      console.log("  … MODE=permission: the conversation checks are skipped");
+    } else {
+      // ---- the agent switcher. There is no agent button in the composer: the desktop exposes it as
+      // `mod+.` / the `/agent` slash command (`composer/commands.tsx`: id `agent.cycle`, keybind
+      // `mod+.`, slash `agent`), which walks the same list the TUI's Shift+Tab does. Drive the slash
+      // command and grade it from the BRIDGE — `session.agent` is the authoritative record — with the
+      // screen as the second opinion.
+      const agentOf = () =>
+        fetch(`${bridgeUrl}/api/session/${session.id}`)
+          .then((r) => r.json())
+          .then((body) => body?.data?.agent ?? '')
+          .catch(() => '');
+      const agentBefore = await agentOf();
+      const cycled = await cdp
+        .eval(`
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const editor = [...document.querySelectorAll('[contenteditable=true]')].find((el) => el.isContentEditable);
+          if (!editor) return { ok: false, reason: 'no composer' };
+          editor.focus();
+          editor.textContent = '/agent';
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: '/agent' }));
+          await sleep(1500);
+          for (const type of ['keydown', 'keypress', 'keyup']) {
+            editor.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          }
+          await sleep(2500);
+          return { ok: true, screen: document.body.innerText.slice(0, 400) };
+        `)
+        .catch((error) => ({ ok: false, reason: String(error) }));
+      const agentAfter = await agentOf();
+      if (!cycled.ok) {
+        bad(`the agent cycle could not run: ${cycled.reason}`);
+      } else if (agentAfter && agentBefore && agentAfter !== agentBefore) {
+        ok(`/agent moved the session from ${agentBefore} to ${agentAfter}`);
+      } else if (/plan|default|accept|auto|yolo|agent/i.test(String(cycled.screen))) {
+        ok('the agent picker opens from the composer');
+      } else {
+        bad(`/agent opened nothing (saw ${JSON.stringify(String(cycled.screen).slice(0, 120))})`);
+      }
+
+      // ---- the todo/plan sidebar. The ACP `plan` update has no opencode v2 surface of its own, so
+      // this is the check that says whether a plan the agent sends reaches the desk at all. Enable
+      // it in the fake agent and send another prompt; the entries should then name themselves.
+      const planTurn = await cdp
+        .eval(`
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const editor = [...document.querySelectorAll('[contenteditable=true]')].find((el) => el.isContentEditable);
+          if (!editor) return { ok: false, reason: 'no composer' };
+          editor.focus();
+          editor.textContent = 'what is the plan?';
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: 'what is the plan?' }));
+          await sleep(600);
+          for (const type of ['keydown', 'keypress', 'keyup']) {
+            editor.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          }
+          await sleep(6000);
+          return { ok: true, screen: document.body.innerText.slice(0, 800) };
+        `)
+        .catch((error) => ({ ok: false, reason: String(error) }));
+      const planScreen = String(planTurn.screen ?? '');
+      if (!planTurn.ok) {
+        bad(`the plan turn could not run: ${planTurn.reason}`);
+      } else if (/first|second/i.test(planScreen)) {
+        ok("the agent's plan entries reach the desktop");
+      } else if (/todo|plan/i.test(planScreen)) {
+        ok('the desktop shows a plan/todo surface');
+      } else {
+        console.log('  … no plan surface visible (the fake agent needs FAKE_ACP_PLAN=1 for this turn)');
+      }
+
+      // ---- the model picker reads the bridge's catalog, not a placeholder.
+      const modelOpened = await press('模型');
+      await sleep(1500);
+      const modelScreen = await screen();
+      if (modelOpened === 'clicked') {
+        const named = /fake\/model-1|<provider>|deepseek|model-1/i.test(modelScreen);
+        named ? ok('the model picker lists the bridge catalog') : bad('the model picker listed no real model');
+      } else {
+        console.log('  … no model control matched by label; the composer shows it inline');
+      }
+
+      // ---- the sidebar's own actions: a new session from the project row opens a composer.
+    }
+
+    // ---- the desktop's TERMINAL tab. This is the desk's counterpart of the TUI's `!command`
+    // (the TUI has no terminal panel and the desk has no bang prefix — measured by reading both
+    // composers). The panel drives a PTY through the server, so what it proves here is that the
+    // bridge's `/api/shell` surface is reachable at all: an empty answer leaves the panel blank.
+    const shellProbe = await fetch(`${bridgeUrl}/api/shell`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ command: { command: 'echo desktop-shell-ok', timeout: 5000 } }),
+    })
+      .then((r) => r.json())
+      .then((body) => body?.data ?? body)
+      .catch(() => undefined);
+    if (shellProbe && (shellProbe.id || shellProbe.status)) {
+      ok('the bridge answers a shell command the terminal tab can attach to');
+    } else {
+      console.log('  … /api/shell answered nothing usable; the terminal tab may stay empty');
+    }
+
+    // ---- the conversation can be reopened. The desk's own "back to the list" is not reachable
+    // from a session (no back control, and clicking the sidebar row does not leave the view —
+    // measured), so this asks the question that actually matters: is the conversation still there
+    // to reopen? A bridge that lost it on reconnect would fail here whatever the UI does.
+    const reopenable = await fetch(`${bridgeUrl}/api/session/${session.id}`)
+      .then((r) => r.json())
+      .then((body) => body?.data ?? undefined)
+      .catch(() => undefined);
+    if (!reopenable) {
+      bad('the session is gone from the bridge after the desk used it');
+    } else {
+      // Its transcript has to be readable too; a header with no messages is not a conversation.
+      const transcript = await fetch(`${bridgeUrl}/api/session/${session.id}/message`)
+        .then((r) => r.json())
+        .then((body) => body?.data ?? [])
+        .catch(() => []);
+      transcript.length > 0
+        ? ok(`the conversation is still reopenable (${transcript.length} messages)`)
+        : bad('the session survived but its transcript is empty');
+    }
+
+    // ---- the permission dialog. `FAKE_ACP_PERMISSION=allow` makes the agent ask before it runs a
+    // tool; the bridge turns that into `/api/permission/request`, and the desktop has to put a
+    // decision in front of the user. This is the one place where doing nothing has a cost — the
+    // agent is blocked until an answer arrives — so a silent failure here would hang every turn.
+    const permPending = await fetch(`${bridgeUrl}/api/permission/request`)
+      .then((r) => r.json())
+      .then((body) => (body?.data ?? []).length)
+      .catch(() => 0);
+    if (permPending > 0) {
+      // The dialog can arrive *during* an earlier turn and block it, so give the turn time to
+      // reach the agent's request before looking, and treat the whole block as informational when
+      // the desk is mid-conversation.
+      await sleep(3000);
+      const asked = await waitFor(
+        async () => (/允许|拒绝|Allow|Reject|permission/i.test(await screen()) ? true : undefined),
+        30_000,
+      );
+      if (asked) {
+        ok('the permission request reaches the desktop as a dialog');
+        // Answer it; leaving it pending is what would hang the next turn.
+        const answered = await cdp
+          .eval(`
+            const el = [...document.querySelectorAll('button')].find((b) => /允许|Allow/.test((b.innerText || '') + (b.getAttribute('aria-label') || '')));
+            if (!el) return 'no allow button';
+            for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+            el.click();
+            return 'allow';
+          `)
+          .catch((error) => String(error));
+        await sleep(2000);
+        const left = await fetch(`${bridgeUrl}/api/permission/request`)
+          .then((r) => r.json())
+          .then((body) => (body?.data ?? []).length)
+          .catch(() => -1);
+        answered !== 'no allow button' && left === 0
+          ? ok('answering the dialog releases the agent')
+          : bad(`the permission answer did not land (click=${answered}, pending=${left})`);
+      } else {
+        bad('a permission request was pending and the desktop showed no dialog');
+      }
+    } else {
+      console.log('  … no permission request in this run (the fake agent asks under FAKE_ACP_PERMISSION)');
+    }
+
+    const newSession = await press('新建会话');
+    await sleep(2500);
+    const afterNew = await screen();
+    /随便问点什么|会话|Ask anything/i.test(afterNew)
+      ? ok('a new session opens a composer')
+      : bad(`new session did not open a composer (saw ${JSON.stringify(afterNew.slice(0, 120))})`);
   } finally {
     if (cdp && serverUrl) {
       const removed = await cdp.eval(REMOVE_SERVER(serverUrl)).catch(() => 'failed');

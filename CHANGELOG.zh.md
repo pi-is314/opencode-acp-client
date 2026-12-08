@@ -8,7 +8,88 @@
 ---
 ---
 
-## Unreleased
+## v0.4.0 — 2026-12-07
+
+> **常驻桥的首个稳定版。** v0.4.0-alpha.1 引入的东西现在在两个平台上都有门控覆盖；TUI 用不到的部分
+> 明确标注为**实验性**，而不是暗示已经完成。
+
+### 要点
+
+#### 一个桥，四种运行方式
+
+同一个 `BridgeServer` 服务 TUI（默认：附加到常驻 service）、`serve`（前台）、`--standalone`（进程内私有）
+和 `service`（一个进程、每个 agent 一个桥、各自端口、登记在 `service.json`）。一套实现、一张会话映射表、
+一条 agent 绑定规则 —— TUI 建的会话就是 desktop/浏览器看到的会话，关终端不会杀掉它。
+
+#### 与原生 opencode 一致的会话语义
+
+`session/load` / `session/resume` 失败**绝不新建会话**：tab 保持"记得但未绑定"，标题不动，用一条 notice
+说明原因，只有第一次 prompt 才会真正创建立；池化 ACP 连接上的逐帧所有权保证未绑定的 tab 不会吃别的会话的
+回放；删除一个会话只释放它自己（同 agent 的其他标签页继续可用）；仅仅"读取"转录不再把 `time.updated`
+刷成现在，`/resume` 的日期因此是真实日期。
+
+#### 边流边渲染的转录
+
+`session.text.*` / `session.reasoning.*` 现在带上协议要求的 `ordinal`，中间文字在流式过程中就出现，而不是
+等到回合结束。权限/表单弹窗打开前会先 flush 开着的文本与思考片段（弹窗上方的说明可见），出 turn 的唤醒
+（后台任务、定时器）会自行结算，不再被折进已完成的消息。子会话是真正的 `SessionRecord`：`<Subagent>` 卡、
+SubagentsTab、子转录与其工具调用、按子会话中断、返回父级都可用。
+
+#### HTTP 面在真实客户端需要的地方补齐
+
+`GET /api/fs/read/*`（web/desktop 文件面板与输入框的文件引用按字节读取）和
+`GET /api/vcs/{status,diff,branch,base}` 与 `POST /api/vcs/init`（git 面板的真实数据）。两者都是下一版的
+地基；见下面的实验性说明。
+
+#### `service get | set | unset` 与 opencode v2.4.6 对齐
+
+`service` 的配置半边现在与上游一致：`service get` 输出**去掉 password** 的漂亮 JSON（remote 路由脱敏为
+`{}`），`get remote` 输出 `true`/`false`，`get env NAME` 输出单个变量，`set env KEY VALUE` 用上游的三个
+位置参数（`--env-value` 保留为别名），`cors` 只接受 http(s) origin，`set` / `unset` 会**先停掉运行中的
+service** 再写配置，下次启动生效 —— 以前改 `port` 只是写文件，旧服务仍在旧端口上跑。`service-config.json`
+里的 password 现在就是 service 自己用的那一个，`pair`、`get password` 与各 agent 桥不会再互相矛盾。登记差异：
+`disabled` 带原因拒绝（没有"不自动启动"开关）、`ports` 可钉多个 agent 的端口、`port` 指**agent** 默认端口、
+`remote` 存每个 agent 的 salt。
+
+#### 可复核的验证
+
+单测 **785 / 60 文件 / 0 skipped**；真实 TUI **25 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
+`restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`，以及 daemon 的两条生命周期：`service-restart`
+（另一个 shell 里 `service restart`，已连接的 TUI 会重连、新桥在同一端口重新接上 agent、经 ACP 回放会话、
+之后还能继续发 prompt）和 `standalone`（`--standalone` 是 launcher 内的私有桥：没有 `service.json`、
+桥的 pid 就是 launcher 的、退出 TUI 端口即关闭，而会话仍因共享 map 能通过 service 恢复）；service 步骤 **17 项**（一个进程里两个 agent
+两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；web UI 用 headless
+Chrome 跑 **17 项**；命令面单独一步 **21 项**（`service start|stop|status|restart` 幂等、`pair`、各类拒绝、
+死注册恢复）。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。
+
+门控在**三个平台**都是绿的 —— macOS（顺序跑两次）、Debian 12、Windows 11；另外在 macOS 上**对
+opencode v2.4.6**也跑通了完整门控（`pnpm verify:version 2.4.6`：同样 785 个单测、23 个 TUI 模式全部在
+2.4.6 自己的屏幕上通过，含 `/usage`）。Windows 跑 14 步：上面除 tmux 专属外的步骤，加 `protocol`、
+四个 PTY 模式（`todo`、`permission`、`cancel`、`restore-tab`），以及"本次运行没有留下任何桥/agent/假 TUI"。
+
+### 验证矩阵新增两个真实 agent
+
+`hermes acp` 与 `kiro-cli acp` 现在同时出现在两个真实 agent 矩阵里（屏幕级的 `e2e-agent-matrix.sh` 与
+跨 TUI 的 `e2e-matrix-real.mjs`）。两者都端到端跑过：各三轮、历史完整、每行都记录了真实模型。配置说明在
+README 与 [docs/AGENT-CAPABILITIES.zh.md](docs/AGENT-CAPABILITIES.zh.md)：Hermes 从 `~/.hermes` 读 provider，
+Kiro 复用 `kiro-cli login`（或 `KIRO_API_KEY`），未登录的 Kiro 可能在 `initialize` 上挂住而不是回认证错误。
+两者都可在验证器里**私有安装**（`OAC_VERIFY_INSTALLER_AGENTS`），矩阵用临时的 `HERMES_HOME` / `KIRO_HOME`
+隔离状态。
+
+### 实验性：web UI 与 desktop
+
+它们能和你的 agent 对话 —— 会话、prompt、流式、权限、表单 —— 但它们有、TUI 没有的那些面（文件树、
+git/diff 面板、终端标签、设置/账号页）**还不完整**。本版如实标注，而不是暗示已经对齐。
+**下一个版本完善它们**，缺失的路由清单见 [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)。
+
+### 测试基础设施
+
+场景测试拆成四个可并行的域文件（155 个测试，约 25s，原 ~75s）；把"等时长"的断言换成了成文的**等待策略**
+（这类断言此前让门控红了六次）；并行门控的每个槽位有自己的 HOME 与状态根；并修掉负载暴露的三个 harness
+缺陷（就绪探针接受了外来服务器的 404、epilogue 截图抢在改写前、headless Chrome 泄漏了 462 个进程组）。
+
+---
+
 
 ### 真 agent 验证矩阵多了两个 agent
 
@@ -26,6 +107,58 @@ Hermes 的 provider 来自 `~/.hermes`，Kiro 复用 `kiro-cli login`（或 `KIR
 除非显式 `OAC_VERIFY_ALLOW_GLOBAL=1`，否则该 cell 跳过，所以默认不会落到机器上的全局 CLI。
 真正运行时，矩阵用一次性的 `HERMES_HOME` / `KIRO_HOME` 隔离状态，只按引用共享操作者的配置/登录态，
 不写真实 agent 的存储。
+
+---
+
+## v0.4.0-alpha.1
+
+> **预发布版本。** 不会发到 `latest`；稳定线仍停在 v0.3.1。
+
+### 亮点
+
+#### 一个进程服务所有 agent
+
+`supervisor` 和每个 agent 各自的 daemon 现在是**一个 `service` 进程**。它持有每个 agent 一个桥，
+各自在自己的端口上应答，并把它们列在 `service.json` 的 `agents` 里。文件保留了 opencode 自己的
+五个字段（`id`、`version`、`url`、`password`、`pid`），一字不差 —— 已经认得 opencode 那个
+`service.json` 的读取方不需要任何新代码。
+
+`--standalone` 和 `serve` 仍然是各自进程里的独立 server，和 opencode 一样。其余情况都挂到共享的
+service 上。
+
+代价是真的，也写下来了：现在一个 agent 崩溃可能带走整个 service —— 正因为如此，它装了进程级的兜底
+守卫，只记日志、绝不退出。段错误和 OOM 杀掉仍然是操作系统的事。
+
+#### `serve` 自带 web UI
+
+opencode 的 `serve` **本身就是**那个 web server —— 页面就在它的二进制里 —— 所以它从来不需要一个
+"页面从哪来"的 flag。我们有，而且那两个（`--web-proxy`、`--web-password`）是我们的 help 里唯一
+opencode 没有的东西。
+
+`serve` 现在自己发页面：它为一个 `opencode serve` 取字节（有 service 在跑时全机共用一个，否则自己
+起一个），自己挑端口，自己生成密码写进 `service.json`。loopback 调用方从不带它 —— 这是
+`opencode serve` 自己的规则 —— 所以 TUI、desktop 和本机浏览器都直接能用。
+
+**help 里现在没有任何 opencode 没有的 flag。** 那两个仍然可解析，作为内部参数：service 用它们告诉
+每个桥页面从哪来，web 测试用它们注入一个 v1 helper 去证明版本门控会拒绝它。
+
+### 同时修掉的
+
+- `oc-acp-client daemon -- <agent>` 宣布了一个叫 `node-no-tui` 的 agent：它把已删除的 `--no-tui`
+  塞进 argv，解析器把那个裸词当成了 agent。
+- `--standalone -s <id>` 根本起不来。`-s` 禁止 `-- <agent>`（会话决定 agent），而 `--standalone`
+  又要求一个，两者互斥，于是每一种 resume 形态的私有启动都在第一行就死了。agent 现在从会话映射表取。
+- 没有 `opencode` 二进制会把整个 `serve` 带走：`spawn` 失败会在子进程上发 `error`，而未处理的
+  `error` 事件是一次抛出。现在页面自己失败，`/api/*` 照常应答。
+
+### 验证
+
+完整门控，macOS：类型检查、**566 个单测 / 0 跳过**、355 个文档链接、spec conformance（32 通过 /
+20 说明 / 0 失败）、smoke（20 场景）、entry、service 端到端那一步（**17 项**，包括杀掉一个 agent
+的 ACP 子进程并证明另一个照常应答）、无头浏览器里的 web UI（15 项）、所有真 TUI 模式、以及
+epilogue（12/0）。真 agent 矩阵跑了 9 个 agent，0 失败。
+
+---
 
 ## v0.3.1
 

@@ -6,6 +6,14 @@
 > defects are not recorded in this repository; they live in a local, version-control-excluded
 > document together with their reproductions and causes.
 
+
+## The web UI and the desktop are experimental (v0.4.0)
+
+Status: **declared, not hidden.** The bridge serves the conversation API they need and can serve
+the compiled web page; the surfaces they have and the TUI does not (file tree, git/diff panels,
+terminal tab, settings/account screens) are incomplete — 89 of the published 161 routes are not
+matched. The list, by domain, and the order to take it, are in [ROADMAP.md](ROADMAP.md) §4.
+Do not treat these clients as supported for panel-level work until that section is done.
 ## A round of messages disappears while you type 🟡 (observed, not reproduced, not located)
 
 **Symptom.** While typing in the composer, the **most recent completed exchange** (the last user
@@ -206,3 +214,35 @@ Hypothesis (to verify, not yet measured): dsh's `tool_call` frame carries no usa
 chain (`update['name']` → title → kind → `'tool'`) ends up on a value that stringifies to `{`, or
 the TUI's shell row takes `input.command` from an object. Measure with
 `OPENCODE_ACP_CLIENT_TRACE=1` before changing anything.
+
+## kimi: turns it starts itself are invisible over ACP — upstream bug, fix in review
+
+**Symptom (both reported by the owner, reproduced locally against kimi-code 2.8.1).**
+
+1. A background task finishes, kimi runs a turn of its own to report it, and the screen shows
+   nothing.
+2. A prompt queued during that turn is answered immediately with an empty `end_turn`, runs later as
+   its own invisible turn, and the user sees their message with no reply.
+
+**This is kimi's bug, and it is filed.** `MoonshotAI/kimi-code`:
+
+| # | What | State |
+|---|---|---|
+| **#4109** | *turns Kimi starts itself (background task results, CronCreate) **send no `session/update` events*** — "a `session/prompt` sent while such a turn is running is answered at once with `stopReason: "end_turn"` and no content" | open |
+| #5095 | the same class, background-task notifications | open |
+| **#4944** | *autonomous turns **drop output**, settle queued prompts early* — "a follow-up returns an empty `end_turn` immediately" | open |
+| #5693 | `session/prompt` resolves early when `turn.ended` carries `continuation: "turn"` | open |
+| **#5271**, **#5697** | the fixes for #5095 and #5693 | **open PRs, not merged** |
+
+★ **Our measurements agree with the reports, in detail.** `kimi acp` + a `run_in_background` Bash
+against this bridge: the task's own `output.log` contains its output, kimi's `wire.jsonl` shows a
+turn with `origin.kind = "task"` that produces `content.part` text and `turn.ended reason=completed`
+— and the ACP wire carries **only `usage_update`** for it, never an `agent_message_chunk`.
+
+**The bridge is not dropping these.** `dispatchTurnEvent` in kimi filters them by `driverFor`
+(#4944 says so in as many words), and kimi's own ACP reference documents the opposite behaviour —
+*"kimi acp sends the reply and tool calls to the IDE through `session/update`, even after the
+previous `session/prompt` has ended"*. Documented intent, unimplemented path.
+
+**Do not work around it here.** Nothing a client can do makes a turn it is never told about
+visible. Watch #5271 and #5697.

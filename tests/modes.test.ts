@@ -807,7 +807,15 @@ describe('an eager shell that is never used must not be remembered', () => {
   // reported by the owner against 0.3.0. A session the user never adopted or typed into is not a
   // conversation, and `ls` must not grow one every time the client starts.
   const startEager = async () => {
-    const { env: mergedEnv, mapPath } = isolatedMapEnv();
+    // ★ The fake agent must advertise a catalogue, or `waitForCatalog()` below can never return
+    // early: it waits for `agentConfigReady`, i.e. a non-empty `configOptions` from `session/new`
+    // (src/server.ts's `waitForCatalog` → `AcpClient.hasCatalog()`), and with none it burns the
+    // whole 12 s deadline — 60% of this file's 20 s `testTimeout`. Measured on the Windows VM with
+    // per-step timing: `waitForCatalog` returned after **12 046 ms** and the rest of the test took
+    // 150 ms, so under any load the tail crossed 20 s and the test timed out while doing nothing
+    // wrong. With `FAKE_ACP_MODELS: '1'` (what every other test in this file passes) the same call
+    // returns in **244 ms**.
+    const { env: mergedEnv, mapPath } = isolatedMapEnv({ FAKE_ACP_MODELS: '1' });
     const server = new BridgeServer({
       command: process.execPath,
       args: [FAKE_AGENT],
@@ -825,9 +833,14 @@ describe('an eager shell that is never used must not be remembered', () => {
 
   // The map's shape is `{ <visibleId>: { acpSessionId, directory, … } }` — a flat object keyed by
   // the id the client was shown, not a wrapper with a `sessions` array.
-  const mapEntries = (mapPath: string): Array<{ provisional?: boolean }> => {
+  const mapEntries = (
+    mapPath: string,
+  ): Array<{ provisional?: boolean; createdAt?: number; updatedAt?: number }> => {
     try {
-      const parsed = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { provisional?: boolean }>;
+      const parsed = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<
+        string,
+        { provisional?: boolean; createdAt?: number; updatedAt?: number }
+      >;
       return parsed && typeof parsed === 'object' ? Object.values(parsed) : [];
     } catch {
       return [];
@@ -857,13 +870,24 @@ describe('an eager shell that is never used must not be remembered', () => {
     const { url, mapPath } = await startEager();
     const sessionId = await createSession(url);
     await promptAndWaitReply(url, sessionId, 'this one counts');
-    // The write happens on the prompt path (`noteUsed`), and the reply can settle a beat before
-    // the flush lands — poll rather than assume ordering the bridge does not promise.
+    // ★ Assert what "used" MEANS, not that a row exists.
+    //
+    // `startEager()` already writes a row for the warmed agent — the sibling test above asserts
+    // exactly that — so `length > 0` passes even if `noteUsed` were deleted entirely. What only an
+    // accepted prompt does is move `updatedAt` past `createdAt` (`listSessions` ranks by it), so
+    // that is the difference to check.
+    //
+    // The write happens on the prompt path (`noteUsed`), and the reply can settle a beat before the
+    // flush lands — poll rather than assume an ordering the bridge does not promise.
+    const used = (): boolean =>
+      mapEntries(mapPath).some(
+        (row) => typeof row.updatedAt === 'number' && typeof row.createdAt === 'number' && row.updatedAt > row.createdAt,
+      );
     const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline && mapRows(mapPath).length === 0) {
+    while (Date.now() < deadline && !used()) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    expect(mapRows(mapPath).length).toBeGreaterThan(0);
+    expect(used()).toBe(true);
   });
 });
 

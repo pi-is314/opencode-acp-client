@@ -22,6 +22,43 @@ opencode v2 TUI ──HTTP + SSE──▶ opencode-acp-client ──ACP stdio─
 command palette, its session tabs — and want to keep using that interface while driving an agent
 that is **not** opencode's own.
 
+## If you already use opencode v2
+
+The command surface is opencode v2's **word for word**, with **one** addition: every command that
+starts a context takes `-- <acp agent>` at the end, because there is no built-in agent here. Learn
+that one rule and everything you already type keeps working.
+
+| you type today | here |
+|---|---|
+| `opencode` | `oc-acp-client -- dsh --profile acp` |
+| `opencode serve` | `oc-acp-client serve -- qwen --acp` |
+| `opencode -c` / `opencode -s ses_…` | `oc-acp-client -c` / `oc-acp-client -s ses_…` — **no `--`**: the agent comes from the session map |
+| `opencode service start\|status\|restart\|stop` | identical |
+| `opencode pair` | identical (one link per agent, because we serve several) |
+| `opencode upgrade`, `session list`, `--server`, `--standalone`, `--auto`, `--prompt`, `--log-level` | identical |
+
+Commands that operate on **opencode's own** server/data (`models`, `api`, `mcp`, `plugin`, `debug`,
+`auth`, `session delete|export|import`, …) either do not exist here or are refused **by name with the
+reason** — forwarding them would have opencode answer about *its* server, which is a different product.
+The row-by-row register is [docs/UPSTREAM-DELTAS.md](docs/UPSTREAM-DELTAS.md).
+
+## The bridge is a resident daemon
+
+`oc-acp-client -- <agent>` does **not** run the bridge inside the TUI's process. It ensures a
+background **service** — one process, one bridge per agent, each on its own port — and attaches the
+TUI to it:
+
+- **Closing the terminal does not end the conversation.** The agent and its sessions keep running;
+  `-s <id>` / `-c` reattach, and a desktop or a browser keeps its connection. That is the difference
+  between "an ACP client" and "a TUI that happens to speak ACP".
+- `service start | status | restart | stop` manage it. `restart` puts every agent back on the port its
+  clients are retrying; an attached TUI reconnects, replays the session over ACP and keeps working —
+  measured, and now a gate mode (`service-restart`).
+- `pair` prints the service password and a tokenised link per agent.
+- **`--standalone` opts out**: a private bridge inside the launcher process, for one TUI, gone when
+  that TUI exits. That is the pre-daemon (0.3.1) behaviour, kept for exactly that use; its sessions
+  still land in the shared map, so they can be resumed by the service later.
+
 ## Install
 
 ### 1. Install opencode v2 first
@@ -96,6 +133,85 @@ agent's models" came from. So the TUI's tab layout is isolated per agent
 (`~/.opencode-acp-client/opencode/<agent-slug>/`), and a session belonging to another agent is
 refused (`404`). `--` is for a **new** session only.
 
+> ★ **The web UI and the desktop are EXPERIMENTAL in this release.** The bridge serves the HTTP API
+> they need for the conversation itself (sessions, prompts, streaming, permissions, forms), and it can
+> serve the compiled web UI from its own origin. It does **not** yet implement every surface those
+> clients have and the TUI does not — the file tree, the git/diff panels, the terminal tab, and the
+> settings/account screens are **incomplete** (some routes exist, most do not). Use them to talk to
+> your agent; do not expect panel-for-panel parity with the TUI. **The next version is the one that
+> completes those surfaces** (see [docs/ROADMAP.md](docs/ROADMAP.md)).
+
+### Using the opencode web UI
+
+The same interface is also a web page, served by `serve` from its own origin:
+
+```bash
+oc-acp-client serve --port 8765 . -- qwen --acp
+```
+
+Open `http://127.0.0.1:8765/`; it behaves like the desktop. **Nothing else to start** — the page's
+bytes are opencode's compiled web UI, so `serve` starts an `opencode serve` for them on first use
+(one per machine when a service is running, one of its own otherwise) and re-serves it on its own
+address. The API is still the bridge's, so the page talks to your agent rather than to opencode's own
+sessions.
+
+A password is generated per run and kept beside opencode's own in `service.json`. It is asked only of
+requests from other machines: loopback callers — the TUI, the desktop, a browser on this machine —
+never present it, which is exactly what a real `opencode serve` does. Set
+`OPENCODE_WEB_PASSWORD` to choose your own.
+
+### Using opencode desktop
+
+The desktop speaks the same HTTP API as the TUI, so it can talk to this bridge. Start one, then
+point the desktop at it:
+
+```bash
+oc-acp-client serve --port 8765 . -- qwen --acp
+```
+
+It prints one line with the address it is serving — `http://127.0.0.1:8765` — and that is the server
+to add in the desktop. From there it is ordinary desktop use: add the project, open a conversation.
+
+**The bridge keeps running until you stop it.** It has no way of knowing the desktop closed, so
+when you are done:
+
+```bash
+oc-acp-client service status            # what is running: pid, agent, directory, URL
+oc-acp-client service stop          # stop it (add <pid> or --all when there are several)
+```
+
+`stop` shuts the agent down with the bridge, so nothing is left behind.
+
+**One bridge, one agent**, same as the TUI — two agents means two bridges on two ports, which is
+also how the desktop shows them as two servers.
+
+★ `serve --hostname 0.0.0.0` accepts connections from other machines and **has no authentication**;
+keep the default `127.0.0.1` unless you know the network is trusted.
+
+### The bridge runs in the background
+
+`oc-acp-client -- <agent>` attaches the TUI to a **service** — one background process that serves
+each agent on its own port — so closing the terminal no longer drops a desktop or a browser that was
+connected to the same agent:
+
+```bash
+oc-acp-client -- qwen --acp          # TUI + a service that outlives it
+oc-acp-client service status         # what is running: the service, each agent, their URLs
+oc-acp-client service stop           # stop the service and every agent inside it
+```
+
+The shape is opencode's: one background server, `--standalone` for a private one, `serve` for a
+server in the foreground. The difference is `agents` — ACP is one connection per agent program, so
+this service answers on one port per agent instead of a single port.
+
+**`serve` is unchanged** — it still runs a server in the foreground, which is what scripts
+and systemd units expect. Use it, or `--standalone`, when you want the bridge tied to one process.
+
+A second launch for the same agent reuses the port it already has instead of starting another
+(~150 MB each). The agent is identified by the command you typed, resolved first, so `qwen --acp`
+and `/opt/homebrew/bin/qwen --acp` are one agent; `--name` settles the cases no rule can (a wrapper
+script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
+
 ## Common options
 
 | Option | Meaning |
@@ -103,9 +219,12 @@ refused (`404`). `--` is for a **new** session only.
 | `<directory>` | the working directory (opencode's spelling; `--directory` / `-C` also forward to the TUI) |
 | `-s <id>` / `--session <id>` | resume that session |
 | `-c` / `--continue` | resume the most recent session in this directory |
-| `--no-tui` | serve the HTTP/SSE surface only, without the TUI |
-| `--bridge-port <n>` | serve on this port only (implies `--no-tui`) |
-| `--bridge-log <path>` | where the bridge log goes |
+| `serve` | serve the HTTP/SSE surface only, without the TUI |
+| `serve` | be the bridge in the foreground (no TUI). Takes opencode's `--port` / `--hostname` / `--cors`; `serve` / `serve --hostname` still work as its old spellings |
+| `serve --port <n>` | pin the port and run no TUI — the old name for `serve`, still accepted |
+| `--server <url>` | attach the TUI to a bridge that is already running |
+| `--standalone` | run a private bridge in this process, instead of the shared service |
+| `OPENCODE_ACP_CLIENT_LOG=<path>` | where the bridge log goes |
 | `$OPENCODE_BIN` | the opencode v2 binary |
 
 **These are the only options that reach the TUI** (with opencode v2's own semantics, not ours):
@@ -119,15 +238,37 @@ refused (`404`). `--` is for a **new** session only.
 | `-c` / `--continue` | forwarded verbatim — the TUI reads its own remembered session list |
 | `-s <id>` / `--session <id>` | **the bridge resolves it first**: it accepts the `ses_…` you were shown, then hands the TUI a `--session` |
 
-`--server` / `--standalone` are ours (the bridge *is* that server) — they are dropped, **not**
-forwarded. Nothing else goes to the TUI: subcommands like `auth`, `plugin` and `upgrade` pass
-straight through to the opencode **binary** instead (see below).
+`--server <url>` and `--standalone` are ours and are **not** forwarded:
+
+| Flag | What it does |
+|---|---|
+| `--server <url>` | attach the TUI to a bridge that is already running. It is probed first (one `/api/health`, 5 s) so a typo says `could not reach a bridge at …` instead of filling the screen with failures. A different opencode version is a **warning**, not a refusal — as in opencode. The password, if the bridge wants one, comes from `OPENCODE_PASSWORD`. |
+| `--standalone` | run a **private** bridge in this process instead of the shared service's. It ends when the TUI does, and it never touches the shared one — so a machine already serving an agent is undisturbed. Refused together with `--server`. |
+
+Nothing else goes to the TUI: subcommands like `auth`, `plugin` and `upgrade` pass straight through
+to the opencode **binary** instead (see below).
 
 `--help` prints opencode v2's own help first, then this tool's section.
 
 **Subcommands**: `models` / `api` / `session` go through the bridge (the answer belongs to the
 agent you attached); the rest (`auth`, `plugin`, `upgrade`, `debug`, …) pass straight through to
-opencode. `ps` lists the bridge processes this tool has started.
+opencode.
+
+Our own subcommands, all of them about the background service:
+
+| Command | What it does |
+|---|---|
+| `serve` | the bridge in the foreground (what `serve` used to be) |
+| `service start` / `stop` / `status` | manage the service that owns every agent's bridge. `status` is where you see which agents are being served, and on what port |
+| `pair [-- <agent>]` | print the service password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
+| `ps [-- <agent>]` | the bridges running right now |
+| `stop [<pid> \| --all]` | stop them (with the service running, `stop` takes every bridge it owns) |
+| `session list [-- <agent>]` | the conversations this tool remembers (`session list` and `ls` are aliases) |
+| `upgrade` | update this package |
+
+Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `session list` and `pair`. It used to
+accept a fragment (`--agent kimi` finding `kimi acp`), which matched `acp` against every agent at
+once; `--agent` is now refused with that explanation, and `grep` does partial matching better.
 
 ## Platforms and versions measured
 

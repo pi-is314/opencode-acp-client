@@ -151,7 +151,7 @@ cell() {
   cat >"$WORK/$name.sh" <<EOF
 #!/bin/bash
 cd "$dir"
-exec env $extra_env ${OPENCODE_CONFIG_DIR:+OPENCODE_CONFIG_DIR="$OPENCODE_CONFIG_DIR"} OPENCODE_ACP_CLIENT_SESSION_MAP="$map" OPENCODE_BIN="$OC" node "$HERE/dist/index.js" --bridge-log "$log" -- $agent
+exec env $extra_env ${OPENCODE_CONFIG_DIR:+OPENCODE_CONFIG_DIR="$OPENCODE_CONFIG_DIR"} OPENCODE_ACP_CLIENT_SESSION_MAP="$map" OPENCODE_BIN="$OC" OPENCODE_ACP_CLIENT_LOG="$log" node "$HERE/dist/index.js" -- $agent
 EOF
   chmod +x "$WORK/$name.sh"
   tmux kill-session -t "$session" 2>/dev/null
