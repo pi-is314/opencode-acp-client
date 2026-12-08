@@ -21,6 +21,38 @@ opencode v2 TUI ──HTTP + SSE──▶ opencode-acp-client ──ACP stdio─
 **适合谁用**：喜欢、习惯了 opencode v2 的 TUI 的人 —— 熟悉它的按键、命令面板、会话 tab ——
 希望继续用这套界面，同时驱动一个**不是 opencode 自己的** agent。
 
+## 如果你本来就用 opencode v2
+
+命令面和 opencode v2 **逐字一致**，只多**一条**规则：凡是"启动一个上下文"的命令，末尾加
+`-- <acp agent>` —— 因为这里没有内建 agent。记住这一条，你原来会敲的命令就都还是那样。
+
+| 你今天敲的 | 这里 |
+|---|---|
+| `opencode` | `oc-acp-client -- dsh --profile acp` |
+| `opencode serve` | `oc-acp-client serve -- qwen --acp` |
+| `opencode -c` / `opencode -s ses_…` | `oc-acp-client -c` / `oc-acp-client -s ses_…` —— **不加 `--`**：agent 从会话映射表里取 |
+| `opencode service start\|status\|restart\|stop` | 完全一致 |
+| `opencode pair` | 完全一致（每个 agent 一条链接，因为这里同时服务多个） |
+| `opencode upgrade`、`session list`、`--server`、`--standalone`、`--auto`、`--prompt`、`--log-level` | 完全一致 |
+
+那些操作 **opencode 自己**服务端/数据的命令（`models`、`api`、`mcp`、`plugin`、`debug`、`auth`、
+`session delete|export|import` …）在这里要么不存在，要么**点名拒绝并说明原因** —— 转发过去只会让
+opencode 回答它自己的服务器，那是另一个产品。逐行对照表在
+[docs/UPSTREAM-DELTAS.zh.md](docs/UPSTREAM-DELTAS.zh.md)。
+
+## 桥是一个常驻 daemon
+
+`oc-acp-client -- <agent>` **不会**把桥塞进 TUI 的进程里。它会确保一个后台 **service** ——
+一个进程、每个 agent 一个桥、各自端口 —— 然后把 TUI 接上去：
+
+- **关掉终端不会结束对话。** agent 和它的会话继续跑；`-s <id>` / `-c` 随时接回，desktop 或浏览器也
+  不会掉线。这是"一个 ACP 客户端"和"一个恰好会说 ACP 的 TUI"的区别。
+- `service start | status | restart | stop` 管理它。`restart` 会把每个 agent 放回客户端正在重试的端口；
+  已连接的 TUI 会重连、经 ACP 回放会话并继续可用 —— 已实测，且已是一个门控模式（`service-restart`）。
+- `pair` 打印 service 密码和每个 agent 的带 token 链接。
+- **`--standalone` 是退出这套机制的开关**：launcher 进程内的私有桥，只服务一个 TUI，TUI 退出即消失。
+  这就是 daemon 之前（0.3.1）的行为，为这个用途保留；它的会话仍写共享映射表，之后可被 service 恢复。
+
 ## 安装
 
 ### 第一步：先装 opencode v2

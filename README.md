@@ -22,6 +22,43 @@ opencode v2 TUI ──HTTP + SSE──▶ opencode-acp-client ──ACP stdio─
 command palette, its session tabs — and want to keep using that interface while driving an agent
 that is **not** opencode's own.
 
+## If you already use opencode v2
+
+The command surface is opencode v2's **word for word**, with **one** addition: every command that
+starts a context takes `-- <acp agent>` at the end, because there is no built-in agent here. Learn
+that one rule and everything you already type keeps working.
+
+| you type today | here |
+|---|---|
+| `opencode` | `oc-acp-client -- dsh --profile acp` |
+| `opencode serve` | `oc-acp-client serve -- qwen --acp` |
+| `opencode -c` / `opencode -s ses_…` | `oc-acp-client -c` / `oc-acp-client -s ses_…` — **no `--`**: the agent comes from the session map |
+| `opencode service start\|status\|restart\|stop` | identical |
+| `opencode pair` | identical (one link per agent, because we serve several) |
+| `opencode upgrade`, `session list`, `--server`, `--standalone`, `--auto`, `--prompt`, `--log-level` | identical |
+
+Commands that operate on **opencode's own** server/data (`models`, `api`, `mcp`, `plugin`, `debug`,
+`auth`, `session delete|export|import`, …) either do not exist here or are refused **by name with the
+reason** — forwarding them would have opencode answer about *its* server, which is a different product.
+The row-by-row register is [docs/UPSTREAM-DELTAS.md](docs/UPSTREAM-DELTAS.md).
+
+## The bridge is a resident daemon
+
+`oc-acp-client -- <agent>` does **not** run the bridge inside the TUI's process. It ensures a
+background **service** — one process, one bridge per agent, each on its own port — and attaches the
+TUI to it:
+
+- **Closing the terminal does not end the conversation.** The agent and its sessions keep running;
+  `-s <id>` / `-c` reattach, and a desktop or a browser keeps its connection. That is the difference
+  between "an ACP client" and "a TUI that happens to speak ACP".
+- `service start | status | restart | stop` manage it. `restart` puts every agent back on the port its
+  clients are retrying; an attached TUI reconnects, replays the session over ACP and keeps working —
+  measured, and now a gate mode (`service-restart`).
+- `pair` prints the service password and a tokenised link per agent.
+- **`--standalone` opts out**: a private bridge inside the launcher process, for one TUI, gone when
+  that TUI exits. That is the pre-daemon (0.3.1) behaviour, kept for exactly that use; its sessions
+  still land in the shared map, so they can be resumed by the service later.
+
 ## Install
 
 ### 1. Install opencode v2 first
