@@ -127,11 +127,20 @@ try {
     pairAgent.text.trim(),
   );
 
+  // `--remote` is a supported flag (the service derives a tunnel address per agent when
+  // `service set remote true` ran); without that config the links fall back to the local origin,
+  // which is still a successful invocation. `--yes` is the flag with no counterpart here.
   const pairRemote = run(['pair', '--remote']);
   check(
-    '`pair --remote` refuses (this tool has no tunnel provider) instead of silently doing nothing',
-    pairRemote.code !== 0 && /tunnel provider|not supported/i.test(pairRemote.text),
-    `exit ${pairRemote.code}: ${pairRemote.text.trim()}`,
+    '`pair --remote` is accepted (a documented flag, not a silent no-op)',
+    pairRemote.code === 0 && /Password:/.test(pairRemote.text),
+    `exit ${pairRemote.code}: ${pairRemote.text.trim().slice(0, 160)}`,
+  );
+  const pairYes = run(['pair', '--yes']);
+  check(
+    '`pair --yes` refuses (it answers a confirmation prompt this CLI does not have)',
+    pairYes.code !== 0 && /not supported/i.test(pairYes.text),
+    `exit ${pairYes.code}: ${pairYes.text.trim()}`,
   );
 
   const pairUrl = run(['pair', '--url', 'https://bridge.example']);

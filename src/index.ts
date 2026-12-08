@@ -161,6 +161,7 @@ interface ParsedArgs {
   /** `serve`: the foreground bridge (opencode's name for `--bridge-port`). */
   serveCommand: boolean;
   /** `pair --remote`: print the tunnel address instead of the local one. */
+  pairRemote?: boolean;
   /** `pair --url <base>`: build the links against this origin instead of the server's own. */
   pairUrl?: string;
   /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
@@ -444,6 +445,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let serviceMode = false;
   /** `pair --url <base>`. */
   let pairUrl: string | undefined;
+  /** `pair --remote`: print the tunnel address instead of the local one (`service set remote true`). */
+  let pairRemote = false;
   /** `--server <url>`: attach the TUI to a bridge that is already running. */
   let serverUrl: string | undefined;
   /** `serve`: the foreground bridge, spelled the way opencode spells it. */
@@ -783,10 +786,20 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     // ★ `serve --service` — opencode's own spelling: its service command is built as
     //   `[...selfCommand(), "serve", "--service"]` (`packages/cli/src/services/service-config.ts`).
-    // ★ opencode's `pair` flags. `--url` we honour (a base to build the links from); `--remote` and
-    //   `-y` need a tunnel service this project has no counterpart for, so they are refused BY NAME
-    //   with the reason rather than swallowed — a flag that silently does nothing is worse than one
-    //   that says it cannot.
+    // ★ opencode's `pair` flags. `--url` and `--remote` are both honoured: `--url` builds the links
+    //   against an address you reach, and `--remote` prints the tunnel address the service derived
+    //   (`service set remote true`, `src/remote.ts` via `@opentunnel/client`). `--yes`/`-y` are
+    //   refused BY NAME — they answer a confirmation prompt this CLI does not have, and a flag that
+    //   silently does nothing is worse than one that says it cannot.
+    //
+    //   ★ This used to consume `--remote` into a dead flag and then reach a refusal that repeated
+    //   `--remote` too: the branch below returned early, so the sentence was unreachable, and a
+    //   later "cleanup" that deleted the setter turned a documented feature into a refusal. The
+    //   register in docs/UPSTREAM-DELTAS.md is the authority: `--remote` is added, `--yes` is not.
+    if (bridgeCommand === 'pair' && arg === '--remote') {
+      pairRemote = true;
+      continue;
+    }
     if (bridgeCommand === 'pair' && (arg === '--url' || arg.startsWith('--url='))) {
       const urlValue = arg === '--url' ? String(argv[++index] ?? '') : arg.slice('--url='.length);
       // Mirrors opencode's `--url` rule: a printed link must not carry credentials, a query or a
@@ -798,7 +811,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
       continue;
     }
-    if (bridgeCommand === 'pair' && (arg === '--remote' || arg === '--yes' || arg === '-y')) {
+    if (bridgeCommand === 'pair' && (arg === '--yes' || arg === '-y')) {
       throw new Error(
         `\`${arg}\` is not supported: it exposes the service through a tunnel provider, and this ` +
           `tool has none. Pass \`--url <base>\` to build the links against an address you already ` +
@@ -1050,6 +1063,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     stdinLease,
     serviceMode,
     pairUrl,
+    pairRemote,
     serverUrl,
     serveCommand,
     standalone,
@@ -2326,6 +2340,8 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
   const base = args.pairUrl ? args.pairUrl.replace(/\/+$/, '') : undefined;
   // ★ `pair --remote` answers the tunnel address. It is not `--url`'s job: this address is derived
   // (salt + agent), not typed, and it only exists when `service set remote true` ran.
+  const remote = readServiceConfig().remote;
+  const remoteOn = remote !== undefined && remote !== false;
   process.stdout.write('  \n  Open a bridge in a browser (the token signs you in):\n');
   for (const agent of shown) {
     const endpointPath = join(serviceDir(), 'agents');
@@ -2338,7 +2354,13 @@ async function runPairCommand(args: ParsedArgs): Promise<void> {
           port?: number;
         };
         if (endpoint.agent !== agent || !endpoint.port) continue;
-        const origin = base ?? `http://${endpoint.host}:${endpoint.port}`;
+        // `--remote` answers the address the tunnel provider derived for THIS agent; without one
+        // (or without `service set remote true`) the link is the local origin, as before.
+        const tunnel =
+          remoteOn && args.pairRemote
+            ? readSupervisedEndpoints().find((e) => e.agent === agent)?.remoteUrl ?? undefined
+            : undefined;
+        const origin = base ?? tunnel ?? `http://${endpoint.host}:${endpoint.port}`;
         process.stdout.write(`    ${agent}: ${origin}/?auth_token=${token}\n`);
       } catch {
         /* a half-written record is not worth failing the whole command for */

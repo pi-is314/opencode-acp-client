@@ -48,11 +48,13 @@ describe('pair', () => {
     expect(args.pairUrl).toBe('https://bridge.example');
   });
 
-  it('refuses `--remote` instead of accepting it and doing nothing', () => {
-    // Measured before this test: `pair --remote` was consumed by an earlier branch in the parser and
-    // then printed ordinary links, while a later (unreachable) branch already carried the refusal
-    // sentence. A flag that is offered and silently ignored is the failure mode this repo bans.
-    expect(() => parseArgs(['pair', '--remote'])).toThrow(/tunnel provider|not supported/i);
+  it('accepts `--remote` (the tunnel provider exists) and records it', () => {
+    // ★ This flipped once, wrongly: `--remote` was consumed into a dead flag and a later
+    // unreachable branch repeated the refusal, so a "cleanup" deleted the setter and turned a
+    // documented feature (`docs/UPSTREAM-DELTAS.md`: `--remote` is ADDED) into a refusal. The
+    // authority is the register, not the stale sentence.
+    expect(parseArgs(['pair', '--remote']).pairRemote).toBe(true);
+    expect(parseArgs(['pair']).pairRemote).toBe(false);
   });
 
   it('refuses `--yes` for the same reason', () => {
