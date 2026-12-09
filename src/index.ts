@@ -3485,7 +3485,16 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
 
   // Give ACP a moment to advertise its models before the TUI can read them,
   // otherwise it submits the placeholder and the session breaks.
-  if (args.launch) await server.waitForCatalog();
+  //
+  // ★ NEVER on a handover. When `attachedUrl` is set this process's `server` is a HUSK (it was
+  //   never listened — see the `attachedUrl ? startClient : server.listen()` above); the TUI talks
+  //   to the bridge inside the service. But `args.agentCommand` is backfilled from the session map
+  //   for `-s`, so this call made the husk spawn a SECOND agent for the same session and wait for
+  //   its catalog. Measured on the owner's Linux box: `-s` took ~5.2 s before the TUI appeared
+  //   (the husk's dsh handshake), a duplicate `dsh fish` was alive beside the service's (one-writer
+  //   hazard), and the TUI then connected to the service anyway. The attached bridge already has
+  //   its catalog — the TUI reads it from there.
+  if (args.launch && !attachedUrl) await server.waitForCatalog();
 
   // What the exit epilogue names: see `epilogueSessionId` for the ordering and
   // the measurements behind it. `args.session` is the id the USER typed (the
