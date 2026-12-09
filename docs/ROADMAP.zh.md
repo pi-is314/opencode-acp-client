@@ -63,7 +63,7 @@ agent 选择器、plan 面板、终端面板、审批对话框）。怎么跑一
 
 ---
 
-## 3. ~~实现常驻桥进程~~ —— v0.4.0 已交付
+## 3. ~~实现常驻桥进程~~ —— v0.4.0-alpha.0 已交付
 
 **现状**：常驻 service 已经存在。`oc-acp-client -- <agent>` 把 TUI 接到后台 `service`（一个进程、每个 agent
 一个桥、各自端口、登记在 `service.json`）；`service start|stop|status|restart` 与 `pair` 管理它；版本变更会
@@ -81,8 +81,8 @@ SESSION-LIFECYCLE.zh.md。
 
 | 组 | 缺失路由 | 用户代价 |
 |---|---|---|
-| `vcs` | status、diff、branch、base、init | v0.4.0 **已完成**（真 git）；剩下的是面板 UI 侧的打磨 |
-| `file` | `fs/read/*` | v0.4.0 **已完成** |
+| `vcs` | status、diff、branch、base、init | v0.4.0-alpha.0 **已完成**（真 git）；剩下的是面板 UI 侧的打磨 |
+| `file` | `fs/read/*` | v0.4.0-alpha.0 **已完成** |
 | `credential` | list、get、update、remove、activate | 账号/设置页空白 |
 | `plugin` | check、update、gui | 插件管理器不可用 |
 | `websearch` | provider 列表 | 搜索设置空 |

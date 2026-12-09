@@ -9,10 +9,11 @@ know what changed.
 ---
 ---
 
-## v0.4.0 — 2026-12-07
+## v0.4.0-alpha.0 — 2026-12-09
 
-> **First stable release of the resident bridge.** Everything v0.4.0-alpha.1 introduced is now
-> covered by the gate on three platforms, and this release supports exactly what the TUI exercises.
+> **First published alpha of the resident bridge.** The change is large — one resident service, one
+> bridge per agent, sessions that survive the terminal — so it ships as an alpha, and it supports
+> exactly what the TUI exercises. The gate covers it on three platforms.
 
 ### Highlights
 
@@ -130,7 +131,9 @@ operator's config/login by reference, so the real agent state is not written.
 
 ---
 
-## v0.4.0-alpha.1
+## v0.4.0-alpha.1 (internal build, never published) — 2026-12-07
+
+> Superseded by `v0.4.0-alpha.0` above; kept as the record of the build that came before it.
 
 > **Pre-release.** Not published to `latest`; the stable line stays at v0.3.1.
 

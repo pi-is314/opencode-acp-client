@@ -10,7 +10,7 @@
 
 ---
 
-## 1. opencode desktop — EXPERIMENTAL in v0.4.0
+## 1. opencode desktop — deferred until the panels are complete (v0.4.0-alpha.0)
 
 **Where it stands:** desktop holds a conversation against the bridge, and `scripts/e2e-desktop.mjs`
 proves it (15 checks, including a tool card, the agent picker, the plan surface, the terminal
@@ -148,7 +148,7 @@ accepted on the real TUI, against the screen**.
 
 ---
 
-## 3. ~~Implement a resident bridge process~~ — SHIPPED in v0.4.0
+## 3. ~~Implement a resident bridge process~~ — SHIPPED in v0.4.0-alpha.0
 
 **Where it stands:** the resident service exists. `oc-acp-client -- <agent>` attaches the TUI to a
 background `service` (one process, one bridge per agent, each on its own port, registered in
@@ -170,8 +170,8 @@ costs the user.
 
 | Group | Missing routes | What it costs |
 |---|---|---|
-| `vcs` | status, diff, branch, base, init | **done** in v0.4.0 (real `git`); the panel's remaining polish is UI-side |
-| `file` | `fs/read/*` | **done** in v0.4.0 |
+| `vcs` | status, diff, branch, base, init | **done** in v0.4.0-alpha.0 (real `git`); the panel's remaining polish is UI-side |
+| `file` | `fs/read/*` | **done** in v0.4.0-alpha.0 |
 | `credential` | list, get, update, remove, activate | accounts/settings page shows nothing |
 | `plugin` | check, update, gui | plugin manager is inert |
 | `websearch` | provider list | search settings empty |
