@@ -43,6 +43,11 @@ wakeups (background tasks, timers) settle on their own instead of being folded i
 message. Child sessions are real `SessionRecord`s: `<Subagent>` cards, the SubagentsTab, a child's
 transcript and its tool calls, per-child interrupt and Back-to-parent all work.
 
+An empty `agent_message_chunk` no longer opens an assistant row. Measured on a qwen session:
+three empty frames arrived after a turn, each created a message and was closed by the 300 ms
+out-of-turn settle, and the TUI drew three extra `Qwen Code · model · 300 ms` lines under the reply.
+A frame with no text is not a message now — nothing is created, and the session does not go busy.
+
 #### The HTTP surface grew where a real client needed it
 
 `GET /api/fs/read/*` (the web/desktop file panel and the composer's file mentions read bytes through

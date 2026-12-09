@@ -706,11 +706,19 @@ export class AcpTranslator {
     }
     switch (update.sessionUpdate) {
       case UPDATE.agentMessageChunk: {
+        // ★ An empty chunk creates NOTHING. Measured on the owner's qwen session (2026-12-09): three
+        // empty `agent_message_chunk` frames arrived after the turn; each one ran `ensureMessage` →
+        // a new assistant row and `busy`, and the 300 ms out-of-turn settle then closed it. The TUI
+        // rendered three extra `Qwen Code · model · 300 ms` lines under the reply. `appendText`
+        // already drops empty text, but it runs AFTER the row exists — so the check belongs here,
+        // before anything is created.
+        if (this.textOf(update).length === 0) return;
         const messageId = this.activeMessage.get(record.session.id) ?? this.ensureMessage(record);
         this.appendText(record, messageId, update, 'text');
         return;
       }
       case UPDATE.agentThoughtChunk: {
+        if (this.textOf(update).length === 0) return;
         const messageId =
           this.activeMessage.get(record.session.id) ??
           this.lastMessage.get(record.session.id) ??

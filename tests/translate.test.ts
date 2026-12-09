@@ -2080,4 +2080,24 @@ describe('BridgeState normalization and metadata.files synthesis', () => {
       description: 'Worker B (1 call, read)',
     });
   });
+
+  it('an empty agent chunk creates no assistant row (measured: three meta lines under a reply)', () => {
+    // qwen sent three empty `agent_message_chunk` frames after a turn on the owner's session. Each
+    // one used to open an assistant row (`ensureMessage` → `beginTurn`) and be closed by the 300 ms
+    // out-of-turn settle, so the TUI drew `Qwen Code · model · 300 ms` three extra times. A frame
+    // with no text is not a message: nothing may be created, and the session must not go busy.
+    const { translator, record, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'the reply' } });
+    translator.endTurn(record);
+    const messagesBefore = record.messages.length;
+    const eventsBefore = events.length;
+
+    translator.apply(record, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } });
+    translator.apply(record, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '' } });
+
+    expect(record.messages.length).toBe(messagesBefore);
+    expect(record.busy).toBe(false);
+    expect(events.length).toBe(eventsBefore);
+  });
 });

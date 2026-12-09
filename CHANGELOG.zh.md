@@ -35,6 +35,10 @@
 （后台任务、定时器）会自行结算，不再被折进已完成的消息。子会话是真正的 `SessionRecord`：`<Subagent>` 卡、
 SubagentsTab、子转录与其工具调用、按子会话中断、返回父级都可用。
 
+空的 `agent_message_chunk` 不再开启一条 assistant 行。实测 qwen 会话：一轮对话结束后到达三个空
+frame，每个都建了一条消息、又被 300ms 的 out-of-turn settle 关掉，TUI 因此在回复下面多画了三行
+`Qwen Code · model · 300 ms`。没有文字的 frame 现在不算消息：什么都不创建，会话也不会进入 busy。
+
 #### HTTP 面在真实客户端需要的地方补齐
 
 `GET /api/fs/read/*`（web/desktop 文件面板与输入框的文件引用按字节读取）和
