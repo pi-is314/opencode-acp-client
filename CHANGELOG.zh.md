@@ -10,8 +10,8 @@
 
 ## v0.4.0 — 2026-12-07
 
-> **常驻桥的首个稳定版。** v0.4.0-alpha.1 引入的东西现在在两个平台上都有门控覆盖；TUI 用不到的部分
-> 明确标注为**实验性**，而不是暗示已经完成。
+> **常驻桥的首个稳定版。** v0.4.0-alpha.1 引入的东西现在在三个平台上都有门控覆盖；这一版支持的范围
+> 就是 TUI 实际用到的部分。
 
 ### 要点
 
@@ -19,7 +19,7 @@
 
 同一个 `BridgeServer` 服务 TUI（默认：附加到常驻 service）、`serve`（前台）、`--standalone`（进程内私有）
 和 `service`（一个进程、每个 agent 一个桥、各自端口、登记在 `service.json`）。一套实现、一张会话映射表、
-一条 agent 绑定规则 —— TUI 建的会话就是 desktop/浏览器看到的会话，关终端不会杀掉它。
+一条 agent 绑定规则 —— 一个客户端建的会话就是另一个客户端看到的会话，关终端不会杀掉它。
 
 #### 与原生 opencode 一致的会话语义
 
@@ -41,9 +41,9 @@ frame，每个都建了一条消息、又被 300ms 的 out-of-turn settle 关掉
 
 #### HTTP 面在真实客户端需要的地方补齐
 
-`GET /api/fs/read/*`（web/desktop 文件面板与输入框的文件引用按字节读取）和
+`GET /api/fs/read/*`（按字节精确读取文件，输入框的文件引用会用到）和
 `GET /api/vcs/{status,diff,branch,base}` 与 `POST /api/vcs/init`（git 面板的真实数据）。两者都是下一版的
-地基；见下面的实验性说明。
+地基；本版不声称 TUI 之外的客户端支持。
 
 #### `service get | set | unset` 与 opencode v2.4.6 对齐
 
@@ -57,17 +57,16 @@ service** 再写配置，下次启动生效 —— 以前改 `port` 只是写文
 
 #### 可复核的验证
 
-单测 **785 / 60 文件 / 0 skipped**；真实 TUI **25 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
+单测 **790 / 60 文件 / 0 skipped**；真实 TUI **25 个模式**（屏幕级），含 `delete`、`cancel`、`subagent`、
 `restore-tab`、`restore-turn`、`cd`、`epilogue`、`patrol`，以及 daemon 的两条生命周期：`service-restart`
 （另一个 shell 里 `service restart`，已连接的 TUI 会重连、新桥在同一端口重新接上 agent、经 ACP 回放会话、
 之后还能继续发 prompt）和 `standalone`（`--standalone` 是 launcher 内的私有桥：没有 `service.json`、
 桥的 pid 就是 launcher 的、退出 TUI 端口即关闭，而会话仍因共享 map 能通过 service 恢复）；service 步骤 **17 项**（一个进程里两个 agent
-两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；web UI 用 headless
-Chrome 跑 **17 项**；命令面单独一步 **21 项**（`service start|stop|status|restart` 幂等、`pair`、各类拒绝、
+两个端口、第二个客户端看到第一个的会话、杀掉一个 agent 的 ACP 子进程后另一个仍应答）；命令面单独一步 **31 项**（`service start|stop|status|restart` 幂等、`pair`、各类拒绝、
 死注册恢复）。规范符合性 59 个探针：本条线 **38 pass / 21 note / 0 fail**。
 
 门控在**三个平台**都是绿的 —— macOS（顺序跑两次）、Debian 12、Windows 11；另外在 macOS 上**对
-opencode v2.4.6**也跑通了完整门控（`pnpm verify:version 2.4.6`：同样 785 个单测、23 个 TUI 模式全部在
+opencode v2.4.6**也跑通了完整门控（`pnpm verify:version 2.4.6`：同样 790 个单测、25 个 TUI 模式全部在
 2.4.6 自己的屏幕上通过，含 `/usage`）。Windows 跑 14 步：上面除 tmux 专属外的步骤，加 `protocol`、
 四个 PTY 模式（`todo`、`permission`、`cancel`、`restore-tab`），以及"本次运行没有留下任何桥/agent/假 TUI"。
 
@@ -79,12 +78,6 @@ README 与 [docs/AGENT-CAPABILITIES.zh.md](docs/AGENT-CAPABILITIES.zh.md)：Herm
 Kiro 复用 `kiro-cli login`（或 `KIRO_API_KEY`），未登录的 Kiro 可能在 `initialize` 上挂住而不是回认证错误。
 两者都可在验证器里**私有安装**（`OAC_VERIFY_INSTALLER_AGENTS`），矩阵用临时的 `HERMES_HOME` / `KIRO_HOME`
 隔离状态。
-
-### 实验性：web UI 与 desktop
-
-它们能和你的 agent 对话 —— 会话、prompt、流式、权限、表单 —— 但它们有、TUI 没有的那些面（文件树、
-git/diff 面板、终端标签、设置/账号页）**还不完整**。本版如实标注，而不是暗示已经对齐。
-**下一个版本完善它们**，缺失的路由清单见 [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)。
 
 ### 测试基础设施
 

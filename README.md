@@ -49,8 +49,8 @@ background **service** — one process, one bridge per agent, each on its own po
 TUI to it:
 
 - **Closing the terminal does not end the conversation.** The agent and its sessions keep running;
-  `-s <id>` / `-c` reattach, and a desktop or a browser keeps its connection. That is the difference
-  between "an ACP client" and "a TUI that happens to speak ACP".
+  `-s <id>` / `-c` reattach from a new terminal. That is the difference between "an ACP client"
+  and "a TUI that happens to speak ACP".
 - `service start | status | restart | stop` manage it. `restart` puts every agent back on the port its
   clients are retrying; an attached TUI reconnects, replays the session over ACP and keeps working —
   measured, and now a gate mode (`service-restart`).
@@ -133,66 +133,14 @@ agent's models" came from. So the TUI's tab layout is isolated per agent
 (`~/.opencode-acp-client/opencode/<agent-slug>/`), and a session belonging to another agent is
 refused (`404`). `--` is for a **new** session only.
 
-> ★ **The web UI and the desktop are EXPERIMENTAL in this release.** The bridge serves the HTTP API
-> they need for the conversation itself (sessions, prompts, streaming, permissions, forms), and it can
-> serve the compiled web UI from its own origin. It does **not** yet implement every surface those
-> clients have and the TUI does not — the file tree, the git/diff panels, the terminal tab, and the
-> settings/account screens are **incomplete** (some routes exist, most do not). Use them to talk to
-> your agent; do not expect panel-for-panel parity with the TUI. **The next version is the one that
-> completes those surfaces** (see [docs/ROADMAP.md](docs/ROADMAP.md)).
-
-### Using the opencode web UI
-
-The same interface is also a web page, served by `serve` from its own origin:
-
-```bash
-oc-acp-client serve --port 8765 . -- qwen --acp
-```
-
-Open `http://127.0.0.1:8765/`; it behaves like the desktop. **Nothing else to start** — the page's
-bytes are opencode's compiled web UI, so `serve` starts an `opencode serve` for them on first use
-(one per machine when a service is running, one of its own otherwise) and re-serves it on its own
-address. The API is still the bridge's, so the page talks to your agent rather than to opencode's own
-sessions.
-
-A password is generated per run and kept beside opencode's own in `service.json`. It is asked only of
-requests from other machines: loopback callers — the TUI, the desktop, a browser on this machine —
-never present it, which is exactly what a real `opencode serve` does. Set
-`OPENCODE_WEB_PASSWORD` to choose your own.
-
-### Using opencode desktop
-
-The desktop speaks the same HTTP API as the TUI, so it can talk to this bridge. Start one, then
-point the desktop at it:
-
-```bash
-oc-acp-client serve --port 8765 . -- qwen --acp
-```
-
-It prints one line with the address it is serving — `http://127.0.0.1:8765` — and that is the server
-to add in the desktop. From there it is ordinary desktop use: add the project, open a conversation.
-
-**The bridge keeps running until you stop it.** It has no way of knowing the desktop closed, so
-when you are done:
-
-```bash
-oc-acp-client service status            # what is running: pid, agent, directory, URL
-oc-acp-client service stop          # stop it (add <pid> or --all when there are several)
-```
-
-`stop` shuts the agent down with the bridge, so nothing is left behind.
-
-**One bridge, one agent**, same as the TUI — two agents means two bridges on two ports, which is
-also how the desktop shows them as two servers.
-
 ★ `serve --hostname 0.0.0.0` accepts connections from other machines and **has no authentication**;
 keep the default `127.0.0.1` unless you know the network is trusted.
 
 ### The bridge runs in the background
 
 `oc-acp-client -- <agent>` attaches the TUI to a **service** — one background process that serves
-each agent on its own port — so closing the terminal no longer drops a desktop or a browser that was
-connected to the same agent:
+each agent on its own port — so closing the terminal does not end the conversation; an hour later
+`-s <id>` still reattaches:
 
 ```bash
 oc-acp-client -- qwen --acp          # TUI + a service that outlives it
@@ -260,7 +208,7 @@ Our own subcommands, all of them about the background service:
 |---|---|
 | `serve` | the bridge in the foreground (what `serve` used to be) |
 | `service start` / `stop` / `status` | manage the service that owns every agent's bridge. `status` is where you see which agents are being served, and on what port |
-| `pair [-- <agent>]` | print the service password and a `?auth_token=` link per running agent — open the link and the browser is signed in |
+| `pair [-- <agent>]` | print the service password and a `?auth_token=` link per running agent |
 | `ps [-- <agent>]` | the bridges running right now |
 | `stop [<pid> \| --all]` | stop them (with the service running, `stop` takes every bridge it owns) |
 | `session list [-- <agent>]` | the conversations this tool remembers (`session list` and `ls` are aliases) |

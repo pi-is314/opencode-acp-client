@@ -12,8 +12,7 @@ know what changed.
 ## v0.4.0 — 2026-12-07
 
 > **First stable release of the resident bridge.** Everything v0.4.0-alpha.1 introduced is now
-> covered by the gate on two platforms, and the parts the TUI does not use are declared
-> **experimental** rather than implied to be finished.
+> covered by the gate on three platforms, and this release supports exactly what the TUI exercises.
 
 ### Highlights
 
@@ -22,7 +21,7 @@ know what changed.
 The same `BridgeServer` serves the TUI (default: attach to the resident service), `serve`
 (foreground), `--standalone` (private, in-process) and `service` (one process, one bridge per agent,
 each on its own port, registered in `service.json`). One implementation, one session map, one
-agent-binding rule — a session created by the TUI is the session the desktop or a browser sees, and
+agent-binding rule — a session created by one client is the session another client sees, and
 closing a terminal does not kill it.
 
 #### Session semantics that match native opencode
@@ -50,9 +49,8 @@ A frame with no text is not a message now — nothing is created, and the sessio
 
 #### The HTTP surface grew where a real client needed it
 
-`GET /api/fs/read/*` (the web/desktop file panel and the composer's file mentions read bytes through
-it) and `GET /api/vcs/{status,diff,branch,base}` plus `POST /api/vcs/init` (real `git` data for the
-git panel). Both are groundwork for the next version; see the experimental note below.
+`GET /api/fs/read/*` (byte-exact file reads, which the composer's file mentions use) and `GET /api/vcs/{status,diff,branch,base}` plus `POST /api/vcs/init` (real `git` data for the
+git panel). Both are groundwork; this release claims no client support beyond the TUI.
 
 #### `service get | set | unset`, aligned with opencode v2.4.6
 
@@ -69,7 +67,7 @@ salt.
 
 #### Verification you can read
 
-The unit suite is **785 tests / 60 files / 0 skipped**; the real-TUI step drives **25 modes**
+The unit suite is **790 tests / 60 files / 0 skipped**; the real-TUI step drives **25 modes**
 (screen-level) including `delete`, `cancel`, `subagent`, `restore-tab`, `restore-turn`, `cd`,
 `epilogue`, `patrol`, and the daemon's two lifecycles: `service-restart` (a TUI attached to the
 daemon survives `service restart` from another shell — it reconnects, the new bridge re-attaches the
@@ -78,12 +76,12 @@ agent on the same port, replays the session over ACP, and a prompt afterwards ru
 launcher's, quitting the TUI closes the port, and the session still resumes through the service
 because the map is shared); the service step runs **17 checks** (two agents on two ports in one process, a
 second client seeing the first's session, killing one agent's ACP child and proving the other still
-answers); the web UI is exercised in headless Chrome (**17 checks**); the command surface has its own
-step (**21 checks**: `service start|stop|status|restart` idempotency, `pair`, the refusals, a dead
+answers); the command surface has its own
+step (**31 checks**: `service start|stop|status|restart` idempotency, `pair`, the refusals, a dead
 registration). Spec conformance is 59 probes: **38 pass / 21 note / 0 fail** on this line.
 
 The gate is green on **all three platforms** — macOS (twice, sequentially), Debian 12 and Windows 11 —
-and, separately, **against opencode v2.4.6** on macOS (`pnpm verify:version 2.4.6`: same 785 unit
+and, separately, **against opencode v2.4.6** on macOS (`pnpm verify:version 2.4.6`: same 790 unit
 tests, all 23 TUI modes on 2.4.6's own screens, `/usage` included). Windows runs 14 steps: the eleven
 above minus tmux-only ones, plus `protocol`, the four PTY modes (`todo`, `permission`, `cancel`,
 `restore-tab`) and a check that no bridge, agent or fake TUI from the run is still alive.
@@ -100,14 +98,6 @@ may hang on `initialize` rather than answer an auth error.
 
 Both are **privately installable** in the verification harness (`OAC_VERIFY_INSTALLER_AGENTS`), and
 the matrices isolate their state with a throwaway `HERMES_HOME` / `KIRO_HOME`.
-
-### Experimental: the web UI and the desktop
-
-They can talk to your agent — sessions, prompts, streaming, permissions, forms — but the surfaces
-they have and the TUI does not (file tree, git/diff panels, terminal tab, settings/account screens)
-are **incomplete**. This release says so instead of implying parity.
-**The next version completes them**, with the missing routes enumerated in
-[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ### Test infrastructure
 

@@ -45,8 +45,8 @@ opencode 回答它自己的服务器，那是另一个产品。逐行对照表�
 `oc-acp-client -- <agent>` **不会**把桥塞进 TUI 的进程里。它会确保一个后台 **service** ——
 一个进程、每个 agent 一个桥、各自端口 —— 然后把 TUI 接上去：
 
-- **关掉终端不会结束对话。** agent 和它的会话继续跑；`-s <id>` / `-c` 随时接回，desktop 或浏览器也
-  不会掉线。这是"一个 ACP 客户端"和"一个恰好会说 ACP 的 TUI"的区别。
+- **关掉终端不会结束对话。** agent 和它的会话继续跑；新开一个终端，`-s <id>` / `-c` 随时接回。
+  这是"一个 ACP 客户端"和"一个恰好会说 ACP 的 TUI"的区别。
 - `service start | status | restart | stop` 管理它。`restart` 会把每个 agent 放回客户端正在重试的端口；
   已连接的 TUI 会重连、经 ACP 回放会话并继续可用 —— 已实测，且已是一个门控模式（`service-restart`）。
 - `pair` 打印 service 密码和每个 agent 的带 token 链接。
@@ -122,59 +122,13 @@ tab 混在一个 TUI 里，正是「新 tab 显示成另一个 agent 的模型�
 agent 隔离（`~/.opencode-acp-client/opencode/<agent-slug>/`），属于其它 agent 的会话会被拒绝
 （`404`）。`--` 只用于**新建**会话。
 
-> ★ **本版的 web UI 与 desktop 是实验性支持。** 桥提供了它们"对话本身"需要的 HTTP 接口
-> （会话、prompt、流式、权限、表单），也能从自己的 origin 把编译好的 web UI 服务出去。但它**还没有**
-> 实现这两个客户端有、TUI 没有的那些面 —— 文件树、git/diff 面板、终端标签、设置/账号页都**不完整**
-> （少数路由有，多数没有）。把它们当作"能连上、能对话"，不要期待与 TUI 面板级对齐。
-> **完善这些面是下一个版本的事**（见 [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)）。
-
-### 使用 opencode web UI
-
-同一套界面也是一个网页，由 `serve` 从自己的 origin 发出来：
-
-```bash
-oc-acp-client serve --port 8765 . -- qwen --acp
-```
-
-打开 `http://127.0.0.1:8765/`，用起来和 desktop 一样。**别的什么都不用起** —— 页面的字节就是 opencode
-编译好的 web UI，所以 `serve` 会在第一次用到时自己起一个 `opencode serve` 去取它（有 service 时全机共用
-一个，没有时自己起一个），再在自己的地址上转发。API 仍然是桥的，所以页面是在和你的 agent 对话，而不是
-和 opencode 自己的会话。
-
-密码每次运行生成一次，和 opencode 自己那个一起记在 `service.json` 里。只有其它机器发来的请求会被要求，
-本机的 TUI、desktop、浏览器走 loopback，从不带它 —— 这和真实的 `opencode serve` 是同一条规则。想自己
-定密码就设 `OPENCODE_WEB_PASSWORD`。
-
-### 使用 opencode desktop
-
-desktop 说的是和 TUI 同一套 HTTP 接口，所以它也可以连这个桥。起一个桥，然后把 desktop 指过来：
-
-```bash
-oc-acp-client serve --port 8765 . -- qwen --acp
-```
-
-它会打印一行带地址的输出 —— `http://127.0.0.1:8765` —— 那就是要在 desktop 里添加的 server。
-之后就是 desktop 的正常用法：加项目、开会话。
-
-**桥会一直跑着，直到你把它停掉。** 它没有任何办法知道 desktop 已经关了，所以用完要收尾：
-
-```bash
-oc-acp-client service status            # 当前有哪些：pid、agent、目录、URL
-oc-acp-client service stop          # 停掉它（有多个时加 <pid> 或 --all）
-```
-
-`stop` 会把 agent 和桥一起关掉，不留残余进程。
-
-**一个桥一个 agent**，和 TUI 一样 —— 两个 agent 就是两个端口上的两个桥，这也正是 desktop 里
-它们显示成两个 server 的原因。
-
 ★ `serve --hostname 0.0.0.0` 会接受其它机器的连接，**而且没有鉴权**；除非你确定网络可信，否则保持
 默认的 `127.0.0.1`。
 
 ### 桥在后台运行
 
 `oc-acp-client -- <agent>` 会把 TUI 连到一个 **service** —— 一个后台进程，每个 agent 在它里面各占
-一个端口 —— 所以关掉终端不会再断掉连着同一个 agent 的 desktop 或浏览器：
+一个端口 —— 所以关掉终端不会结束对话；隔一小时再 `-s <id>` 仍然接得回来：
 
 ```bash
 oc-acp-client -- qwen --acp          # TUI + 一个比它活得久的 service
@@ -238,7 +192,7 @@ oc-acp-client service stop           # 停掉 service 和它里面的所有 agen
 |---|---|
 | `serve` | 在前台当那个桥（就是原来的 `serve`）|
 | `service start` / `stop` / `status` | 管理那个装着每个 agent 桥的 service。`status` 是唯一能看到「哪些 agent 在被服务、在哪个端口」的地方 |
-| `pair [-- <agent>]` | 打印 service 密码，以及每个在跑 agent 的 `?auth_token=` 链接 —— 打开链接浏览器就登录了 |
+| `pair [-- <agent>]` | 打印 service 密码，以及每个在跑 agent 的 `?auth_token=` 链接 |
 | `ps [-- <agent>]` | 当前在跑的桥 |
 | `stop [<pid> \| --all]` | 停掉它们（有 service 时，`stop` 收掉它拥有的一切）|
 | `session list [-- <agent>]` | 本工具记得的会话（`session list`、`ls` 是别名）|
