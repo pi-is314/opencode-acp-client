@@ -143,7 +143,7 @@ process.stdout.write(`▸ Windows gate (no tmux: the real-TUI modes are not part
 
 must('typecheck', 'node', [join('node_modules', 'typescript', 'bin', 'tsc'), '--noEmit']);
 must('unit tests', 'node', [join('node_modules', 'vitest', 'vitest.mjs'), 'run']);
-must('build (the e2e scripts drive dist/)', 'node', [join('node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json']);
+must('build (the e2e scripts drive dist/)', 'node', [join('scripts', 'build.mjs')]);
 
 step('docs links (an unmirrored bilingual pair is a broken link)');
 if (!run(PY, [join('scripts', 'check-links.py')])) fail('docs links');

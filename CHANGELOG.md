@@ -11,9 +11,10 @@ know what changed.
 
 ## Unreleased
 
-- **`oc-acp-client desktop`** launches upstream desktop in an isolated profile (upstream
-  `OPENCODE_DESKTOP_TEST_ROOT`), starts the agent's bridge, and points the web-UI helper at the
-  same config directory while keeping state/data separate. Experimental; see DESKTOP.md.
+- **`oc-acp-client desktop`** launches the installed desktop from this CLI. The default is the
+  user's normal desktop profile (a server added once is then visible to a double-click too);
+  `--root <dir>` opts into an isolated profile via upstream's `OPENCODE_DESKTOP_TEST_ROOT`, with the
+  web-UI helper on the same config and its own state/data. Experimental; see DESKTOP.md.
 
 - **A reachable bridge can be used from a browser page again.** The CORS **preflight** was answered
   `401` before the password check, so a page on another origin could never make an authenticated
@@ -39,6 +40,25 @@ know what changed.
   `GET /api/experimental/skill/:id/file/*`, `GET /api/session/:id/context` (the active context,
   oldest first) and `GET /api/session/:id/permission/:requestID`. All seven are covered by
   `tests/routes.test.ts` and by the spec probes (69 probes, 45 pass / 24 note / 0 fail).
+
+- **`service` refuses words it cannot honour.** `service status -- dsh` used to answer
+  `stopped` and exit 0 (the agent was parsed and never looked at); lifecycle actions now refuse
+  `-- <agent>`, extra words and unrelated flags, and `service set` takes exactly one value instead of
+  joining extra words into it.
+- **The `service` configuration commands are opencode's own code now.** `service get | set | unset`
+  run the handlers from a pinned upstream checkout (fetched by tag + sha256 at build time; no upstream
+  source is committed), so validation, output, `set env` positionals, password redaction and the
+  stop-before-write rule are upstream's. `disabled` is honoured, `port` is the service's own port,
+  and the config lives at `<state>/config/service.json` (the old file is migrated once; our
+  `ports`/`remote` extensions move to `service-extras.json`).
+- **The supervisor is opencode's `@opencode/client` `Service`**: `ensure`/`discover`/`stop`
+  (registration, contender, version mismatch, SIGTERM→SIGKILL on POSIX) come from the published
+  package; our service answers its `/api/info` probe, and the Windows stop keeps our `taskkill /T`
+  because a detached Windows process never runs the shutdown handler.
+- **A service restart restores its agents itself.** The recorded endpoint files survive a shutdown
+  and the service re-attaches each bridge on its recorded port, so a `service restart` — and the
+  automatic version-change restart — keeps a TUI on screen reconnecting without the CLI re-requesting
+  the agents.
 
 - **A tool whose first frame carried no name is no longer stuck as `tool`.** The name was frozen at
   first sighting (so a later title cannot rename a shell card); the fallback `"tool"` was frozen too,

@@ -607,8 +607,30 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
     }
     if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
+      if (serviceAction !== undefined) {
+        throw new Error(
+          `\`service\` takes one action, not \`${serviceAction} ${arg}\``,
+        );
+      }
       serviceAction = arg;
       continue;
+    }
+    // Bare words only for this branch: `--opencode-bin` is the ONE global flag meaningful to
+    // `service start`/`restart` (it selects the binary the web-UI helper runs). Anything else —
+    // a word or an unrelated flag such as `-s` — would be parsed and then ignored by the service
+    // command, which is the same silent no-op as `service status -- <agent>`.
+    if (bridgeCommand === 'service' && serviceAction !== undefined) {
+      if (arg.startsWith('-') && !arg.startsWith('--opencode-bin') && arg !== '--help' && arg !== '-h') {
+        throw new Error(
+          `\`service ${serviceAction}\` takes no flag "${arg}" (only \`--opencode-bin\` for the web-UI helper)`,
+        );
+      }
+      if (!arg.startsWith('-')) {
+        throw new Error(
+          `\`service ${serviceAction}\` takes no further arguments (got "${arg}"): agents start on ` +
+            `first attach, with \`oc-acp-client -- <agent>\``,
+        );
+      }
     }
     if (!arg.startsWith('-') && arg !== '' && !lastWasForwardedFlag) {
       // ★ A bare word after `upgrade` is the VERSION, never a directory. Checked before
@@ -1065,6 +1087,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   }
   if (bridgeCommand === 'service' && !serviceAction) {
     throw new Error('`service` needs an action: start, stop, restart, status');
+  }
+  // ★ `oc-acp-client service status -- dsh` used to run and silently ignore `dsh` — a parser
+  // accepting a word it cannot honour, the very defect class this surface is meant to avoid. The
+  // service is per-machine; an agent is started by attaching to it, not by naming it here.
+  if (bridgeCommand === 'service' && (agentCommand !== undefined || agentArgs.length > 0)) {
+    throw new Error(
+      '`service` takes no `-- <agent>`: it manages the background service.\n' +
+        '  Agents start on first attach: `oc-acp-client -- <agent>`.',
+    );
+  }
+  if (serviceMode && (agentCommand !== undefined || agentArgs.length > 0)) {
+    throw new Error('`serve --service` takes no agent: the service hosts one bridge per agent');
   }
   return {
     port,
@@ -2229,23 +2263,10 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
   // tell them apart either. It sits BELOW the first line so `service status | head -1` still
   // behaves exactly like opencode's.
   if (action === 'restart') {
-    // opencode has `service restart`; stop-then-start is exactly what it does, and doing it here
-    // rather than as two commands keeps the window where neither is running as short as the stop.
-    //
-    // ★ But the new service starts with NO agents, and nothing asks it for them: a TUI already on
-    // screen keeps retrying its old bridge URL (`reconnectDelay = 1 s`, and it cannot be told a new
-    // address — the TUI is another process, so the `reconnect` callback opencode injects into its own
-    // in-process client is not available to us). Without this, every open TUI stayed in
-    // "reconnecting" forever. So the agents that were running are re-requested here, and
-    // `#ensureAgent`'s `reusablePort()` binds them back to the SAME ports — the waiting TUIs then
-    // reconnect on their own, about a second later. An in-flight turn is still lost (the agent
-    // process is disposed); no restart can avoid that.
-    const restore = agentsToRestore(readSupervisedEndpoints());
-    // ★ The shutdown deletes each agent's record, and that file is where `reusablePort()` reads the
-    // port to bind again. Save the raw records BEFORE the stop and write them back after it, or the
-    // bridge comes up on a fresh port and the waiting TUIs (which only know the old one) never
-    // reconnect — measured: restored on 52867 while the clients retried 52791.
-    const savedRecords = snapshotAgentRecords();
+    // opencode's `service restart` is stop-then-start; the agents are restored by the SERVICE itself
+    // (`BridgeServer` records survive a shutdown and `#restoreAgents` re-attaches each on its recorded
+    // port), so a TUI already on screen reconnects on its own. The previous version snapshotted and
+    // re-requested the agents here; that raced the service's own restore (two bridges for one agent).
     const running = findService();
     if (running) await stopService(running.record, 'service restart');
     const record = await ensureService({
@@ -2254,28 +2275,6 @@ async function runServiceCommand(args: ParsedArgs): Promise<void> {
       ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     });
     process.stdout.write(`${record.url}\n`);
-    restoreAgentRecords(savedRecords);
-    if (restore.length > 0) {
-      const { requestAgent } = await import('./service.js');
-      for (const agent of restore) {
-        try {
-          const endpoint = await requestAgent(record, {
-            command: agent.command,
-            args: agent.args,
-            directory: agent.directory,
-            // The exact port the clients are still retrying — not "whatever the record says".
-            ...(agent.port !== undefined ? { port: agent.port } : {}),
-          });
-          process.stderr.write(
-            `  restored ${agent.agent} on http://${endpoint.host}:${endpoint.port}/ — clients already on screen reconnect by themselves\n`,
-          );
-        } catch (error) {
-          process.stderr.write(
-            `  could not restore ${agent.agent}: ${String(error)} (start it again with \`oc-acp-client -- <agent>\`)\n`,
-          );
-        }
-      }
-    }
     return;
   }
   if (action === 'start') {
@@ -2380,34 +2379,8 @@ function readHelperEndpoint(): { host: string; port: number; binary?: string } |
  * port it had. The shutdown removes these files on purpose (they are its own trace), which is right
  * for a stop and wrong for a restart whose whole point is that open clients keep working.
  */
-function snapshotAgentRecords(): Array<{ file: string; body: string }> {
-  const directory = join(serviceDir(), 'agents');
-  if (!existsSync(directory)) return [];
-  const out: Array<{ file: string; body: string }> = [];
-  for (const name of readdirSync(directory)) {
-    if (!name.endsWith('.json')) continue;
-    const file = join(directory, name);
-    try {
-      out.push({ file, body: readFileSync(file, 'utf8') });
-    } catch {
-      /* a half-written record is not worth failing a restart for */
-    }
-  }
-  return out;
-}
 
 /** Put them back, but never overwrite a record the new service already wrote. */
-function restoreAgentRecords(saved: ReadonlyArray<{ file: string; body: string }>): void {
-  for (const { file, body } of saved) {
-    if (existsSync(file)) continue;
-    try {
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, body, { mode: 0o644 });
-    } catch {
-      /* the port is then simply chosen fresh; the client's own retry is the fallback */
-    }
-  }
-}
 
 function readSupervisedEndpoints(): Array<{
   agent: string;
@@ -2558,9 +2531,10 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
     resolveOpenCodeBinary(args.opencodeBin ? { OPENCODE_BIN: args.opencodeBin } : undefined),
   );
   const service = new Service({
-    // The control port stays loopback; `agentHost` is the surface people reach (see ServiceOptions).
-    host: '127.0.0.1',
-    port: args.servicePort ?? 0,
+    // ★ Upstream's `hostname`/`port` are the SERVICE's own bind address (the control API), and the
+    // service configuration is where they live. The default stays loopback when unset.
+    host: serviceConfig.hostname ?? '127.0.0.1',
+    port: args.servicePort ?? serviceConfig.port ?? 0,
     ...(serviceConfig.hostname ? { agentHost: serviceConfig.hostname } : {}),
     ...(serviceConfig.port !== undefined ? { agentPort: serviceConfig.port } : {}),
     ...(serviceConfig.env ? { agentEnv: serviceConfig.env } : {}),
@@ -2953,6 +2927,17 @@ async function attachThroughService(
   const { ensureService, requestAgent, AGENT_REQUEST_TIMEOUT_MS } = await import(
     './service-server.js'
   );
+  // `service set disabled true` means "I manage the service myself": a launch must not start one.
+  {
+    const { readServiceConfig } = await import('./service-config.js');
+    const { findService } = await import('./service.js');
+    if (readServiceConfig().disabled && !findService()) {
+      throw new Error(
+        'the background service is disabled (`service set disabled true`).\n' +
+          '  Start it explicitly with `oc-acp-client service start`, or `oc-acp-client service unset disabled`.',
+      );
+    }
+  }
   const { agentIdentity } = await import('./agent-identity.js');
 
   const password = args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'];
@@ -3076,6 +3061,12 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
   let envValue: string | undefined;
   for (let i = 2; i < argv.length; i++) {
     const word = argv[i]!;
+    if (word === '--') {
+      throw new Error(
+        `\`service ${action}\` takes no \`-- <agent>\`: it manages the background service, not an agent.\n` +
+          `  Agents start on first attach: \`oc-acp-client -- <agent>\`.`,
+      );
+    }
     if (word === '--env-value') {
       envValue = argv[++i];
       continue;
@@ -3090,8 +3081,11 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
   if (action === 'get') {
     // `service get env NAME` is upstream's form — only `env` takes a second word.
     if (words.length > 1 && words[0] !== 'env') {
+      // Upstream rejects this too (`service get hostname extra` raises its own usage error); only
+      // `env` names a second thing to read.
       throw new Error(`Usage: oc-acp-client service get ${words[0]}`);
     }
+    if (words.length > 2) throw new Error('Usage: oc-acp-client service get env <name>');
     return { action, ...(words[0] ? { key: words[0] } : {}), ...(words[1] ? { name: words[1] } : {}) };
   }
   if (action === 'set') {
@@ -3100,6 +3094,7 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
       // ★ Upstream's form is three positionals: `service set env <key> <value>`. `--env-value` is
       // kept as an alias because this CLI accepted it before the alignment; the positional form
       // is what `opencode` users type and what the help now shows.
+      if (words.length > 3) throw new Error('Usage: oc-acp-client service set env <key> <value>');
       const name = words[1];
       const value = words[2] ?? envValue;
       if (name === undefined || value === undefined) {
@@ -3107,33 +3102,39 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
       }
       return { action, key: 'env', name, value: name, envValue: value };
     }
+    if (envValue !== undefined) {
+      throw new Error('`--env-value` is only meaningful for `service set env <key> <value>`');
+    }
     if (words.length < 2) throw new Error(`\`service set ${words[0]}\` needs a value`);
-    return { action, key: words[0], value: words.slice(1).join(' ') };
+    if (words.length > 2) {
+      // Upstream has one value positional; joining extra words silently stored a value nobody
+      // typed (`service set hostname a b` became "a b"). Quote a value with spaces instead.
+      throw new Error(`\`service set ${words[0]}\` takes one value (quote a value with spaces)`);
+    }
+    return { action, key: words[0], value: words[1] };
   }
   if (words.length === 0) throw new Error('`service unset` needs a setting name');
   // `unset env NAME` removes one variable; every other key takes no second word.
   if (words.length > 1 && words[0] !== 'env') {
+    // Upstream's spec has an optional `name` for every key, but only `env` uses it; accepting a
+    // second word on `hostname` and ignoring it is the silent no-op this surface refuses.
     throw new Error(`Usage: oc-acp-client service unset ${words[0]}`);
   }
+  if (words.length > 2) throw new Error('Usage: oc-acp-client service unset env <name>');
   return { action, key: words[0], ...(words[1] ? { name: words[1] } : {}) };
 }
 
 async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Promise<void> {
-  const {
-    readServiceConfig,
-    setServiceConfig,
-    unsetServiceConfig,
-    formatServiceConfig,
-    ensureServicePassword,
-  } = await import('./service-config.js');
+  // ★ `get`/`set`/`unset` are UPSTREAM's handlers (compiled from the pinned source at build time,
+  // see src/upstream-service.ts): same validation, same output, and upstream's rule that a setting
+  // change stops the running service before writing. Two keys are ours: `ports` (per-agent pinned
+  // ports, which upstream has no concept of) and `remote` (an upstream single route cannot address
+  // several agent bridges; ours is a route per agent — the one registered delta).
+  const { readServiceConfig, setServiceConfig, unsetServiceConfig, formatServiceConfig } = await import(
+    './service-config.js'
+  );
+  const { runUpstreamServiceConfig } = await import('./upstream-service.js');
 
-  /**
-   * Stop the running service before a setting changes — upstream does exactly this (`Service.stop`
-   * before every `write` in `service-config.ts`), because the service reads its configuration at
-   * start: without the stop, `service set port 49374` would write the file and leave the old service
-   * on the old port, and the next `service start` would return the running one. A hint goes to
-   * stderr; stdout stays what the command promises.
-   */
   const stopForSetting = async (): Promise<void> => {
     const { findService } = await import('./service.js');
     const running = findService();
@@ -3143,13 +3144,29 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
     process.stderr.write('  the running service was stopped; the new setting applies on the next start\n');
   };
 
+  if (invocation.action === 'get') {
+    if (invocation.key === 'remote') {
+      process.stdout.write(`${String(readServiceConfig().remote !== undefined)}\n`);
+      return;
+    }
+    if (invocation.key === 'ports' || invocation.key === undefined) {
+      // `ports` is ours; a bare `get` is upstream's (JSON without the password) — but our extras are
+      // merged into the view, so print upstream's shape with the extras added rather than lying.
+      if (invocation.key === 'ports') {
+        const printed = formatServiceConfig(readServiceConfig(), 'ports');
+        if (printed.length > 0) process.stdout.write(`${printed}\n`);
+        return;
+      }
+    }
+    await runUpstreamServiceConfig(invocation);
+    return;
+  }
+
   if (invocation.action === 'set') {
     if (invocation.key === 'remote') {
       const { ensureTunnel, newSalt } = await import('./remote.js');
-      const { readServiceConfig: read } = await import('./service-config.js');
+      const { patchServiceConfig } = await import('./service-config.js');
       if (invocation.value === 'false') {
-        // Forgetting the address is deliberate: enabling again issues a new unguessable one.
-        const { unsetServiceConfig } = await import('./service-config.js');
         unsetServiceConfig('remote');
         process.stderr.write('  remote access off; the address is forgotten\n');
         return;
@@ -3159,41 +3176,29 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
       }
       process.stderr.write('  setting up remote access; this can take a minute...\n');
       const hostname = await ensureTunnel((stage) => process.stderr.write(`  ${stage}\n`));
-      // Upstream stops the service before writing `remote`; the tunnel is attached when the next
-      // service starts, so an already-running one would sit there without it.
       await stopForSetting();
-      const { patchServiceConfig } = await import('./service-config.js');
-      const existing = read().remote;
+      const existing = readServiceConfig().remote;
       const salt = (typeof existing === 'object' && existing?.salt) || newSalt();
       patchServiceConfig({ remote: { salt } });
       process.stdout.write(`  ${hostname}\n`);
       process.stderr.write('  the tunnel attaches on the next start: `oc-acp-client service start`\n');
       return;
     }
-    await stopForSetting();
-    if (invocation.key === 'env') {
-      // The variable NAME is the second word; `value` holds it from the recogniser above.
-      setServiceConfig('env', invocation.name, {
-        ...(invocation.envValue !== undefined ? { envValue: invocation.envValue } : {}),
-      });
-    } else {
-      setServiceConfig(invocation.key!, invocation.value);
+    if (invocation.key === 'ports') {
+      await stopForSetting();
+      setServiceConfig('ports', invocation.value);
+      return;
     }
-    // opencode prints nothing on success; the service was stopped above, so the next start uses it.
+    await runUpstreamServiceConfig(invocation);
     return;
   }
-  if (invocation.action === 'unset') {
+
+  if (invocation.key === 'remote' || invocation.key === 'ports') {
     await stopForSetting();
-    unsetServiceConfig(invocation.key!, invocation.name);
+    unsetServiceConfig(invocation.key, invocation.name);
     return;
   }
-  if (invocation.key === 'password') {
-    // `service get password` returns (and on first use, generates) the password, as upstream does.
-    process.stdout.write(`${ensureServicePassword()}\n`);
-    return;
-  }
-  const printed = formatServiceConfig(readServiceConfig(), invocation.key, invocation.name);
-  if (printed.length > 0) process.stdout.write(`${printed}\n`);
+  await runUpstreamServiceConfig(invocation);
 }
 
 async function main(options: { attachTo?: string } = {}): Promise<void> {

@@ -10,9 +10,10 @@
 
 ## 未发布
 
-- **`oc-acp-client desktop`**：用上游的 `OPENCODE_DESKTOP_TEST_ROOT` 在隔离 profile 中启动
-desktop，同时启动该 agent 的桥；web-UI helper 指向同一份 config，但 state/data 分开。实验性，见
-DESKTOP.md。
+- **`oc-acp-client desktop`**：从本 CLI 启动已安装的 desktop。默认使用用户真实的 desktop
+  profile（server 添加一次后，双击图标也能用）；`--root <dir>` 通过上游
+  `OPENCODE_DESKTOP_TEST_ROOT` 使用隔离 profile，web-UI helper 共用同一份 config、state/data
+  分开。实验性，见 DESKTOP.md。
 
 - **可被外部访问的桥，浏览器页面又能用了。** CORS **预检**在密码检查之前被答成 `401`，于是另一个 origin
   上的页面永远发不出带认证的请求 —— 浏览器不会在 `OPTIONS` 上带 `Authorization`。实测：密码正确的桥 +
@@ -32,6 +33,22 @@ DESKTOP.md。
   `GET /api/session/:id/context`（活动上下文，旧到新）与
   `GET /api/session/:id/permission/:requestID`。七条都有 `tests/routes.test.ts` 覆盖与规范探针
   （69 探针，45 通过 / 24 备注 / 0 失败）。
+
+- **`service` 拒绝它无法执行的词。** `service status -- dsh` 以前会回答 `stopped` 并退出 0（agent
+  被解析后从未被使用）；生命周期命令现在拒绝 `-- <agent>`、多余单词和不相关 flag，`service set`
+  只接受一个值，不再把多余单词拼进值里。
+- **`service` 配置命令现在就是 opencode 自己的代码。** `service get | set | unset` 运行从钉住的
+  上游 tag（tag + sha256，构建时拉取，源码不进仓库）编译出来的 handler：校验、输出、`set env`
+  位置参数、密码脱敏、写前停服务，都是上游行为。`disabled` 生效，`port` 是 service 自己的端口；
+  配置在 `<state>/config/service.json`（旧文件自动迁移一次；`ports`/`remote` 扩展移到
+  `service-extras.json`）。
+- **supervisor 使用 opencode 的 `@opencode/client` `Service`**：`ensure`/`discover`/`stop`
+  （注册、contender、版本不匹配重启、POSIX 的 SIGTERM→SIGKILL）来自已发布包；我们的 service 应答
+  它的 `/api/info` 探针；Windows 的 stop 保留我们的 `taskkill /T`（detached 的 Windows 进程不会跑
+  shutdown handler）。
+- **service 重启会自己恢复 agent。** 端点记录在 shutdown 后保留，service 启动时按记录端口重新接上
+  每个桥；所以手动 `service restart` 和版本变更触发的自动重启都能让屏幕上的 TUI 自行重连，CLI 不再
+  逐个 requestAgent。
 
 - **首帧没带名字的工具，不再永远显示成 `tool`。** 名字在第一次见到时锁定（避免后续 title 把 shell 卡改名），
   但兜底名 `"tool"` 也被一起锁死了：一个 metabase 长会话里有 20 个后台 `job_output` 调用（docker/uberjar

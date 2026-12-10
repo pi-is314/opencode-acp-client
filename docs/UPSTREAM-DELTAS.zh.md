@@ -76,7 +76,7 @@ opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来
 | `upgrade` / `update` | ✅ | 对齐 | — |
 | `serve` | ✅ | 对齐 | 含 `--service`，opencode 就是这样起自己的后台 server 的 |
 | `service start` / `restart` / `status` / `stop` | ✅ | 对齐 | `restart` 就是 stop 再 start |
-| `service get` / `set` / `unset` | ✅ | 对齐（三处登记扩展）| 形式与输出对齐上游 v2.4.6：`get` 无 key 输出**去掉 password**、`remote` 脱敏为 `{}` 的 JSON；`get remote` 输出 `true`/`false`；`get env NAME` 输出该变量；`set env KEY VALUE` 三个位置参数（`--env-value` 保留为别名）；`cors` 只接受 http(s) origin；**`set`/`unset` 会先停掉运行中的 service**，下次启动生效。有意差异：`disabled` 带原因拒绝（本产品没有"不自动启动"开关）；`ports` 是额外键（`agent=port,…`，可钉多个 agent 的端口）；`port` 指**agent 桥的默认端口**（service 控制端口保持 loopback、每次启动分配）；`remote` 存每个 agent 的 `{salt}`，不是上游的单一 `{route}`。`remote true` 同样会停服务。 |
+| `service get` / `set` / `unset` | ✅ | 直接使用上游 handler | 现在就是 opencode 的 handler：构建时从钉住的 tag（tag + sha256）取源码编译，源码不进本仓库。输出、校验、`set env` 位置参数、密码脱敏、写前停服务，全部是上游行为。`disabled` 生效（设了之后启动器不会自动起服务）。 裸 `service` 命令拒绝 `-- <agent>`、多余单词和不相关 flag，而不是静默忽略（上游解析器会接受其中一些并忽略；在这里，一个不改变行为的词就是 bug）。有意差异：`port` 是**service 自己的端口**（与上游一致），每个 agent 的端口走 `ports` 扩展；`remote` 是每 agent 一条 route（上游单 route 无法服务多个桥）；supervisor 用上游 `@opencode/client` 的 `Service`（POSIX stop 也用它）；Windows 的 stop 保留我们的树杀（SIGTERM 在那边不会跑 shutdown handler）；两个扩展存在 `service-extras.json`，上游配置在 `<state>/config/service.json` 且保持 schema 合法（旧的 `service-config.json` 自动迁移一次）。 |
 | `session list` | ✅ | 对齐 | — |
 | `session delete` / `export` / `import` | ❌ 拒绝 | 不实现 | 它们管理的是 **opencode 的**会话存储，不是 agent 的 |
 | `pair` | ✅ | 对齐 | 每个 agent 打印一个链接，因为我们服务多个 |

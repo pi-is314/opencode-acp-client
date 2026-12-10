@@ -624,9 +624,22 @@ if [ "$MODE" = "service-restart" ]; then
   env $FAKE_ENV OPENCODE_ACP_CLIENT_STATE="$SVC_STATE" OPENCODE_ACP_CLIENT_SESSION_MAP="$SVC_MAP" \
     node "$REPO/dist/index.js" service restart > "$WORK/restart.out" 2>&1 \
     || fail "service restart failed: $(tail -2 "$WORK/restart.out" | tr '\n' ' ')"
-  grep -q "already on screen reconnect" "$WORK/restart.out" \
-    && ok "service restart put the agent back on the port the TUI is retrying" \
-    || fail "service restart did not report a restored agent: $(tail -3 "$WORK/restart.out" | tr '\n' ' ')"
+  # ★ The AGENT restore moved into the service (`#restoreAgents`): `service restart` is now plain
+  # stop+start (upstream's shape) and the service re-attaches the recorded agents on their own ports,
+  # which is what the TUI's reconnect needs. Assert THAT, not a CLI log line that no longer exists.
+  restored=0
+  for _ in $(seq 1 40); do
+    if python3 - "$SVC_STATE/service.json" <<'PYEOF' 2>/dev/null
+import json, sys
+agents = json.load(open(sys.argv[1])).get("agents") or {}
+raise SystemExit(0 if agents else 1)
+PYEOF
+    then restored=1; break; fi
+    sleep 0.5
+  done
+  [ "$restored" = 1 ] \
+    && ok "service restart restored the agent (the service re-attaches recorded ports)" \
+    || fail "service restart did not restore the agent: $(tail -3 "$WORK/restart.out" | tr '\n' ' ')"
 
   # The new bridge must receive the TUI's re-read and answer it from the agent's own replay.
   # `wait_for_log_after` is a mode-local helper elsewhere in this file (different signature), so the

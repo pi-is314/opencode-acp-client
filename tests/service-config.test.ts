@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -48,9 +48,11 @@ describe('the service configuration', () => {
   it('refuses a value of the wrong shape instead of storing it', () => {
     const e = env();
     expect(() => setServiceConfig('port', 'http', { env: e })).toThrow(/1-65535/);
-    // `disabled` is still refused with a reason the reader can act on — never stored and silently
-    // ignored. (`remote` graduated: it stores `true`, and `service set remote true` adds the salt.)
-    expect(() => setServiceConfig('disabled', 'true', { env: e })).toThrow(/not implemented/);
+    // `disabled` is an upstream key now: it is stored, and the launcher refuses to auto-start
+    // (see `attachThroughService`). It is no longer a hand-written refusal.
+    setServiceConfig('disabled', 'true', { env: e });
+    expect(readServiceConfig(e).disabled).toBe(true);
+    unsetServiceConfig('disabled', undefined, e);
     expect(() => setServiceConfig('nonsense', 'x', { env: e })).toThrow(/unknown service setting/);
     expect(() => setServiceConfig('env', 'FOO', { env: e })).toThrow(/--env-value/);
     expect(readServiceConfig(e)).toEqual({});
@@ -107,5 +109,47 @@ describe('reading and removing settings', () => {
     unsetServiceConfig('env', undefined, e);
     expect(readServiceConfig(e)).toEqual({});
     expect(() => readFileSync(serviceConfigPath(e), 'utf8')).toThrow();
+  });
+
+  it('migrates the pre-upstream service-config.json and keeps our extras out of the raw file', () => {
+    const e = env();
+    const dir = e['OPENCODE_ACP_CLIENT_STATE']!;
+    // The shape the previous release wrote: everything in one file, including our extensions.
+    writeFileSync(
+      `${dir}/service-config.json`,
+      JSON.stringify(
+        {
+          hostname: '127.0.0.1',
+          port: 49374,
+          password: 'secret',
+          cors: ['https://a.test'],
+          env: { FOO: 'bar' },
+          ports: { 'dsh fish': 12306 },
+          remote: { salt: 'abc' },
+        },
+        null,
+        2,
+      ),
+    );
+    const migrated = readServiceConfig(e);
+    // Our view merges the extensions back…
+    expect(migrated).toMatchObject({
+      hostname: '127.0.0.1',
+      port: 49374,
+      password: 'secret',
+      ports: { 'dsh fish': 12306 },
+      remote: { salt: 'abc' },
+    });
+    // …while upstream's file carries ONLY upstream keys (its schema rejects `remote: {salt}` and
+    // would ignore `ports`), and the extras live beside it.
+    const raw = JSON.parse(readFileSync(serviceConfigPath(e), 'utf8')) as Record<string, unknown>;
+    expect(raw).toMatchObject({ hostname: '127.0.0.1', port: 49374, password: 'secret' });
+    expect(raw).not.toHaveProperty('ports');
+    expect(raw).not.toHaveProperty('remote');
+    const extras = JSON.parse(readFileSync(`${dir}/service-extras.json`, 'utf8')) as Record<string, unknown>;
+    expect(extras).toMatchObject({ ports: { 'dsh fish': 12306 }, remote: { salt: 'abc' } });
+    // The legacy file is kept as `.migrated`, so the move is visible rather than destructive.
+    expect(existsSync(`${dir}/service-config.json`)).toBe(false);
+    expect(existsSync(`${dir}/service-config.json.migrated`)).toBe(true);
   });
 });
