@@ -681,19 +681,35 @@ async function main() {
     // `127\.0\.0\.1:\d+` matched nothing while the row was right there on screen.
     const bridgeHost = new URL(bridgeUrl).host;
     const sidebarRow = new RegExp(bridgeHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    await cdp.eval(`
+    const backed = await cdp.eval(`
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const text = (el) => (el.innerText || '').trim();
       const click = (el) => {
         for (const type of ['pointerdown', 'pointerup']) el.dispatchEvent(new PointerEvent(type, { bubbles: true }));
         el.click();
       };
-      for (const b of [...document.querySelectorAll('button')].filter((x) => /^(Back to app|返回应用)$/.test(text(x)))) {
-        click(b);
-        await sleep(1200);
+      // ★ Leave Settings and CHECK that it happened. The old version clicked every button whose
+      // text was exactly 返回应用 and returned 'back' regardless — and measured runs then failed with
+      // the app still on Settings (the bridge log showed the Providers page being read and
+      // /api/session never requested), which reads as "no session in the sidebar". The control has
+      // the settings-back class; its label depends on the surface (back to app / back to settings),
+      // so resolve the element first and then wait until Settings is really gone.
+      const inSettings = () =>
+        !!document.querySelector('.settings-back, .settings-nav, [class*="settings-nav"], [data-testid="settings-screen"]');
+      for (let attempt = 0; attempt < 20 && inSettings(); attempt++) {
+        const back =
+          document.querySelector('.settings-back') ||
+          [...document.querySelectorAll('button,a,[role=button]')].find((b) =>
+            /^(Back to app|返回应用|Back to settings|返回设置)$/.test(text(b)),
+          );
+        if (back) click(back);
+        await sleep(1000);
       }
-      return 'back';
+      return inSettings() ? 'stuck in settings' : 'back';
     `);
+    // (A run stuck in Settings cannot pass the sidebar check; say so in one line.)
+    if (backed !== 'back') console.log(`  … left settings: ${backed}`);
+
     const rowPainted = await waitFor(async () => {
       const body = await cdp.eval('return document.body.innerText;');
       return typeof body === 'string' && sidebarRow.test(body) ? body : undefined;
@@ -1474,6 +1490,15 @@ async function main() {
     /随便问点什么|会话|Ask anything/i.test(afterNew)
       ? ok('a new session opens a composer')
       : bad(`new session did not open a composer (saw ${JSON.stringify(afterNew.slice(0, 120))})`);
+
+    // ★ Diagnostic, not an assertion: the app has its own error screen (`出了点问题 … 加载应用程序时
+    // 发生错误`) and the stack trace is the VALUE of the textarea under 错误详情 — read through
+    // innerText it is empty, which is how a crashed renderer once read as "a blank page". Print it
+    // when it is there, so a failure names its cause instead of leaving the next reader guessing.
+    const rendererError = await cdp
+      .eval(`return [...document.querySelectorAll('textarea')].map((t) => t.value).filter(Boolean).join('\n').slice(0, 1500)`)
+      .catch(() => '');
+    if (rendererError) console.log(`  … renderer error detail:\n${rendererError}`);
   } finally {
     if (cdp && serverUrl) {
       const removed = await cdp.eval(REMOVE_SERVER(serverUrl)).catch(() => 'failed');

@@ -26,6 +26,26 @@ bridge (a password is demanded only off loopback): the CORS **preflight** was an
 the password check, so a browser page on another origin could never make an authenticated call
 (the desktop's add-server dialog failed with the correct password); and a step's `tokens`/`cost`
 lived only in `session.step.ended`, so a **reloaded** transcript left the context meter empty.
+## The desktop harness is only as good as its UI walk 🟡 (limit)
+
+`scripts/e2e-desktop.mjs` drives the source desktop through its own DOM (text, `data-action`,
+`data-slot`) because that is the only way to grade what a person sees. That walk is the fragile part
+of the run, not the bridge: when it misses a control, the failure looks like a bridge defect while
+every request it made was answered.
+
+Two such misses were measured and hardened on 2026-12-10:
+
+- the app can sit on its **first-launch splash** much longer than the fixed waits, so the walk found
+  no controls at all (a CDP snapshot of the same page was the startup overlay; the same app was
+  painted minutes later). The harness now waits for controls with a real deadline.
+- after adding a server the app stays in **Settings**, and the old "click every 返回应用 button and
+  return success" step did not check that it left — the bridge log then showed the Providers page
+  being read and `/api/session` never requested. The harness now resolves `.settings-back` and
+  waits until Settings is gone.
+
+**The rule that stays**: a run that cannot reach the project list has not verified the conversation
+path — rerun it, do not read the sidebar check as a bridge verdict.
+
 ## A round of messages disappears while you type 🟡 (observed, not reproduced, not located)
 
 **Symptom.** While typing in the composer, the **most recent completed exchange** (the last user

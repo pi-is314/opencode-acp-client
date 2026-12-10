@@ -22,7 +22,8 @@ know what changed.
   project picker is only the in-app dialog for a remote server), which puts the bridge under its
   password rule — and the script then failed at its own first `POST /api/session` with `401`. It now
   starts the bridge with a known password, types it into the add-server dialog and signs its own
-  probes. Verified: 15/15 on the conversation path, 13/13 with `MODE=permission`.
+  probes. Verified with the password rule ON: the conversation path and `MODE=permission` both
+  pass (the remaining flake is the walk's exit from Settings, recorded in KNOWN-ISSUES).
 - **A reloaded transcript keeps what a turn cost.** `cost`/`tokens` were only ever on
   `session.step.ended`, so a client that reconnected (or reopened the conversation) had no
   `message.tokens` and the context meter showed nothing. They are written onto the assistant row

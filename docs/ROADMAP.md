@@ -195,10 +195,14 @@ below are.
 declared status"), then pty/terminal, then the lab surfaces. Every added route gets a spec probe, a
 unit test, and a web-page assertion — the rule `fs/read`, `vcs` and the 2026-12-10 batch follow.
 
-★ **The desktop path is verified with the password rule ON**: `scripts/e2e-desktop.mjs` passes 15/15
-(conversation path) and `MODE=permission` 13/13 — the harness now starts the bridge with a password,
+★ **The desktop path is verified with the password rule ON**: `scripts/e2e-desktop.mjs` passes 16/16
+(conversation path) and `MODE=permission` 14/14 — the harness now starts the bridge with a password,
 types it into the add-server dialog and signs its own probes, which is what surfaced the CORS
 preflight defect (a browser on another origin could never make an authenticated call).
+
+★ **The harness's UI walk is still the fragile part**, not the bridge; two misses (the first-launch
+splash, and leaving Settings after adding a server) were measured and hardened. A run that cannot
+reach the project list has not verified the conversation path — see [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 
 **Not planned**: re-implementing opencode's own product features (push notifications, shared spaces,
 cloud sessions) — they belong to the agent/server side, not to this bridge.
