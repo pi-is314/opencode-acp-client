@@ -104,3 +104,47 @@ describe('the password guards /api/*, not just the page', () => {
     expect(response.status).toBe(200);
   });
 });
+
+describe('a browser client on another origin can authenticate', () => {
+  // ★ Measured with the desktop: the renderer is a page (`oc://renderer`), so every `/api/*` call
+  // carrying `Authorization` is preceded by a CORS preflight — and a browser never sends
+  // credentials ON the preflight. The password gate used to answer it `401` with no CORS headers,
+  // the browser then refused the real request, and the desktop's add-server dialog reported a
+  // connection failure even with the correct password. Loopback callers never saw it because no
+  // password is demanded there, which is why this only appears once the bridge is reachable.
+  const nonLoopback = () =>
+    Object.values(networkInterfaces())
+      .flat()
+      .find((entry) => entry && entry.family === 'IPv4' && !entry.internal)?.address;
+
+  it('answers the preflight without credentials, and still gates the request it authorises', async () => {
+    const { port } = await start('secret');
+    const address = nonLoopback();
+    // Without a LAN interface the loopback path is what this machine has; the preflight assertion
+    // holds either way, and the 401 half is skipped rather than asserted against loopback.
+    const host = address ?? '127.0.0.1';
+
+    const preflight = await fetch(`http://${host}:${port}/api/info`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'oc://renderer',
+        'access-control-request-method': 'GET',
+        'access-control-request-headers': 'authorization',
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    expect(String(preflight.headers.get('access-control-allow-headers'))).toContain('authorization');
+
+    if (address) {
+      // The preflight is not a hole: the GET that follows still needs the password…
+      const anonymous = await fetch(`http://${address}:${port}/api/info`);
+      expect(anonymous.status).toBe(401);
+      // …and the same URL with it answers, which is the whole path the dialog needed.
+      const authenticated = await fetch(`http://${address}:${port}/api/info`, {
+        headers: { authorization: `Basic ${Buffer.from('opencode:secret').toString('base64')}` },
+      });
+      expect(authenticated.status).toBe(200);
+    }
+  });
+});

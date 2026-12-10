@@ -54,8 +54,8 @@
  * → `directoryPickerKind()`, and WHICH picker that is depends on the URL the server was added with.
  * `isLocalHost` (`packages/app/src/runtime/server/registry.tsx`) answers "local" for exactly
  * `localhost` and `127.0.0.1`; `directoryPickerKind` picks the native panel only for
- * `platform === "desktop" && local`. **Measured 2026-12-02 on this machine** (bridge on the LAN
- * address `10.249.91.185`, desktop 2.0.26 from source): the in-app dialog opened
+ * `platform === "desktop" && local`. **Measured 2026-12-02 on this machine** (bridge on a
+ * non-loopback address, desktop 2.0.26 from source): the in-app dialog opened
  * (`dialogCount: 1`, `FILE-TREE-CONTAINER.directory-picker-tree`, text `打开项目 … 选择文件夹`),
  * the bridge answered `GET /api/fs/list` for the workspace and for each directory expanded under
  * it, and 选择文件夹 added **src** to the sidebar. A renderer screenshot proves it was not a native
@@ -90,6 +90,28 @@ if (!BRIDGE_HOST) {
   console.error('e2e-desktop: set BRIDGE_HOST to a non-loopback address of this machine.');
   process.exit(2);
 }
+/**
+ * ★ The password the bridge is started with, because a NON-loopback `serve` demands one.
+ *
+ * The harness binds `BRIDGE_HOST` on purpose (the project picker is only the web dialog for a
+ * remote server), and `serve` generates a per-run password whenever it is not loopback-only — so
+ * every request from this machine's LAN address is `401` unless it carries `Basic`. The desktop
+ * handles that itself once the server is added with its password, which is why the add-server
+ * dialog has a password field; this harness used to leave it empty and then failed at its own
+ * bootstrap `POST /api/session` with a `401`.
+ *
+ * Overridable for a run against a bridge started some other way.
+ */
+const BRIDGE_PASSWORD = process.env.BRIDGE_PASSWORD ?? 'desktop-e2e-pw';
+const AUTH = `Basic ${Buffer.from(`opencode:${BRIDGE_PASSWORD}`).toString('base64')}`;
+/** The bridge's base URL, set once its ready line is read. */
+let bridgeBase = '';
+/** A request to the bridge, carrying the password it was started with. */
+const api = (what, init = {}) =>
+  fetch(`${bridgeBase}${what}`, {
+    ...init,
+    headers: { authorization: AUTH, ...(init.headers ?? {}) },
+  });
 
 let failed = 0;
 let passed = 0;
@@ -228,7 +250,7 @@ class Cdp {
 }
 
 /** The whole UI walk, in ONE evaluate, so no intermediate state can be observed or raced. */
-const ADD_SERVER = (url) => `
+const ADD_SERVER = (url, password) => `
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const text = (el) => (el.innerText || '').trim();
   const click = (el) => {
@@ -243,6 +265,20 @@ const ADD_SERVER = (url) => `
   const panelUp = () =>
     !!document.querySelector('.settings-servers-header, [class*="settings-servers"]') ||
     [...document.querySelectorAll('button')].some((b) => text(b) === '添加服务器');
+
+  // ★ The app can come up inside a SESSION view: the bridge already holds a session (this script
+  // created one) and the desktop restores it. In that view the shell's 设置 control is not on
+  // screen, so the walk reported "no 服务器 nav" while nothing had gone wrong — measured on the
+  // permission-mode run: labels were 会话 / a model name / the project row, no settings control.
+  // first, the way a person would.
+  const onHome = () => !!document.querySelector('[data-home-row]');
+  if (!onHome()) {
+    const home = [...document.querySelectorAll('button')].find((b) => /^(主页|Home)$/.test(text(b)));
+    if (home) {
+      click(home);
+      for (let i = 0; i < 40 && !onHome(); i++) await sleep(500);
+    }
+  }
 
   if (!panelUp()) {
     // 1. open settings: the button is 设置 in a Chinese locale and Preferences in an English one,
@@ -313,6 +349,15 @@ const ADD_SERVER = (url) => `
   setter.call(input, ${JSON.stringify(url)});
   input.dispatchEvent(new Event('input', { bubbles: true }));
   input.dispatchEvent(new Event('change', { bubbles: true }));
+  // ★ The password the bridge was started with. A NON-loopback serve demands Basic on every
+  // /api/* request, and the app sends it once the server carries one — so leaving this field
+  // empty made every request from the desktop answer 401, which looked like "the desktop never
+  // asked". The field is server-connect-password in password mode.
+  const pw = scope.querySelector('#server-connect-password, input[type=password]');
+  if (!pw) return 'no password input in the add-server dialog';
+  setter.call(pw, ${JSON.stringify(password)});
+  pw.dispatchEvent(new Event('input', { bubbles: true }));
+  pw.dispatchEvent(new Event('change', { bubbles: true }));
   await sleep(500);
   const dialog = document.querySelector('[role=dialog],[aria-modal=true]') || document.body;
   const submit = [...dialog.querySelectorAll('button')].find((b) => text(b) === '添加服务器');
@@ -345,7 +390,11 @@ const ADD_SERVER = (url) => `
   if (!added) {
     const rows = [...document.querySelectorAll('[data-home-row]')].map((r) => (r.innerText || '').trim().split('\\n')[0]);
     const screen = document.querySelector('[data-testid="settings-screen"]') || document.querySelector('.settings-content') || document.body;
-    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows) + ' — screen: ' + JSON.stringify((screen.innerText || '').slice(0, 300));
+    // ★ Include the CONNECT DIALOG when it is still up. A password-mode add that fails leaves the
+    // dialog showing its own error ("connection failed"), and the settings screen behind it says
+    // nothing about why — without this every such failure read as "no server row appeared".
+    const dialogNow = document.querySelector('[role=dialog],[aria-modal=true]');
+    return 'add failed for ' + hostPort + ' — rows now: ' + JSON.stringify(rows) + ' — screen: ' + JSON.stringify((screen.innerText || '').slice(0, 300)) + (dialogNow ? ' — dialog: ' + JSON.stringify((dialogNow.innerText || '').slice(0, 300)) + ' — fields: ' + JSON.stringify([...dialogNow.querySelectorAll('input')].map((i) => ({ type: i.type, value: i.value, len: i.value.length }))) : ' — dialog closed');
   }
   return 'added';
 `;
@@ -451,6 +500,9 @@ async function main() {
           FAKE_ACP_REPLY: 'desktop-e2e-reply',
           FAKE_ACP_TOOL: '1',
           FAKE_ACP_PLAN: '1',
+          // ★ The password this run authenticates with (see BRIDGE_PASSWORD above). Overriding any
+          // inherited value keeps the bridge and this script in agreement.
+          OPENCODE_WEB_PASSWORD: BRIDGE_PASSWORD,
           // ★ The permission dialog is exercised only on request (`MODE=permission`). Turning it on
           // unconditionally makes the agent stop for approval during the FIRST turn, which stalls
           // every check after it — measured: three failures that were all this one switch.
@@ -466,19 +518,20 @@ async function main() {
     if (!bridgeUrl) throw new Error(`bridge never reported a ready line:\n${bridgeLog.slice(-800)}`);
     console.log(`  … bridge on ${bridgeUrl}`);
     serverUrl = bridgeUrl;
+    bridgeBase = bridgeUrl;
 
     // The agent is spawned lazily, so create a session before reading the catalog.
-    const created = await fetch(`${bridgeUrl}/api/session`, {
+    const created = await api('/api/session', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ directory: workDir }),
     });
     if (!created.ok) bad(`POST /api/session answered ${created.status}`);
-    const models = ((await (await fetch(`${bridgeUrl}/api/model`)).json()).data ?? []).filter(
+    const models = ((await (await api('/api/model')).json()).data ?? []).filter(
       (model) => model.providerID && model.providerID !== 'acp',
     );
     models.length ? ok(`bridge answers with ${models.length} real models`) : bad('bridge still has only the placeholder model');
-    const session = ((await (await fetch(`${bridgeUrl}/api/session`)).json()).data ?? [])[0];
+    const session = ((await (await api('/api/session')).json()).data ?? [])[0];
     if (!session) throw new Error('the bridge has no session to open');
 
     // ★ Give the session a model before the desktop sees it. With no selection the composer
@@ -488,7 +541,7 @@ async function main() {
     // bridge already serves rather than by clicking.
     const chosen = models[0];
     if (chosen) {
-      const selected = await fetch(`${bridgeUrl}/api/session/${session.id}/model`, {
+      const selected = await api(`/api/session/${session.id}/model`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: { providerID: chosen.providerID, modelID: chosen.modelID ?? chosen.id } }),
@@ -571,10 +624,10 @@ async function main() {
     // `/api/project` without that probe first and never sent `/api/session` at all. So make sure
     // the probe can succeed before the UI is touched: the bridge must be answering, and the URL
     // the UI is given must be the one it answers on.
-    const probe = await fetch(`${bridgeUrl}/api/health`).catch(() => undefined);
+    const probe = await api('/api/health').catch(() => undefined);
     probe?.ok ? ok('the bridge answers its health probe') : bad(`health probe answered ${probe?.status ?? 'nothing'}`);
 
-    const added = await cdp.eval(ADD_SERVER(bridgeUrl));
+    const added = await cdp.eval(ADD_SERVER(bridgeUrl, BRIDGE_PASSWORD));
     added === 'added' ? ok('added the bridge as a server through the UI') : bad(`add server: ${added}`);
 
     // ★ THE SERVERS LIST AND THE PROJECT LIST ARE DIFFERENT SCREENS. Adding a server leaves the
@@ -766,7 +819,9 @@ async function main() {
         const want = ${JSON.stringify(bridgeUrl)};
         const out = {};
         try {
-          const response = await fetch(want + '/api/health');
+          const response = await fetch(want + '/api/health', {
+            headers: { authorization: ${JSON.stringify(AUTH)} },
+          });
           out.status = response.status;
           out.body = await response.json();
         } catch (error) { out.error = String(error); }
@@ -808,7 +863,7 @@ async function main() {
       (row) => !String(row.label).includes(new URL(bridgeUrl).host) || row.selected !== true,
     );
     if (stillLocal) {
-      const bridgeLocation = await fetch(`${bridgeUrl}/api/location`)
+      const bridgeLocation = await api('/api/location')
         .then((r) => r.json())
         .then((b) => b.directory)
         .catch(() => undefined);
@@ -889,7 +944,7 @@ async function main() {
     // "add project" button. With the bridge on a NON-loopback address the picker is the web dialog
     // (`directoryPickerKind`), so the flow can be driven at all; on 127.0.0.1 it is a native macOS
     // dialog that CDP cannot touch.
-    const projectDir = await fetch(`${bridgeUrl}/api/location`)
+    const projectDir = await api('/api/location')
       .then((r) => r.json())
       .then((b) => b.directory)
       .catch(() => undefined);
@@ -1126,14 +1181,14 @@ async function main() {
     // ---- a tool card. The agent's tool call has to become a row the desktop draws.
     // Read the transcript through BOTH routes: the list carries message infos, the parts live
     // under `/message/:id`, and a tool call only appears in the latter.
-    const msgList = await fetch(`${bridgeUrl}/api/session/${session.id}/message`)
+    const msgList = await api(`/api/session/${session.id}/message`)
       .then((r) => r.json())
       .catch(() => ({}));
     let toolParts = JSON.stringify(msgList).match(/"type":"tool"/g) ?? [];
     if (toolParts.length === 0) {
       for (const info of (msgList.data ?? []).slice(0, 6)) {
         if (!info?.id) continue;
-        const detail = await fetch(`${bridgeUrl}/api/session/${session.id}/message/${info.id}`)
+        const detail = await api(`/api/session/${session.id}/message/${info.id}`)
           .then((r) => r.json())
           .catch(() => ({}));
         toolParts = toolParts.concat(JSON.stringify(detail).match(/"type":"tool"/g) ?? []);
@@ -1214,7 +1269,7 @@ async function main() {
       // command and grade it from the BRIDGE — `session.agent` is the authoritative record — with the
       // screen as the second opinion.
       const agentOf = () =>
-        fetch(`${bridgeUrl}/api/session/${session.id}`)
+        api(`/api/session/${session.id}`)
           .then((r) => r.json())
           .then((body) => body?.data?.agent ?? '')
           .catch(() => '');
@@ -1294,7 +1349,7 @@ async function main() {
     // (the TUI has no terminal panel and the desk has no bang prefix — measured by reading both
     // composers). The panel drives a PTY through the server, so what it proves here is that the
     // bridge's `/api/shell` surface is reachable at all: an empty answer leaves the panel blank.
-    const shellProbe = await fetch(`${bridgeUrl}/api/shell`, {
+    const shellProbe = await api('/api/shell', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ command: { command: 'echo desktop-shell-ok', timeout: 5000 } }),
@@ -1312,7 +1367,7 @@ async function main() {
     // from a session (no back control, and clicking the sidebar row does not leave the view —
     // measured), so this asks the question that actually matters: is the conversation still there
     // to reopen? A bridge that lost it on reconnect would fail here whatever the UI does.
-    const reopenable = await fetch(`${bridgeUrl}/api/session/${session.id}`)
+    const reopenable = await api(`/api/session/${session.id}`)
       .then((r) => r.json())
       .then((body) => body?.data ?? undefined)
       .catch(() => undefined);
@@ -1320,7 +1375,7 @@ async function main() {
       bad('the session is gone from the bridge after the desk used it');
     } else {
       // Its transcript has to be readable too; a header with no messages is not a conversation.
-      const transcript = await fetch(`${bridgeUrl}/api/session/${session.id}/message`)
+      const transcript = await api(`/api/session/${session.id}/message`)
         .then((r) => r.json())
         .then((body) => body?.data ?? [])
         .catch(() => []);
@@ -1333,7 +1388,7 @@ async function main() {
     // tool; the bridge turns that into `/api/permission/request`, and the desktop has to put a
     // decision in front of the user. This is the one place where doing nothing has a cost — the
     // agent is blocked until an answer arrives — so a silent failure here would hang every turn.
-    const permPending = await fetch(`${bridgeUrl}/api/permission/request`)
+    const permPending = await api('/api/permission/request')
       .then((r) => r.json())
       .then((body) => (body?.data ?? []).length)
       .catch(() => 0);
@@ -1359,7 +1414,7 @@ async function main() {
           `)
           .catch((error) => String(error));
         await sleep(2000);
-        const left = await fetch(`${bridgeUrl}/api/permission/request`)
+        const left = await api('/api/permission/request')
           .then((r) => r.json())
           .then((body) => (body?.data ?? []).length)
           .catch(() => -1);

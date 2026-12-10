@@ -29,9 +29,22 @@ carrying the URL it is serving, and that is the address to point the desktop at.
 lays out its state per agent. Two agents need two bridges on two ports, which is also how the
 desktop shows two servers.
 
-★ **`serve --hostname 0.0.0.0` has no authentication.** Anything that can reach the port can drive the
-agent: read its transcript, run its tools. Keep the default (`127.0.0.1`) unless the network in
-between is trusted, and prefer an SSH tunnel when the desktop is on another machine.
+★ **`serve --hostname 0.0.0.0` has no authentication of its own, but `serve` always generates a
+password** (recorded in `service.json`, overridable with `--web-password` /
+`OPENCODE_WEB_PASSWORD`). Anything that is not this machine must present it — as `Authorization:
+Basic` with the username `opencode`, which is the form the desktop's add-server dialog sends once
+you type it into the **password** field. Keep the default host (`127.0.0.1`) for a desktop on the
+same machine (loopback never presents the password), and when the desktop is on another machine use
+an SSH tunnel or type the password in. "Use a pairing link" is the other spelling: it carries
+`?auth_token=` and is what `oc-acp-client pair` prints.
+
+★ **The CORS preflight is answered without the password, on purpose.** A browser never sends
+`Authorization` on an `OPTIONS` preflight — it asks whether it may — so gating the preflight made
+every authenticated call from the desktop's page impossible (`oc://renderer` is a different origin):
+the preflight got `401` with no CORS headers, the browser refused the request that followed, and the
+add-server dialog reported a connection failure with the correct password. The request the preflight
+authorises still passes the password rule on its own credentials. Regression:
+`tests/api-auth.test.ts` ("a browser client on another origin can authenticate").
 
 ---
 
@@ -103,6 +116,15 @@ bridge answers them.
 node scripts/e2e-desktop.mjs            # the conversation path
 MODE=permission node scripts/e2e-desktop.mjs   # the approval dialog, which blocks a turn
 ```
+
+`BRIDGE_HOST` is required: the harness binds the bridge to a **non-loopback** address on purpose,
+because the desktop's project picker is the in-app dialog only for a server that is not
+`localhost`/`127.0.0.1` (for those it opens a native macOS panel, which CDP cannot drive). That also
+means the bridge is serving under its password rule, so the harness picks one itself
+(`BRIDGE_PASSWORD`, default `desktop-e2e-pw`), starts the bridge with it, types it into the
+add-server dialog, and signs its own probes with it. Before that, the run failed at its first
+`POST /api/session` with `401`. A bridge started some other way can be used with
+`BRIDGE_PASSWORD=<its password>`.
 
 ★ It runs against the **dev** desktop only (`ai.opencode.desktop.dev`); the installed app is never
 touched.

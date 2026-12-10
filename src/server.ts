@@ -613,6 +613,45 @@ export class BridgeServer {
       this.log(`[web] minted the session cookie for ${req.socket.remoteAddress ?? '?'} (${method} ${path})`);
     }
 
+    // The desktop renderer is a browser page (origin `oc://renderer`), so every request
+    // that is not a simple GET is preflighted; without these headers the browser blocks
+    // it before it reaches us. The exported debug log shows exactly that:
+    // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
+    // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
+    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
+    // `oc://renderer` needs and what every existing caller sees.
+    //
+    // ★★ BEFORE the password gate, deliberately. A browser never sends `Authorization` on a
+    // preflight: it asks "may I send it?" first. Gating the preflight therefore answered `401`
+    // with no CORS headers, the browser refused the real request, and the page reported a
+    // connection failure — measured with a password-protected bridge on this machine's LAN
+    // address and the desktop's add-server dialog: `OPTIONS /api/info` → `401`, no
+    // `access-control-allow-origin`, so the `GET /api/info` the dialog was about to make never
+    // happened and the server could not be added at all. Loopback callers never hit it (no
+    // password), which is why the desktop worked until the bridge was made reachable.
+    // Answering the preflight is not a hole: it performs no action, carries no body, and the
+    // request it authorises still passes the gate below on its own credentials.
+    const allowed = this.options.corsOrigins;
+    const requestOrigin = req.headers['origin'];
+    res.setHeader(
+      'access-control-allow-origin',
+      allowed && allowed.length > 0
+        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
+          ? String(requestOrigin)
+          : allowed[0]!
+        : '*',
+    );
+    res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+    res.setHeader(
+      'access-control-allow-headers',
+      (req.headers['access-control-request-headers'] as string | undefined) ?? '*',
+    );
+    if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     // ★★ The password guards `/api/*`, not just the page.
     //
     // Measured: with `--hostname 0.0.0.0` and a password set, a request from ANOTHER machine got
@@ -693,33 +732,8 @@ export class BridgeServer {
     const located = (data: unknown): void =>
       json({ location: { directory: envelopeDirectory }, data });
 
-    // The desktop renderer is a browser page (origin `oc://renderer`), so every request
-    // that is not a simple GET is preflighted; without these headers the browser blocks
-    // it before it reaches us. The exported debug log shows exactly that:
-    // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
-    // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
-    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
-    // `oc://renderer` needs and what every existing caller sees.
-    const allowed = this.options.corsOrigins;
-    const requestOrigin = req.headers['origin'];
-    res.setHeader(
-      'access-control-allow-origin',
-      allowed && allowed.length > 0
-        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
-          ? String(requestOrigin)
-          : allowed[0]!
-        : '*',
-    );
-    res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-    res.setHeader(
-      'access-control-allow-headers',
-      (req.headers['access-control-request-headers'] as string | undefined) ?? '*',
-    );
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
+    // (CORS headers and the OPTIONS preflight are answered above, before the password gate — see
+    // the comment there.)
 
     // ── events ────────────────────────────────────────────────────────────
     if (path === '/api/event' && method === 'GET') {

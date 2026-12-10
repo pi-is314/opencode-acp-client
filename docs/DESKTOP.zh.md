@@ -27,9 +27,18 @@ oc-acp-client serve --port 8765 ~/project -- <agent command>
 ★ **一个桥只驱动一个 agent。** 会话在一条 ACP 连接上复用，而桥的布局是按 agent 分的。两个 agent
 就是两个端口上的两个桥，这也正是 desktop 里两个 server 的由来。
 
-★ **`serve --hostname 0.0.0.0` 没有鉴权。** 任何能连到这个端口的东西都能驱动那个 agent：读它的对话，
-跑它的工具。除非中间的网络是可信的，否则保持默认的 `127.0.0.1`；desktop 在另一台机器上时，优先用
-SSH 隧道。
+★ **`serve --hostname 0.0.0.0` 本身没有鉴权，但 `serve` 总会生成一个密码**（记在 `service.json`，
+可用 `--web-password` / `OPENCODE_WEB_PASSWORD` 覆盖）。凡不是本机来的请求都必须出示它 —— 形式是
+`Authorization: Basic`、用户名 `opencode`，正是 desktop 的"添加服务器"对话框在你把密码填进 **password**
+字段之后会发的那个。desktop 在同一台机器上就保持默认的 `127.0.0.1`（回环永远不出示密码）；在另一台
+机器上时用 SSH 隧道，或者把密码填进去。"使用配对链接"是另一种写法：链接带 `?auth_token=`，也就是
+`oc-acp-client pair` 打印的那种。
+
+★ **CORS 预检是在密码闸门之前回答的，这是有意的。** 浏览器在 `OPTIONS` 预检上从不带 `Authorization`
+—— 它先问"我能不能带"；所以把预检也拦下之后，desktop 页面（`oc://renderer` 是另一个 origin）就再也
+发不出任何带认证的请求：预检拿到 `401` 且没有 CORS 头，浏览器随后拒绝真正的请求，于是"添加服务器"
+在密码正确的情况下也报连接失败。预检只是"授权"，它真正放行的那个请求仍然要自己过密码这一关。
+回归：`tests/api-auth.test.ts`（"a browser client on another origin can authenticate"）。
 
 ---
 
@@ -96,5 +105,11 @@ agent**。SIGKILL 三件事全跳过，agent 会作为孤儿活下来，占着 w
 node scripts/e2e-desktop.mjs            # 会话路径
 MODE=permission node scripts/e2e-desktop.mjs   # 审批对话框，它会卡住一轮
 ```
+
+`BRIDGE_HOST` 是必填的：脚本有意把桥绑到**非回环**地址，因为 desktop 的项目选择器只对非
+`localhost`/`127.0.0.1` 的服务器才是页内对话框（回环会开原生 macOS 面板，CDP 碰不到）。这也意味着桥
+是在密码规则之下服务的，所以脚本自己挑一个密码（`BRIDGE_PASSWORD`，默认 `desktop-e2e-pw`）、用它启动
+桥、把它填进"添加服务器"对话框，并给自己的探针签名。在此之前，这一跑在第一条 `POST /api/session` 上
+就 `401` 了。要对着别处启动的桥跑，用 `BRIDGE_PASSWORD=<它的密码>`。
 
 ★ 它只跑 **dev** 版 desktop（`ai.opencode.desktop.dev`），安装版永远不会被碰到。
