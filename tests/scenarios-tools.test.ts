@@ -872,14 +872,16 @@ describe('the shapes the two opencode clients index into', () => {
       },
     });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    // The origin is echoed (an allowlist, like upstream's `server/src/cors.ts`), never `*`.
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('oc://renderer');
+    expect(preflight.headers.get('access-control-allow-credentials')).toBe('true');
     expect(preflight.headers.get('access-control-allow-headers')).toContain('content-type');
     const posted = await fetch(`${url}/api/session/x/model`, {
       method: 'POST',
       headers: { origin: 'oc://renderer', 'content-type': 'application/json' },
       body: '{}',
     });
-    expect(posted.headers.get('access-control-allow-origin')).toBe('*');
+    expect(posted.headers.get('access-control-allow-origin')).toBe('oc://renderer');
   });
 
   it('stamps the workspace the client asked about, and only then', async () => {

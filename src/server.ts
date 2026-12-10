@@ -106,6 +106,7 @@ import type { HistoryEntry } from './acp-replay.js';
 import { projectMessage, specMessageId } from './project.js';
 import type { Message, TextPart } from './contract.js';
 import { BridgeState, type SessionRecord } from './state.js';
+import { isAllowedCorsOrigin, isAllowedRequestOrigin } from './cors.js';
 import {
   agentBindingKey,
   agentBindingLabel,
@@ -613,40 +614,42 @@ export class BridgeServer {
       this.log(`[web] minted the session cookie for ${req.socket.remoteAddress ?? '?'} (${method} ${path})`);
     }
 
-    // The desktop renderer is a browser page (origin `oc://renderer`), so every request
-    // that is not a simple GET is preflighted; without these headers the browser blocks
-    // it before it reaches us. The exported debug log shows exactly that:
-    // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
-    // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
-    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
-    // `oc://renderer` needs and what every existing caller sees.
+    // ★ The desktop renderer is a page (origin `oc://renderer`), so its `/api/*` calls are
+    // cross-origin and preflighted; a browser never sends `Authorization` on the preflight, so the
+    // preflight has to be answered BEFORE the password gate (a 401 there made the desktop unable to
+    // add a password-protected bridge at all). Answering it is not a hole — it performs no action
+    // and the real request still passes the gate below.
     //
-    // ★★ BEFORE the password gate, deliberately. A browser never sends `Authorization` on a
-    // preflight: it asks "may I send it?" first. Gating the preflight therefore answered `401`
-    // with no CORS headers, the browser refused the real request, and the page reported a
-    // connection failure — measured with a password-protected bridge on this machine's LAN
-    // address and the desktop's add-server dialog: `OPTIONS /api/info` → `401`, no
-    // `access-control-allow-origin`, so the `GET /api/info` the dialog was about to make never
-    // happened and the server could not be added at all. Loopback callers never hit it (no
-    // password), which is why the desktop worked until the bridge was made reachable.
-    // Answering the preflight is not a hole: it performs no action, carries no body, and the
-    // request it authorises still passes the gate below on its own credentials.
-    const allowed = this.options.corsOrigins;
-    const requestOrigin = req.headers['origin'];
-    res.setHeader(
-      'access-control-allow-origin',
-      allowed && allowed.length > 0
-        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
-          ? String(requestOrigin)
-          : allowed[0]!
-        : '*',
-    );
-    res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-    res.setHeader(
-      'access-control-allow-headers',
-      (req.headers['access-control-request-headers'] as string | undefined) ?? '*',
-    );
-    if (method === 'OPTIONS') {
+    // ★★ The origin is an ALLOWLIST, mirroring upstream's `packages/server/src/cors.ts`: the desktop
+    // renderer, localhost/127.0.0.1, the tauri origins, opencode.ai, and whatever `--cors` names.
+    // It is deliberately NOT `*`: a wildcard would let any site the user visits read this API, and
+    // for a password-less loopback bridge act through it. A disallowed origin is a cross-site
+    // request and gets 403 before it can do anything (upstream's `RequestSite.middleware`).
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const corsOrigins = this.options.corsOrigins;
+    if (!isAllowedRequestOrigin(requestOrigin, req.headers.host, corsOrigins)) {
+      this.log(`[bridge] refused a cross-site request from ${requestOrigin} (${method} ${path})`);
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('cross-site request refused');
+      return;
+    }
+    if (requestOrigin && isAllowedCorsOrigin(requestOrigin, corsOrigins)) {
+      res.setHeader('access-control-allow-origin', requestOrigin);
+      res.setHeader('vary', 'origin');
+      res.setHeader('access-control-allow-credentials', 'true');
+      res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+      res.setHeader(
+        'access-control-allow-headers',
+        (req.headers['access-control-request-headers'] as string | undefined) ?? 'authorization, content-type',
+      );
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    } else if (method === 'OPTIONS') {
+      // A non-browser OPTIONS, or a same-origin preflight (browsers do not preflight same-origin):
+      // nothing to authorise, nothing to leak.
       res.writeHead(204);
       res.end();
       return;

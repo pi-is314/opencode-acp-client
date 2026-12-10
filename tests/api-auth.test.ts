@@ -133,7 +133,9 @@ describe('a browser client on another origin can authenticate', () => {
       },
     });
     expect(preflight.status).toBe(204);
-    expect(preflight.headers.get('access-control-allow-origin')).toBe('*');
+    // The origin is echoed, not wildcarded: `*` would let any site the user visits read this API.
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('oc://renderer');
+    expect(preflight.headers.get('access-control-allow-credentials')).toBe('true');
     expect(String(preflight.headers.get('access-control-allow-headers'))).toContain('authorization');
 
     if (address) {
@@ -145,6 +147,30 @@ describe('a browser client on another origin can authenticate', () => {
         headers: { authorization: `Basic ${Buffer.from('opencode:secret').toString('base64')}` },
       });
       expect(authenticated.status).toBe(200);
+    }
+  });
+
+  it('refuses a foreign origin as a cross-site request, preflight and real request alike', async () => {
+    const { port } = await start('secret');
+    const evil = { origin: 'https://evil.example' };
+    const preflight = await fetch(`http://127.0.0.1:${port}/api/info`, {
+      method: 'OPTIONS',
+      headers: { ...evil, 'access-control-request-method': 'GET' },
+    });
+    expect(preflight.status).toBe(403);
+    expect(preflight.headers.get('access-control-allow-origin')).toBeNull();
+
+    // The real request is refused too: CORS is not the only defence a local API needs — a
+    // password-less loopback bridge would otherwise execute a cross-site POST.
+    const real = await fetch(`http://127.0.0.1:${port}/api/info`, { headers: evil });
+    expect(real.status).toBe(403);
+  });
+
+  it("keeps the desktop and the bridge's own origins allowed", async () => {
+    const { port } = await start('secret');
+    for (const origin of ['oc://renderer', `http://127.0.0.1:${port}`, 'https://app.opencode.ai']) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/info`, { headers: { origin } });
+      expect(response.status, origin).toBe(200);
     }
   });
 });
