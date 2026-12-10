@@ -15,6 +15,10 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **Sandbox config/plugin management is proxied to the helper.** With
+  `OPENCODE_ACP_CLIENT_HELPER_CONFIG` set (the desktop sandbox), `GET /api/config` returns the
+  sandbox document with the ACP model (not opencode's), `PATCH /api/experimental/config` writes it,
+  and plugin list/check/gui/update go to the helper. Normal service/TUI stay native.
 - **`oc-acp-client desktop`** launches the installed desktop from this CLI. The default is the
   user's normal desktop profile (a server added once is then visible to a double-click too);
   `--root <dir>` opts into an isolated profile via upstream's `OPENCODE_DESKTOP_TEST_ROOT`, with the
