@@ -5,7 +5,7 @@
 // recorded in its LOCK, verifies the sha256, and unpacks it under `.upstream/`; this script compiles
 // the needed modules with esbuild, substituting our Global (paths) and the build-time version
 // constants upstream's bundler would otherwise inject.
-import { execFileSync } from 'node:child_process';
+import { buildSync } from 'esbuild';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const version = process.env.OAC_UPSTREAM_VERSION ?? '2.5.0';
@@ -36,24 +36,23 @@ copyFileSync('src/upstream/runtime-shim.ts', `${src}/framework/runtime.ts`);
       `export const Commands = { commands: { service: ${block.trim().replace(/,$/, '')} } }\n`,
   );
 }
-execFileSync(
-  'node_modules/.bin/esbuild',
-  [
-    'src/upstream/entry.ts',
-    '--bundle',
-    '--format=esm',
-    '--platform=node',
-    '--target=node22',
-    '--outfile=dist/upstream/service-config.js',
-    '--alias:@opencode/util/global=./src/upstream/global-shim.ts',
-    `--define:OPENCODE_VERSION=${JSON.stringify(JSON.stringify(repoVersion))}`,
-    '--define:OPENCODE_CHANNEL=\"latest\"',
-    '--define:OPENCODE_ARTIFACT=\"cli\"',
-    '--define:OPENCODE_RELEASE_HIGHLIGHTS=\"\"',
-    '--external:effect',
-    '--external:@effect/*',
-    '--external:@opencode/*',
-    '--external:@opentunnel/*',
-  ],
-  { stdio: 'inherit' },
-);
+// ★ The programmatic API, not a child process: `node_modules/.bin/esbuild` is a POSIX shim on
+// Windows (only `.cmd` exists) and even `esbuild/bin/esbuild` is the NATIVE launcher there, so
+// running it through `node` fails with "Invalid or unexpected token". `buildSync` picks the right
+// binary for the platform by itself.
+buildSync({
+  entryPoints: ['src/upstream/entry.ts'],
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node22',
+  outfile: 'dist/upstream/service-config.js',
+  alias: { '@opencode/util/global': './src/upstream/global-shim.ts' },
+  define: {
+    OPENCODE_VERSION: JSON.stringify(repoVersion),
+    OPENCODE_CHANNEL: '"latest"',
+    OPENCODE_ARTIFACT: '"cli"',
+    OPENCODE_RELEASE_HIGHLIGHTS: '""',
+  },
+  external: ['effect', '@effect/*', '@opencode/*', '@opentunnel/*'],
+});

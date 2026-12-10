@@ -43,6 +43,17 @@ ERR="$(mktemp)"
 # which reads like a failed assertion (measured on the Windows VM, first private run).
 export PYTHONIOENCODING=utf-8
 SSE="$(mktemp)"
+# ★ A subscription is established asynchronously: the hub answers `server.connected` when the
+# stream is registered. `sleep 1` was enough on Linux/macOS and once too short on the Windows VM
+# (the POST won the race, so `session.created` was not replayed to a late subscriber). Wait for the
+# handshake, which is the actual readiness signal.
+wait_sse() {
+  for _ in $(seq 1 100); do
+    grep -q 'server.connected' "$1" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  return 1
+}
 MAP_DIR="$(mktemp -d)"
 export OPENCODE_ACP_CLIENT_SESSION_MAP="$MAP_DIR/sessions.json"
 BRIDGE_PID=""
@@ -75,7 +86,7 @@ echo "  ✓ ready: $(head -1 "$OUT")"
 # Subscribe *before* acting: the hub only replays a bounded ring.
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 echo "▸ creating a session"
 SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
@@ -149,7 +160,7 @@ grep -q '"type":"ready"' "$OUT" || fail "bridge never printed its ready line (pe
 
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 P_SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
   -H 'content-type: application/json' -d '{}' \
@@ -260,7 +271,7 @@ echo "▸ scenario 3: shell (\`!\`) round-trip"
 : >"$SSE"
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 SHELL_RESP=$(curl -s -X POST "http://127.0.0.1:$PORT/api/shell" \
   -H 'content-type: application/json' \
@@ -333,7 +344,7 @@ grep -q '"type":"ready"' "$OUT" || fail "bridge never printed its ready line (ag
 
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 A_SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
   -H 'content-type: application/json' -d '{}' \
@@ -401,7 +412,7 @@ grep -q '"type":"ready"' "$OUT" || fail "bridge never printed its ready line (el
 
 curl -sN --max-time 25 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 E_SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
   -H 'content-type: application/json' -d '{}' \
@@ -506,7 +517,7 @@ grep -q '"type":"ready"' "$OUT" || fail "bridge never printed its ready line (ur
 
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 U_SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
   -H 'content-type: application/json' -d '{}' \
@@ -565,7 +576,7 @@ grep -q '"type":"ready"' "$OUT" || fail "bridge never printed its ready line (ab
 
 curl -sN --max-time 20 "http://127.0.0.1:$PORT/api/event" >"$SSE" 2>/dev/null &
 SSE_PID=$!
-sleep 1
+wait_sse "$SSE"
 
 B_SESSION=$(curl -s -X POST "http://127.0.0.1:$PORT/api/session" \
   -H 'content-type: application/json' -d '{}' \

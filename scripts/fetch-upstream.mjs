@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** The one place the upstream version is pinned. Bump both fields together. */
 const LOCK = {
@@ -18,7 +19,7 @@ const LOCK = {
   sha256: 'db0a2058e44a694dad241f471f0bbd32944f690b5fd56fe02ea1718c8e8c9adf',
 };
 
-const root = dirname(dirname(new URL(import.meta.url).pathname));
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const version = LOCK.tag.replace(/^v/, '');
 const dest = join(root, '.upstream', `opencode-${version}`);
 const tarball = join(root, '.cache', 'upstream', `opencode-${version}.tar.gz`);
