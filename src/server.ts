@@ -1094,6 +1094,64 @@ export class BridgeServer {
       located([...this.pendingPermissions.values()].map((p) => p.info));
       return;
     }
+    // `GET /api/permission/saved` — the settings page's "saved permissions" list.
+    //
+    // ★ Empty is the truthful answer, not a stub. Nothing is ever persisted here: an "always
+    // allow" reply is forwarded to the agent for THAT request (`allow_always` option), and ACP
+    // has no client-side rule store, so there is no row this bridge could show. The route used
+    // to fall through to the generic empty envelope, which the page also rendered as "none" —
+    // but with no `data` under the schema's envelope, so a client that decodes the body before
+    // rendering it threw instead of showing the empty state.
+    if (path === '/api/permission/saved' && method === 'GET') {
+      // ★ `{data}` and NO location sibling: unlike its neighbours, this operation's schema is
+      // `{data}` with `additionalProperties: false` (the spec types credential.list the same way).
+      json({ data: [] });
+      return;
+    }
+    // A saved rule cannot be edited or deleted because none exists to name. The spec declares
+    // `PermissionSavedNotFoundError` for exactly this, so say it rather than answering 204 for a
+    // write that changed nothing (a silent success is the one answer a settings page cannot tell
+    // apart from a persisted change).
+    const savedPermissionMatch = /^\/api\/permission\/saved\/([^/]+)$/.exec(path);
+    if (savedPermissionMatch && (method === 'PATCH' || method === 'DELETE')) {
+      const savedId = decodeURIComponent(savedPermissionMatch[1]!);
+      json(
+        {
+          _tag: 'PermissionSavedNotFoundError',
+          id: savedId,
+          message: `no saved permission ${savedId}: this bridge stores no permission rules`,
+        },
+        404,
+      );
+      return;
+    }
+    // `GET /api/credential` — provider credentials live in the agent's own store; the bridge never
+    // sees them (ACP authenticates out of band). The settings page lists them here, so the empty
+    // list is what "nothing stored on this side" looks like in the shape the page decodes.
+    if (path === '/api/credential' && method === 'GET') {
+      // Data-only, like /api/permission/saved above — the spec has no location on this operation.
+      json({ data: [] });
+      return;
+    }
+    if (/^\/api\/credential\/[^/]+$/.test(path) && method === 'DELETE') {
+      // The spec declares 204 / 400 here — no 404 — so a made-up `CredentialNotFoundError` would
+      // be a body the client cannot decode. `InvalidRequestError` is the declared way to say
+      // "that write cannot be honoured".
+      json(
+        {
+          _tag: 'InvalidRequestError',
+          message: 'no credential is stored by this bridge: the agent owns its own auth',
+        },
+        400,
+      );
+      return;
+    }
+    // `GET /api/websearch/provider` — the search providers a server offers. This bridge adds no
+    // search provider of its own; the agent would have to, and ACP has no surface for it.
+    if (path === '/api/websearch/provider' && method === 'GET') {
+      located([]);
+      return;
+    }
     // Pending forms, location-wide. This is the route the TUI polls for a form
     // that is not owned by a session (`session.selected.form.list("global")`),
     // and the one `form.request.list` resolves to.
@@ -1544,6 +1602,36 @@ export class BridgeServer {
       located([]);
       return;
     }
+    // `GET /api/provider/:providerID` — the settings/providers page reads ONE provider, and only
+    // the list route was served, so that page asked for the detail and got the generic empty
+    // envelope: `data` absent, and the client dereferences `.data.models` to draw the model rows.
+    // The provider object is the same one the list route publishes, so the two cannot disagree.
+    const providerMatch = /^\/api\/provider\/([^/]+)$/.exec(path);
+    if (providerMatch && method === 'GET') {
+      const providerId = decodeURIComponent(providerMatch[1]!);
+      const focused = this.focusRecord();
+      if (this.modelCatalog(focused).models.every((model) => !this.isRealModel(model))) {
+        await this.ensureCatalogSession(focused, asked, 'the provider catalog');
+      }
+      const provider = this.modelCatalog(focused).providers.find(
+        (entry) => entry['id'] === providerId,
+      );
+      if (!provider) {
+        // The spec's declared error for this route; `ProviderNotFoundError` is `{_tag, providerID,
+        // message}`, and the settings page shows `message` rather than an empty panel.
+        json(
+          {
+            _tag: 'ProviderNotFoundError',
+            providerID: providerId,
+            message: `no provider ${providerId} on this agent`,
+          },
+          404,
+        );
+        return;
+      }
+      located(provider);
+      return;
+    }
     // `GET /api/fs/list` — the TUI's `/cd` argument completion lists directories through
     // here (directory-completion.ts: `file.list({location, path})`), so an always-empty
     // answer made every path the owner typed show "No matching directories", and Enter —
@@ -1712,6 +1800,55 @@ export class BridgeServer {
       }));
       this.log(`[bridge] skills: ${skills.length} found under ${directory}`);
       json({ location: { directory }, data: skills });
+      return;
+    }
+    // `GET /api/experimental/skill/:skillID/file/*` — the bytes of one file inside a discovered
+    // skill (the web/desktop skill viewer and the attachment preview read it). The list route
+    // already publishes each skill's own `SKILL.md`; this one serves the sibling files beside it,
+    // and the answer is the file's BYTES (`application/octet-stream`), not JSON.
+    const skillFileMatch = /^\/api\/experimental\/skill\/([^/]+)\/file\/(.+)$/.exec(path);
+    if (skillFileMatch && method === 'GET') {
+      const skillId = decodeURIComponent(skillFileMatch[1]!);
+      const wanted = decodeURIComponent(skillFileMatch[2]!);
+      const skill = discoverSkills(envelopeDirectory).find((entry) => entry.id === skillId);
+      if (!skill) {
+        json(
+          {
+            _tag: 'SkillNotFoundError',
+            skill: skillId,
+            message: `no skill ${skillId} under ${envelopeDirectory}`,
+          },
+          404,
+        );
+        return;
+      }
+      const skillDirectory = skill.directory;
+      const target = resolve(skillDirectory, wanted);
+      // A file path is a path INSIDE the skill, so `..` must not reach the workspace (the same rule
+      // `/api/fs/read` applies to the session directory).
+      const inside = !relative(skillDirectory, target).startsWith('..');
+      let bytes: Buffer | undefined;
+      if (inside) {
+        try {
+          if (statSync(target).isFile()) bytes = readFileSync(target);
+        } catch {
+          // Reported as FileNotFoundError below, with the path the client asked for.
+        }
+      }
+      if (!bytes) {
+        json(
+          { _tag: 'FileNotFoundError', path: wanted, message: `cannot read ${wanted} in skill ${skillId}` },
+          404,
+        );
+        return;
+      }
+      this.log(`[bridge] skill file ${skillId}/${wanted}: ${bytes.length} bytes`);
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        // A skill file is edited on disk; a cached copy would keep the viewer showing the old one.
+        'cache-control': 'no-store',
+      });
+      res.end(bytes);
       return;
     }
     // Persistent PTY list. The bridge runs no PTY, so the honest answer is an
@@ -2925,6 +3062,30 @@ export class BridgeServer {
       );
       return;
     }
+    // `GET /api/session/:id/permission/:requestID` — one pending request, `{data}` and no location
+    // sibling. The desktop reads the LIST when it opens a session; this single read is what a
+    // client uses to re-check one dialog (e.g. after a reconnect) without refetching them all, and
+    // it fell through to the session catch-all's 404.
+    const permissionById = /^\/permission\/([^/]+)$/.exec(rest);
+    if (permissionById && method === 'GET') {
+      const requestId = decodeURIComponent(permissionById[1]!);
+      const pending = this.pendingPermissions.get(requestId);
+      if (!pending || pending.sessionId !== sessionId) {
+        json(
+          {
+            _tag: 'PermissionNotFoundError',
+            requestID: requestId,
+            message: `no pending permission ${requestId} in this session`,
+          },
+          404,
+        );
+        return;
+      }
+      // The answer may not change while a dialog is up, so this is the same object the list route
+      // and `permission.asked` carry — never a second shape for the same request.
+      json({ data: pending.info });
+      return;
+    }
     // `/api/session/:id/agent` — switch the session's active ACP mode (`category: "mode"`)
     // when the agent advertises one, or answer 204 cleanly when it exposes no mode option.
     if (rest === '/agent' && method === 'POST') {
@@ -3104,6 +3265,39 @@ export class BridgeServer {
     }
     if (rest === '/diff' && method === 'GET') {
       located([]);
+      return;
+    }
+    // `GET /api/session/:id/context` — the ACTIVE context: every message after the last
+    // compaction, in the order the model reads it. `SessionContextResponse` is `{data}` with no
+    // location sibling (the transcript list is the same shape), so this route answers bare.
+    //
+    // ★ This bridge never compacts the transcript it holds — compaction is the agent's, and it
+    // reaches us only as text — so "after the last compaction" is the whole transcript. Oldest
+    // first, which is what upstream's `SessionHistory.load(..., "latest")` returns and what an
+    // LLM runner consumes.
+    if (rest === '/context' && method === 'GET') {
+      const projection = {
+        agent: record.backendName ?? this.backendName(),
+        model: record.model ?? this.defaultModel(),
+      };
+      const realModel = this.defaultModel();
+      if (realModel) this.rescoreHistoryModels(record, realModel);
+      // Replayed history is the prefix and the live record the suffix; a turn can appear in both
+      // once the backend has flushed it, so de-dupe by the projected id and let the live row win.
+      const byId = new Map<string, unknown>();
+      for (const message of record.history ?? []) {
+        const id = (message as { id?: string }).id;
+        if (id) byId.set(id, message);
+      }
+      for (const message of record.messages) {
+        const projected = projectMessage(
+          message,
+          this.state.partsOf(record, message.id),
+          projection,
+        );
+        byId.set(projected.id, projected);
+      }
+      json({ data: [...byId.values()] });
       return;
     }
     // ★ The client dereferences `.location.directory` on these bodies. A 404

@@ -260,6 +260,11 @@ export function projectMessage(
         // but the reference still has to be well formed.
         { id: 'unknown', providerID: context.agent },
     content: parts.map(contentEntry),
+    // `Session.Message.Assistant` declares both, and the web/desktop context meter reads them off
+    // the message it gets back from a reload (`message.tokens`). They are written when a step ends
+    // (see the translator), so an unobserved or agent-without-usage turn simply carries neither.
+    ...(message.cost === undefined ? {} : { cost: message.cost }),
+    ...(message.tokens === undefined ? {} : { tokens: message.tokens }),
     time:
       message.time.completed === undefined
         ? { created: message.time.created }

@@ -76,26 +76,37 @@ SESSION-LIFECYCLE.zh.md。
 ## 4. 下一个版本：完善 web/desktop 的面
 
 **这一节的规则**：TUI 完全支持；web UI 与 desktop 在"它们有、TUI 没有的那些面"实现**并**在它们自己的页面上
-验收通过之前，一律是**实验性**。已测得的差距（2026-12-07 对已发布 OpenAPI 的审计，161 条路径）是
-**89 条路由未被匹配**；下面按域列出有意义的那些，以及各自让用户缺什么。
+验收通过之前，一律是**实验性**。
 
-| 组 | 缺失路由 | 用户代价 |
+**2026-12-10 实测**（对已发布规范 `https://opencode.ai/docs/openapi.json`，OpenAPI 3.1.0；旧的
+`/v2/openapi.json` 已 301 到它）：**171 条路径 / 211 个操作**。把每个操作都打到一个运行中的桥上、读它的
+`unhandled route` 日志后，仍有 **88 条路径（117 个操作）落在"形状正确的空信封"**，79 条路径完全可答、3 条
+部分可答。这是按路径数出来的，不等于"用户会感觉到什么" —— 后者看下面这张表。
+
+| 组 | 路由 | 用户代价 |
 |---|---|---|
 | `vcs` | status、diff、branch、base、init | v0.4.0-alpha.0 **已完成**（真 git）；剩下的是面板 UI 侧的打磨 |
 | `file` | `fs/read/*` | v0.4.0-alpha.0 **已完成** |
-| `credential` | list、get、update、remove、activate | 账号/设置页空白 |
+| `session` 读 | `context`、`permission/{id}` | 2026-12-10 **已完成**（活动上下文、按 id 取一条待批权限） |
+| `skill` | `/api/skill`、`experimental/skill/{id}/file/*` | 2026-12-10 **已完成** |
+| `provider` | `{providerID}` | 2026-12-10 **已完成**（设置/提供商详情页） |
+| `permission/saved` | list、update、delete | 2026-12-10 **已完成** —— 空列表；写操作回规范声明的 `PermissionSavedNotFoundError`（本桥不存规则） |
+| `credential` | list、remove | 2026-12-10 **已完成** —— 本桥不存凭据（agent 自己管认证）；remove 回规范声明的 `InvalidRequestError` |
+| `websearch` | provider 列表 | 2026-12-10 **已完成**（空）；`POST /api/websearch` 未实现 |
 | `plugin` | check、update、gui | 插件管理器不可用 |
-| `websearch` | provider 列表 | 搜索设置空 |
-| `project` | `{projectID}` get/update | 项目重命名/详情 |
+| `project` | `{projectID}` update | 项目重命名（本桥没有项目存储） |
 | `integration` | `{id}` 与 `connect/*` 流程 | 账号连接 |
-| `config` | `/api/config/shell` | shell 设置 |
-| `pty` / `persistent-pty` / `session/{id}/terminal*` | 全部 | desktop 的终端标签 |
-| `experimental/*` 实验面 | artifacts、automation、blob、client-mcp、generate、job、machine、media、push、space、voice、fs watch/write、skill file | 只有 lab/desktop/移动端功能用 |
-| `permission/saved`、`pair`、`debug/*` | 全部 | 设置与诊断 |
+| `config` | `/api/experimental/config` update | shell 设置存不下来 |
+| `pty` / `persistent-pty` / `session/{id}/terminal*` | 全部 | desktop 的终端标签（需要 PTY + websocket，是剩余最大的一块） |
+| `experimental/*` 实验面 | artifacts、automation、blob、client-mcp、generate、job、machine、media、push、secret、space、voice、flag、fs watch/write | 只有 lab/desktop/移动端功能用 |
+| `pair`、`debug/*` | 全部 | 诊断 |
 
-**建议顺序**：先 credential/plugin/websearch/project/integration/config（设置页 —— 多数只需如实回答：空、
-404 或声明状态），再 pty/terminal，最后 lab 面。每加一条路由都要配规范探针、单测、web 页面断言 ——
-`fs/read` 与 `vcs` 已是这个规矩。
+**建议顺序**：先设置页（多数只需如实回答：空、404 或声明状态），再 pty/terminal，最后 lab 面。每加一条路由
+都要配规范探针、单测、web 页面断言 —— `fs/read`、`vcs` 与 2026-12-10 这一批都是这个规矩。
+
+★ **desktop 路径是在密码规则打开的情况下验收的**：`scripts/e2e-desktop.mjs` 15/15（对话路径）、
+`MODE=permission` 13/13 —— 脚本现在自己给桥设密码、把它填进"添加服务器"对话框、并给自己的探针签名，
+也正是这样才暴露出 CORS 预检那个缺陷（另一个 origin 上的浏览器页面根本发不出带认证的请求）。
 
 **不做**：重新实现 opencode 自己的产品功能（推送、共享空间、云会话）—— 那属于 agent/服务端，不属于本桥。
 

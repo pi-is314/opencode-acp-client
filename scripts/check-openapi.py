@@ -46,6 +46,7 @@ ALLOWED = {
     "/api/session/active": "we add a `location` sibling",
     "/api/session/{}/message": "typed messages per the spec, plus our `parts`/`role`/`sessionID` mirror",
     "/api/session/{}/inbox": "we add a `location` sibling",
+    "/api/session/{}/context": "typed messages per the spec, plus our `parts`/`role`/`sessionID` mirror",
     # The transcript export serves the same typed-message superset the /message list does
     # (the /message entry above is the registered allowance for it); `info` itself is
     # projected down to the spec's Session.Info.
@@ -53,6 +54,7 @@ ALLOWED = {
     "/api/session/{}/permission": "we add a `location` sibling",
     "/api/session/{}/diff": "we add a `location` sibling",
     "/api/provider": "each provider keeps `models`; the TUI's picker groups by it",
+    "/api/provider/{}": "each provider keeps `models`; the TUI's picker groups by it",
     "/api/shell": "Shell.Info carries the `output` we poll separately",
     "/api/shell/{}": "Shell.Info carries the `output` we poll separately",
     # Shapes the current TUI asks for that the spec models differently.
@@ -163,6 +165,12 @@ def main() -> int:
     def normalise(path: str) -> str:
         path = re.sub(r"\{[^}]+\}", "{}", path)
         path = re.sub(r"/(ses|msg|frm|perm|sh)_[A-Za-z0-9]+", "/{}", path)
+        # Routes whose id has no recognisable prefix. Kept to THREE exact shapes rather than a
+        # generic "replace any segment": `/api/session/active` and `/api/session/stats` are literal
+        # routes, and a blanket rule would map them onto `/api/session/{}` and hide a real gap.
+        path = re.sub(r"^/api/provider/[^/]+$", "/api/provider/{}", path)
+        path = re.sub(r"^/api/permission/saved/[^/]+$", "/api/permission/saved/{}", path)
+        path = re.sub(r"^/api/experimental/skill/[^/]+/file/.*$", "/api/experimental/skill/{}/file/*", path)
         for wildcard in wildcard_paths:
             if path.startswith(wildcard[:-1]) and path != wildcard:
                 return wildcard
@@ -262,6 +270,24 @@ def main() -> int:
         shell_id = ((body or {}).get("data") or {}).get("id")
 
         # ---- everything else ------------------------------------------
+        # The settings pages the web/desktop read. Each used to answer the generic empty envelope —
+        # `data` absent — so a page that decodes the body before drawing it threw instead of
+        # showing its empty state.
+        probe("GET", "/api/permission/saved")
+        probe("GET", "/api/credential")
+        probe("GET", "/api/websearch/provider")
+        _, provider_body = probe("GET", "/api/provider")
+        provider_id = ((provider_body or {}).get("data") or [{}])[0].get("id")
+        if provider_id:
+            probe("GET", f"/api/provider/{provider_id}")
+        probe("GET", "/api/provider/no-such-provider-conformance", status_expect=(404,))
+        probe("PATCH", "/api/permission/saved/per_conformance", payload={"action": "shell"},
+              status_expect=(404,))
+        probe("DELETE", "/api/permission/saved/per_conformance", status_expect=(404,))
+        probe("GET", f"/api/session/{session_id}/context")
+        # The skill viewer's file read: `SkillNotFoundError` for a skill this directory has none of.
+        probe("GET", "/api/experimental/skill/no-such-skill/file/SKILL.md", status_expect=(404,))
+
         for path in [
             "/api/info", "/api/health", "/api/location", "/api/agent", "/api/plugin", "/api/model",
             "/api/provider", "/api/config", "/api/mcp", "/api/mcp/resource", "/api/project",
@@ -309,6 +335,8 @@ def main() -> int:
             if form_id2:
                 probe("DELETE", f"/api/session/{session_id}/form/{form_id2}", status_expect=(204,))
         if perm_id:
+            # One pending request by id: `{data}` with no location sibling, same as the list.
+            probe("GET", f"/api/session/{session_id}/permission/{perm_id}")
             probe("POST", f"/api/session/{session_id}/permission/{perm_id}/reply",
                   payload={"decision": "once"}, status_expect=(204,))
         if shell_id:

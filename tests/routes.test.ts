@@ -17,7 +17,7 @@
  *  - the single-message read is one typed message, not an `{info, parts}` pair.
  */
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -439,5 +439,237 @@ describe('the vcs surface the web panel reads', () => {
       providerID: 'git',
       message: expect.stringContaining('git init'),
     });
+  });
+});
+
+describe('the settings surfaces the web/desktop panels read', () => {
+  // The TUI never opens these; the web UI's settings pages and the desktop's Settings screen do,
+  // and every one of them used to answer the generic empty envelope — `data` absent, so a page that
+  // decodes the body before drawing it threw instead of rendering its empty state.
+
+  it('serves one provider by id, and the declared error for an unknown one', async () => {
+    const url = await start({ FAKE_ACP_MODELS: '1' });
+    await createSession(url);
+    const list = (await (await fetch(`${url}/api/provider`)).json()) as {
+      data: Array<{ id: string }>;
+    };
+    // The catalog can still be the `acp` placeholder until a session reaches the agent; the route
+    // starts one itself, so there is at least one provider by the time it is asked.
+    expect(list.data.length).toBeGreaterThan(0);
+    const first = list.data[0]!;
+
+    const one = await fetch(`${url}/api/provider/${encodeURIComponent(first.id)}`);
+    expect(one.status).toBe(200);
+    const body = (await one.json()) as {
+      location: { directory: string };
+      data: { id: string; models: unknown[] };
+    };
+    // The envelope's location is the spec's `{directory}`; the detail and the list must agree.
+    expect(body.location).toHaveProperty('directory');
+    expect(body.data.id).toBe(first.id);
+    expect(Array.isArray(body.data.models)).toBe(true);
+
+    const missing = await fetch(`${url}/api/provider/no-such-provider`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      _tag: 'ProviderNotFoundError',
+      providerID: 'no-such-provider',
+      message: expect.stringContaining('no provider'),
+    });
+  });
+
+  it('lists no saved permissions, and refuses to edit a rule that does not exist', async () => {
+    const url = await start();
+    const list = await fetch(`${url}/api/permission/saved`);
+    expect(list.status).toBe(200);
+    const body = (await list.json()) as { data: unknown[] };
+    expect(body.data).toEqual([]);
+    // ★ Data-only, unlike its neighbours: this operation's schema is `{data}` with
+    // `additionalProperties: false`, so a `location` sibling is a schema violation (the spec
+    // checker caught exactly that).
+    expect(body).not.toHaveProperty('location');
+
+    for (const method of ['PATCH', 'DELETE']) {
+      const response = await fetch(`${url}/api/permission/saved/per_missing`, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        ...(method === 'PATCH' ? { body: JSON.stringify({ action: 'shell' }) } : {}),
+      });
+      expect(response.status, method).toBe(404);
+      expect(await response.json()).toEqual({
+        _tag: 'PermissionSavedNotFoundError',
+        id: 'per_missing',
+        message: expect.stringContaining('stores no permission rules'),
+      });
+    }
+  });
+
+  it('serves one pending permission by id, and the declared error for an unknown one', async () => {
+    const url = await start({ FAKE_ACP_MODELS: '1', FAKE_ACP_PERMISSION: 'allow', FAKE_ACP_REPLY: 'ok' });
+    const session = await createSession(url);
+    // The agent blocks on the request, so the prompt is not awaited — the request is what this
+    // route is about, and it stays pending until an answer arrives.
+    void fetch(`${url}/api/session/${session}/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'run the tool' }),
+    });
+    let requestId: string | undefined;
+    for (let i = 0; i < 100; i += 1) {
+      const pending = (await (await fetch(`${url}/api/permission/request`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      requestId = pending.data?.[0]?.id;
+      if (requestId) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(requestId).toBeTruthy();
+
+    const one = await fetch(`${url}/api/session/${session}/permission/${requestId}`);
+    expect(one.status).toBe(200);
+    const body = (await one.json()) as { data: { id: string; sessionID: string } };
+    // `{data}` only — this operation has no location sibling, same as the list.
+    expect(body).not.toHaveProperty('location');
+    expect(body.data).toMatchObject({ id: requestId, sessionID: session });
+
+    const missing = await fetch(`${url}/api/session/${session}/permission/per_missing`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      _tag: 'PermissionNotFoundError',
+      requestID: 'per_missing',
+      message: expect.stringContaining('no pending permission'),
+    });
+
+    // Release the agent so the turn does not outlive the test.
+    await fetch(`${url}/api/session/${session}/permission/${requestId}/reply`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'once' }),
+    });
+  });
+
+  it('answers the credential and websearch lists as empty, in the shape the page decodes', async () => {
+    const url = await start();
+    for (const route of ['/api/credential', '/api/websearch/provider']) {
+      const response = await fetch(`${url}${route}`);
+      expect(response.status, route).toBe(200);
+      const body = (await response.json()) as { location?: { directory: string }; data: unknown[] };
+      expect(body.data, route).toEqual([]);
+      // `credential.list` is data-only; `websearch.providers` carries the location envelope. The
+      // distinction is the spec's, and getting it wrong is a body the generated client rejects.
+      if (route === '/api/credential') expect(body, route).not.toHaveProperty('location');
+      else expect(body.location, route).toHaveProperty('directory');
+    }
+    // Deleting a credential this bridge never stored is a declared 400 — the schema has no 404 for
+    // this route, so a made-up `CredentialNotFoundError` would be a body the client cannot decode.
+    const removed = await fetch(`${url}/api/credential/cred_missing`, { method: 'DELETE' });
+    expect(removed.status).toBe(400);
+    expect(await removed.json()).toEqual({
+      _tag: 'InvalidRequestError',
+      message: expect.stringContaining('agent owns its own auth'),
+    });
+  });
+});
+
+describe('a skill file for the viewer', () => {
+  it('serves the bytes of a file inside the skill, and refuses an escape', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-skill-file-'));
+    const skillDir = join(dir, '.opencode', 'skill', 'demo');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: demo\n---\nbody\n', 'utf8');
+    writeFileSync(join(skillDir, 'notes.txt'), 'skill sibling bytes\n', 'utf8');
+    try {
+      const url = await start({}, undefined, dir);
+      const list = (await (await fetch(`${url}/api/skill`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(list.data.map((skill) => skill.id)).toContain('demo');
+
+      const file = await fetch(`${url}/api/experimental/skill/demo/file/notes.txt`);
+      expect(file.status).toBe(200);
+      expect(file.headers.get('content-type')).toBe('application/octet-stream');
+      expect(file.headers.get('cache-control')).toBe('no-store');
+      expect(await file.text()).toBe('skill sibling bytes\n');
+
+      const missing = await fetch(`${url}/api/experimental/skill/demo/file/nope.txt`);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({
+        _tag: 'FileNotFoundError',
+        path: 'nope.txt',
+        message: expect.stringContaining('cannot read'),
+      });
+
+      // `..` must not leave the skill directory, and the answer must not confirm what exists.
+      const escape = await fetch(
+        `${url}/api/experimental/skill/demo/file/${encodeURIComponent('../../../../package.json')}`,
+      );
+      expect(escape.status).toBe(404);
+      expect(((await escape.json()) as { _tag: string })._tag).toBe('FileNotFoundError');
+
+      const unknown = await fetch(`${url}/api/experimental/skill/no-such-skill/file/SKILL.md`);
+      expect(unknown.status).toBe(404);
+      expect(await unknown.json()).toEqual({
+        _tag: 'SkillNotFoundError',
+        skill: 'no-such-skill',
+        message: expect.stringContaining('no skill'),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('the active context, and what it says a turn cost', () => {
+  it('serves the transcript as context (oldest first) with the step tokens on the assistant row', async () => {
+    // `FAKE_ACP_USAGE=1` makes the agent report usage in the prompt RESULT, which is the dialect
+    // opencode itself speaks; the bridge must keep that per-turn usage on the row so a RELOADED
+    // transcript still feeds the context meter the web/desktop read `message.tokens` from.
+    const url = await start({ FAKE_ACP_MODELS: '1', FAKE_ACP_USAGE: '1', FAKE_ACP_REPLY: 'PONG' });
+    const session = await createSession(url);
+    await fetch(`${url}/api/session/${session}/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'remember this line' }),
+    });
+    let list: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 100; i += 1) {
+      const body = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+        data: Array<Record<string, unknown>>;
+      };
+      list = body.data ?? [];
+      // ★ Wait for the turn to SETTLE, not just for the row to exist: the assistant row is created
+      // with the first `message.updated`, while `cost`/`tokens` are written when the step ends.
+      if (
+        list.some(
+          (item) =>
+            item.type === 'assistant' &&
+            (item.time as { completed?: number } | undefined)?.completed !== undefined,
+        )
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+
+    // The reload path (`/message`) carries the same fields the context route is built from.
+    const reloaded = list.find((item) => item.type === 'assistant');
+    expect(reloaded?.tokens).toMatchObject({
+      input: 1234,
+      output: 56,
+      reasoning: 7,
+      cache: { read: 890, write: 12 },
+    });
+    expect(typeof reloaded?.cost).toBe('number');
+
+    const response = await fetch(`${url}/api/session/${session}/context`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      data: Array<{ id: string; type: string; tokens?: unknown }>;
+    };
+    // `SessionContextResponse` is `{data}` with no location sibling.
+    expect(body).not.toHaveProperty('location');
+    expect(body.data.map((item) => item.type)).toEqual(['user', 'assistant']);
+    expect(String(body.data[0]!.id)).toMatch(/^msg_/);
+    expect(body.data[1]!.tokens).toMatchObject({ input: 1234 });
   });
 });

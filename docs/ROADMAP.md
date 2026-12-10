@@ -164,28 +164,41 @@ and the directory is fixed per session — see DAEMON.md's "What runs" and SESSI
 
 **The rule for this section**: the TUI is fully supported; the web UI and the desktop are
 **experimental** until the surfaces they have and the TUI does not are implemented *and* verified
-from their own page. The measured gap (2026-12-07 audit of the published OpenAPI, 161 paths) is
-**89 routes not matched by the router**; the ones that matter are grouped here, with what each group
-costs the user.
+from their own page.
 
-| Group | Missing routes | What it costs |
+**Measured 2026-12-10** against the published spec (`https://opencode.ai/docs/openapi.json`, OpenAPI
+3.1.0; the old `/v2/openapi.json` 301s there): **171 paths / 211 operations**. Issuing every
+operation against a running bridge and reading its `unhandled route` log leaves **88 paths (117
+operations) answering the shaped empty envelope**; 79 paths are fully answered and 3 partially. That
+is a path-level count, so it is not the same number as "what a person will notice" — the groups
+below are.
+
+| Group | Routes | What it costs |
 |---|---|---|
 | `vcs` | status, diff, branch, base, init | **done** in v0.4.0-alpha.0 (real `git`); the panel's remaining polish is UI-side |
 | `file` | `fs/read/*` | **done** in v0.4.0-alpha.0 |
-| `credential` | list, get, update, remove, activate | accounts/settings page shows nothing |
+| `session` reads | `context`, `permission/{id}` | **done** 2026-12-10; the active context and one pending permission by id |
+| `skill` | `/api/skill`, `experimental/skill/{id}/file/*` | **done** 2026-12-10 |
+| `provider` | `{providerID}` | **done** 2026-12-10; the settings/providers detail page |
+| `permission/saved` | list, update, delete | **done** 2026-12-10 — empty list, and the spec's `PermissionSavedNotFoundError` for a write (this bridge stores no rules) |
+| `credential` | list, remove | **done** 2026-12-10 — nothing stored here (the agent owns its auth); remove answers the spec's declared `InvalidRequestError` |
+| `websearch` | provider list | **done** 2026-12-10 — empty; `POST /api/websearch` is not implemented |
 | `plugin` | check, update, gui | plugin manager is inert |
-| `websearch` | provider list | search settings empty |
-| `project` | `{projectID}` get/update | project rename/detail |
+| `project` | `{projectID}` update | project rename (there is no project store here) |
 | `integration` | `{id}` and the `connect/*` flows | account connections |
-| `config` | `/api/config/shell` | shell setting |
-| `pty` / `persistent-pty` / `session/{id}/terminal*` | all | the desktop's terminal tab |
-| `experimental/*` lab surfaces | artifacts, automation, blob, client-mcp, generate, job, machine, media, push, space, voice, fs watch/write, skill file | only the lab/desktop/mobile features use them |
-| `permission/saved`, `pair`, `debug/*` | all | settings and diagnostics |
+| `config` | `/api/experimental/config` update | the shell setting does not stick |
+| `pty` / `persistent-pty` / `session/{id}/terminal*` | all | the desktop's terminal tab (needs a PTY and a websocket; the largest remaining item) |
+| `experimental/*` lab surfaces | artifacts, automation, blob, client-mcp, generate, job, machine, media, push, secret, space, voice, flag, fs watch/write | only the lab/desktop/mobile features use them |
+| `pair`, `debug/*` | all | diagnostics |
 
-**The order to take them**: credential/plugin/websearch/project/integration/config (the settings
-pages — mostly "answer honestly: empty, 404 or the declared status"), then pty/terminal, then the
-lab surfaces. Every added route gets a spec probe, a unit test, and a web-page assertion — the rule
-that `fs/read` and `vcs` already follow.
+**The order to take them**: the settings pages first (mostly "answer honestly: empty, 404 or the
+declared status"), then pty/terminal, then the lab surfaces. Every added route gets a spec probe, a
+unit test, and a web-page assertion — the rule `fs/read`, `vcs` and the 2026-12-10 batch follow.
+
+★ **The desktop path is verified with the password rule ON**: `scripts/e2e-desktop.mjs` passes 15/15
+(conversation path) and `MODE=permission` 13/13 — the harness now starts the bridge with a password,
+types it into the add-server dialog and signs its own probes, which is what surfaced the CORS
+preflight defect (a browser on another origin could never make an authenticated call).
 
 **Not planned**: re-implementing opencode's own product features (push notifications, shared spaces,
 cloud sessions) — they belong to the agent/server side, not to this bridge.

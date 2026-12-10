@@ -10,10 +10,22 @@
 ## The web UI and the desktop are not supported yet (v0.4.0-alpha.0)
 
 Status: **not supported in this release.** The bridge serves the conversation API they need and can
-serve the compiled web page, but the surfaces they have and the TUI does not (file tree, git/diff
-panels, terminal tab, settings/account screens) are incomplete — 89 of the published 161 routes are
-not matched. Do not treat these clients as supported for any work until [ROADMAP.md](ROADMAP.md) §4
-is done; this page will name them as supported only when that is true.
+serve the compiled web page, and the paths a person actually uses are verified end to end —
+`scripts/e2e-desktop.mjs` passes the conversation path and `MODE=permission` the approval dialog, and
+`scripts/e2e-web.mjs` passes the page, a prompt, a tool card, the file panel and the git panel. What
+is still missing is the rest of the published surface: **117 of 211 operations (88 of 171 paths)**
+fall through to the shaped empty envelope, and the settings/terminal/lab panels show an empty state
+rather than data. Measured 2026-12-10 against `https://opencode.ai/docs/openapi.json` (OpenAPI 3.1.0;
+the old `/v2/openapi.json` 301s there), by issuing every operation against a running bridge and
+reading its `unhandled route` log — the full inventory is in [ROADMAP.md](ROADMAP.md) §4. Do not
+treat these clients as supported for any work until that section is done; this page will name them
+as supported only when it is true.
+
+★ **Two bridge defects found on this path are fixed here**, both only visible with a *reachable*
+bridge (a password is demanded only off loopback): the CORS **preflight** was answered `401` before
+the password check, so a browser page on another origin could never make an authenticated call
+(the desktop's add-server dialog failed with the correct password); and a step's `tokens`/`cost`
+lived only in `session.step.ended`, so a **reloaded** transcript left the context meter empty.
 ## A round of messages disappears while you type 🟡 (observed, not reproduced, not located)
 
 **Symptom.** While typing in the composer, the **most recent completed exchange** (the last user

@@ -582,13 +582,23 @@ export class AcpTranslator {
           this.usageDialect.set(record.session.id, 'context');
         }
         const tokens = this.resolveStepTokens(record.session.id, promptTokens);
+        const cost = this.lastCost.get(record.session.id) ?? 0;
+        // ★ Keep it on the row as well as in the event. `session.step.ended` reaches a client
+        // that is connected NOW; the transcript read after a restart is `Session.Message.Info`,
+        // and the web/desktop context meter reads `message.tokens` from exactly that. Without
+        // this, a reopened conversation used tokens and the meter showed nothing — the spec
+        // admits both fields, so carrying them is not a deviation.
+        if (finishing) {
+          finishing.tokens = tokens;
+          finishing.cost = cost;
+        }
         this.sink.emit({
           type: EVENT.stepEnded,
           data: {
             sessionID: record.session.id,
             assistantMessageID: messageId,
             finish: 'stop',
-            cost: this.lastCost.get(record.session.id) ?? 0,
+            cost,
             tokens,
           },
           location: this.location,

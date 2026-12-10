@@ -195,6 +195,20 @@ export interface Message {
   time: { created: number; completed?: number };
   error?: { name: string; message: string };
   /**
+   * What the turn that produced this assistant row cost, in the client's units (`MoneyUSD` is a
+   * bare number). `Session.Message.Assistant` declares `cost`, and `session.step.ended` already
+   * carries it — but only to a client that was CONNECTED for that turn. Keeping it on the row is
+   * what makes the transcript's own `tokens`/`cost` survive a reload, which is where the web and
+   * desktop context meter reads them from (`message.tokens`, guarded but absent after a restart).
+   */
+  cost?: number;
+  /**
+   * The step's token usage, in the shape `TokenUsage.Info` declares. Same reason as `cost`: the
+   * published `Session.Message.Assistant` admits it, and a reloaded transcript without it makes
+   * the context meter show nothing for a conversation that clearly used tokens.
+   */
+  tokens?: TokenUsageInfo;
+  /**
    * A non-conversation notice shown in the transcript, modelled on the client's
    * `Session.Message.System` (`type: "system"`), which the TUI renders as a
    * `◈ Notice` row — the same surface the official client uses for

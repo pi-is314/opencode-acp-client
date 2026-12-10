@@ -10,6 +10,25 @@
 
 ## 未发布
 
+- **可被外部访问的桥，浏览器页面又能用了。** CORS **预检**在密码检查之前被答成 `401`，于是另一个 origin
+  上的页面永远发不出带认证的请求 —— 浏览器不会在 `OPTIONS` 上带 `Authorization`。实测：密码正确的桥 +
+  desktop 的"添加服务器"对话框，预检拿到 `401` 且没有 CORS 头，浏览器拒绝随后的 `GET /api/info`，对话框
+  报连接失败。现在预检在闸门之前回答（它不执行任何动作）；它放行的那个请求仍然要自己过密码。
+- **`scripts/e2e-desktop.mjs` 会认证了。** 它有意绑非回环地址（只有"远程"服务器才会用页内项目选择器），
+  这会让桥处在密码规则之下 —— 脚本于是卡在自己第一条 `POST /api/session` 的 `401` 上。现在它自己给桥
+  设密码、把它填进"添加服务器"对话框，并给自己的探针签名。实测：对话路径 15/15，`MODE=permission`
+  13/13。
+- **重载后的记录保住"这一轮花了多少"。** `cost`/`tokens` 原先只在 `session.step.ended` 上，重连或重新
+  打开对话的客户端拿不到 `message.tokens`，上下文计量因此什么都不显示。现在一轮结束时写进 assistant 行
+  —— 这两个字段已发布的 `Session.Message.Assistant` 本来就声明了。
+- **web/desktop 面板会读的设置面已提供**：`GET /api/provider/:id`、
+  `GET /api/permission/saved`（空；写操作回规范的 `PermissionSavedNotFoundError`）、
+  `GET /api/credential`（空；remove 回规范声明的 `InvalidRequestError`）、
+  `GET /api/websearch/provider`（空）、`GET /api/experimental/skill/:id/file/*` 的技能同目录文件字节、
+  `GET /api/session/:id/context`（活动上下文，旧到新）与
+  `GET /api/session/:id/permission/:requestID`。七条都有 `tests/routes.test.ts` 覆盖与规范探针
+  （69 探针，45 通过 / 24 备注 / 0 失败）。
+
 - **首帧没带名字的工具，不再永远显示成 `tool`。** 名字在第一次见到时锁定（避免后续 title 把 shell 卡改名），
   但兜底名 `"tool"` 也被一起锁死了：一个 metabase 长会话里有 20 个后台 `job_output` 调用（docker/uberjar
   日志）因此一直显示成通用的 `✓ tool`，尽管后面的帧已经带了 title。现在兜底名会在后续帧继续推断；真正的
