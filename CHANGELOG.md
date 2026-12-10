@@ -11,6 +11,40 @@ know what changed.
 
 ## Unreleased
 
+- **`service stop` no longer mistakes a Linux zombie for a live service.** On a container whose
+  PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
+  registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
+  state from `/proc` and treats `Z` as gone.
+- **`oc-acp-client desktop`** launches the installed desktop from this CLI. The default is the
+  user's normal desktop profile (a server added once is then visible to a double-click too);
+  `--root <dir>` opts into an isolated profile via upstream's `OPENCODE_DESKTOP_TEST_ROOT`, with the
+  web-UI helper on the same config and its own state/data. Experimental; see DESKTOP.md.
+
+- **A reachable bridge can be used from a browser page again.** The CORS **preflight** was answered
+  `401` before the password check, so a page on another origin could never make an authenticated
+  call — a browser does not send `Authorization` on `OPTIONS`. Measured with the desktop's
+  add-server dialog against a password-protected bridge: the preflight got `401` with no CORS
+  headers, the browser refused the `GET /api/info` that followed, and the dialog reported a
+  connection failure with the correct password. The preflight is now answered before the gate
+  (it performs no action); the request it authorises still needs the password.
+- **`scripts/e2e-desktop.mjs` authenticates.** It binds a non-loopback address on purpose (the
+  project picker is only the in-app dialog for a remote server), which puts the bridge under its
+  password rule — and the script then failed at its own first `POST /api/session` with `401`. It now
+  starts the bridge with a known password, types it into the add-server dialog and signs its own
+  probes. Verified with the password rule ON: the conversation path and `MODE=permission` both
+  pass (the remaining flake is the walk's exit from Settings, recorded in KNOWN-ISSUES).
+- **A reloaded transcript keeps what a turn cost.** `cost`/`tokens` were only ever on
+  `session.step.ended`, so a client that reconnected (or reopened the conversation) had no
+  `message.tokens` and the context meter showed nothing. They are written onto the assistant row
+  when a step ends — both fields the published `Session.Message.Assistant` already declares.
+- **The settings reads the web/desktop panels call are served**: `GET /api/provider/:id`,
+  `GET /api/permission/saved` (empty; edits answer the spec's `PermissionSavedNotFoundError`),
+  `GET /api/credential` (empty; remove answers the spec's declared `InvalidRequestError`),
+  `GET /api/websearch/provider` (empty), the bytes of a skill's sibling file through
+  `GET /api/experimental/skill/:id/file/*`, `GET /api/session/:id/context` (the active context,
+  oldest first) and `GET /api/session/:id/permission/:requestID`. All seven are covered by
+  `tests/routes.test.ts` and by the spec probes (69 probes, 45 pass / 24 note / 0 fail).
+
 - **`service` refuses words it cannot honour.** `service status -- dsh` used to answer
   `stopped` and exit 0 (the agent was parsed and never looked at); lifecycle actions now refuse
   `-- <agent>`, extra words and unrelated flags, and `service set` takes exactly one value instead of

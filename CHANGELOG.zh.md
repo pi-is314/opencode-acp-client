@@ -10,6 +10,33 @@
 
 ## 未发布
 
+- **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
+  （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
+  `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **`oc-acp-client desktop`**：从本 CLI 启动已安装的 desktop。默认使用用户真实的 desktop
+  profile（server 添加一次后，双击图标也能用）；`--root <dir>` 通过上游
+  `OPENCODE_DESKTOP_TEST_ROOT` 使用隔离 profile，web-UI helper 共用同一份 config、state/data
+  分开。实验性，见 DESKTOP.md。
+
+- **可被外部访问的桥，浏览器页面又能用了。** CORS **预检**在密码检查之前被答成 `401`，于是另一个 origin
+  上的页面永远发不出带认证的请求 —— 浏览器不会在 `OPTIONS` 上带 `Authorization`。实测：密码正确的桥 +
+  desktop 的"添加服务器"对话框，预检拿到 `401` 且没有 CORS 头，浏览器拒绝随后的 `GET /api/info`，对话框
+  报连接失败。现在预检在闸门之前回答（它不执行任何动作）；它放行的那个请求仍然要自己过密码。
+- **`scripts/e2e-desktop.mjs` 会认证了。** 它有意绑非回环地址（只有"远程"服务器才会用页内项目选择器），
+  这会让桥处在密码规则之下 —— 脚本于是卡在自己第一条 `POST /api/session` 的 `401` 上。现在它自己给桥
+  设密码、把它填进"添加服务器"对话框，并给自己的探针签名。密码规则打开时，对话路径与
+  `MODE=permission` 均通过（剩下的不稳定是走位没离开设置页，记在 KNOWN-ISSUES）。
+- **重载后的记录保住"这一轮花了多少"。** `cost`/`tokens` 原先只在 `session.step.ended` 上，重连或重新
+  打开对话的客户端拿不到 `message.tokens`，上下文计量因此什么都不显示。现在一轮结束时写进 assistant 行
+  —— 这两个字段已发布的 `Session.Message.Assistant` 本来就声明了。
+- **web/desktop 面板会读的设置面已提供**：`GET /api/provider/:id`、
+  `GET /api/permission/saved`（空；写操作回规范的 `PermissionSavedNotFoundError`）、
+  `GET /api/credential`（空；remove 回规范声明的 `InvalidRequestError`）、
+  `GET /api/websearch/provider`（空）、`GET /api/experimental/skill/:id/file/*` 的技能同目录文件字节、
+  `GET /api/session/:id/context`（活动上下文，旧到新）与
+  `GET /api/session/:id/permission/:requestID`。七条都有 `tests/routes.test.ts` 覆盖与规范探针
+  （69 探针，45 通过 / 24 备注 / 0 失败）。
+
 - **`service` 拒绝它无法执行的词。** `service status -- dsh` 以前会回答 `stopped` 并退出 0（agent
   被解析后从未被使用）；生命周期命令现在拒绝 `-- <agent>`、多余单词和不相关 flag，`service set`
   只接受一个值，不再把多余单词拼进值里。
