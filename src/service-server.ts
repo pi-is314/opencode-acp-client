@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { BridgeServer } from './server.js';
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -338,6 +338,12 @@ export class Service {
     };
     registerService(this.#record);
     this.log(`[service] listening on http://${this.options.host}:${port}`);
+    // ★ Restore the agents this machine had. The endpoint files survive a shutdown (they are a
+    // desired-state record, not a liveness claim), so a `service restart` — ours or the automatic one
+    // a version change triggers through upstream's `Service.ensure` — brings every bridge back on the
+    // port its clients are still retrying. Without this the restart dropped the agents and a TUI on
+    // screen could not reconnect until the next client attach.
+    void this.#restoreAgents();
     return { host: this.options.host, port };
   }
 
@@ -479,6 +485,48 @@ export class Service {
    * because the daemon is keyed on the agent — the directories are what the sessions are for, and
    * the bridge already keeps them apart per session.
    */
+  /**
+   * Re-attach the agents recorded under `<state>/agents/`, on their recorded ports.
+   *
+   * Runs after the service registers (clients can already discover it) and is deliberately not
+   * awaited by `listen()`: one slow agent must not delay the service's ready line. Failures are
+   * logged; the next client attach retries the same agent.
+   */
+  async #restoreAgents(): Promise<void> {
+    let files: string[];
+    try {
+      files = readdirSync(join(serviceDir(), 'agents')).filter((name) => name.endsWith('.json'));
+    } catch {
+      return;
+    }
+    for (const file of files) {
+      const path = join(serviceDir(), 'agents', file);
+      try {
+        const record = JSON.parse(readFileSync(path, 'utf8')) as {
+          agent?: unknown;
+          typed?: unknown;
+          args?: unknown;
+          directory?: unknown;
+          port?: unknown;
+        };
+        const command = typeof record.typed === 'string' ? record.typed : record.agent;
+        if (typeof command !== 'string' || command.length === 0) continue;
+        const args = Array.isArray(record.args) ? record.args.filter((a): a is string => typeof a === 'string') : [];
+        const directory = typeof record.directory === 'string' ? record.directory : process.cwd();
+        const port = typeof record.port === 'number' && Number.isInteger(record.port) ? record.port : undefined;
+        this.log(`[service] restoring ${command}${port ? ` on :${port}` : ''}`);
+        await this.#ensureAgent({
+          command,
+          args,
+          directory,
+          ...(port !== undefined ? { port } : {}),
+        });
+      } catch (error) {
+        this.log(`[service] could not restore ${file}: ${String(error)}`);
+      }
+    }
+  }
+
   async #ensureAgent(request: {
     command: string;
     args: string[];
@@ -844,9 +892,11 @@ export async function ensureService(options: {
   // *different* one on demand: the two disagreed, and a client using one could not authenticate to
   // the other. Upstream keeps one password in the service configuration; so do we.
   const { readServiceConfig, ensureServicePassword } = await import('./service-config.js');
-  const configuredPassword =
-    options.webPassword ?? readServiceConfig().password ?? ensureServicePassword();
-  const port = await freePort();
+  const config = readServiceConfig();
+  const configuredPassword = options.webPassword ?? config.password ?? ensureServicePassword();
+  // ★ Upstream's `port` is the SERVICE's own port (clients use the per-agent bridges). It is
+  // honoured here; a free port is the fallback when it is unset.
+  const port = config.port ?? (await freePort());
   // ★ `serve --service`, which is opencode's own spelling for exactly this: its service
   //   configuration builds the command as `[...selfCommand(), "serve", "--service"]`
   //   (`packages/cli/src/services/service-config.ts`).

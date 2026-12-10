@@ -34,5 +34,9 @@ export default defineConfig({
     // The bridge writes its session-id map from inside the test process; this points it at a
     // scratch file so the suite can never touch the user's real state directory.
     setupFiles: ['tests/setup-env.ts'],
+    // ★ Never collect the build-time upstream checkout: it carries its own test files, and
+    // `scripts/fetch-upstream.mjs` unpacks it under `.upstream/` for the service-surface build.
+    exclude: ['**/node_modules/**', '**/dist/**', '**/.upstream/**', '**/.cache/**', '**/.git/**'],
+
   },
 });

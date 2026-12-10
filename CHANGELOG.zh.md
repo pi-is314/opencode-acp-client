@@ -10,6 +10,15 @@
 
 ## 未发布
 
+- **`service` 配置命令现在就是 opencode 自己的代码。** `service get | set | unset` 运行从钉住的
+  上游 tag（tag + sha256，构建时拉取，源码不进仓库）编译出来的 handler：校验、输出、`set env`
+  位置参数、密码脱敏、写前停服务，都是上游行为。`disabled` 生效，`port` 是 service 自己的端口；
+  配置在 `<state>/config/service.json`（旧文件自动迁移一次；`ports`/`remote` 扩展移到
+  `service-extras.json`）。
+- **service 重启会自己恢复 agent。** 端点记录在 shutdown 后保留，service 启动时按记录端口重新接上
+  每个桥；所以手动 `service restart` 和版本变更触发的自动重启都能让屏幕上的 TUI 自行重连，CLI 不再
+  逐个 requestAgent。
+
 - **首帧没带名字的工具，不再永远显示成 `tool`。** 名字在第一次见到时锁定（避免后续 title 把 shell 卡改名），
   但兜底名 `"tool"` 也被一起锁死了：一个 metabase 长会话里有 20 个后台 `job_output` 调用（docker/uberjar
   日志）因此一直显示成通用的 `✓ tool`，尽管后面的帧已经带了 title。现在兜底名会在后续帧继续推断；真正的

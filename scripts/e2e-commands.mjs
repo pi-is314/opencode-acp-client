@@ -210,30 +210,16 @@ try {
   );
   const restarted = run(['service', 'start']);
   const portNow = run(['service', 'get', 'port']);
-  // ★ `port` in this product is the AGENT bridge's default port, not the service's control port
-  // (registered delta: the control port stays loopback and is allocated per start). Prove it where
-  // it applies — attach an agent and read the bridge URL from the registration.
-  const attach = spawnSync(
-    process.execPath,
-    [ENTRY, '--', process.execPath, join(ROOT, 'tests', 'fake-acp-agent.mjs')],
-    {
-      encoding: 'utf8',
-      timeout: 60_000,
-      cwd: WORK,
-      env: { ...process.env, OPENCODE_BIN: join(ROOT, 'tests', 'fake-opencode-tui.mjs'), FAKE_TUI_EXIT: '0' },
-    },
-  );
-  const attachedPorts = Object.values(serviceRecord()?.agents ?? {}).map((url) => {
-    try {
-      return Number(new URL(url).port);
-    } catch {
-      return 0;
-    }
-  });
+  const statusNow = run(['service', 'status']);
+  // ★ `port` is the SERVICE's own port (upstream semantics); clients use the per-agent bridges.
+  // The control URL must be the configured port after the restart.
   check(
-    'the configured `port` is the agent port the restarted service binds',
-    restarted.code === 0 && portNow.text.trim() === '51234' && attachedPorts.includes(51234),
-    `attach=${attach.status} ports=${attachedPorts.join(',')} config=${portNow.text.trim()}`,
+    '`port` is the service port the restarted service binds',
+    restarted.code === 0 &&
+      portNow.text.trim() === '51234' &&
+      /:51234(\/|\s|$)/.test(restarted.stdout) &&
+      /:51234/.test(statusNow.stdout),
+    `start=${restarted.text.trim()} status=${statusNow.stdout.trim()} config=${portNow.text.trim()}`,
   );
 
   // ── a dead registration is cleaned, not trusted ─────────────────────────

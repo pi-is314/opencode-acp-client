@@ -11,6 +11,17 @@ know what changed.
 
 ## Unreleased
 
+- **The `service` configuration commands are opencode's own code now.** `service get | set | unset`
+  run the handlers from a pinned upstream checkout (fetched by tag + sha256 at build time; no upstream
+  source is committed), so validation, output, `set env` positionals, password redaction and the
+  stop-before-write rule are upstream's. `disabled` is honoured, `port` is the service's own port,
+  and the config lives at `<state>/config/service.json` (the old file is migrated once; our
+  `ports`/`remote` extensions move to `service-extras.json`).
+- **A service restart restores its agents itself.** The recorded endpoint files survive a shutdown
+  and the service re-attaches each bridge on its recorded port, so a `service restart` — and the
+  automatic version-change restart — keeps a TUI on screen reconnecting without the CLI re-requesting
+  the agents.
+
 - **A tool whose first frame carried no name is no longer stuck as `tool`.** The name was frozen at
   first sighting (so a later title cannot rename a shell card); the fallback `"tool"` was frozen too,
   which left 20 background `job_output` calls in one long metabase session drawn as generic

@@ -20,7 +20,7 @@
  *     supervisor's, not a client surface.
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -64,26 +64,124 @@ export function serviceConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   return override && override.trim() !== '' ? override : join(homedir(), '.opencode-acp-client');
 }
 
+// ★ The configuration file is upstream's, at the path its `Global` service resolves:
+// `<state>/config/service.json`. Upstream's registration is `<state>/service.json`, so the config
+// lives in a subdirectory (both files are named service.json). The previous release stored
+// `<state>/service-config.json`; `migrateLegacy` moves it once.
 export function serviceConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(serviceConfigDir(env), 'service-config.json');
+  return join(serviceConfigDir(env), 'config', 'service.json');
+}
+
+/** Our extensions upstream has no concept of: per-agent pinned ports and the remote salt. */
+interface Extras {
+  ports?: Record<string, number>;
+  remote?: boolean | { salt?: string };
+}
+
+function extrasPath(env: NodeJS.ProcessEnv): string {
+  return join(serviceConfigDir(env), 'service-extras.json');
+}
+
+function readJsonObject(file: string): Record<string, unknown> | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readExtras(env: NodeJS.ProcessEnv): Extras {
+  const parsed = readJsonObject(extrasPath(env)) ?? {};
+  const extras: Extras = {};
+  if (parsed['ports'] && typeof parsed['ports'] === 'object') {
+    extras.ports = parsed['ports'] as Record<string, number>;
+  }
+  if (parsed['remote'] !== undefined) {
+    extras.remote = parsed['remote'] as Extras['remote'];
+  }
+  return extras;
+}
+
+function writeRaw(config: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
+  const dir = join(serviceConfigDir(env), 'config');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(serviceConfigPath(env), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+}
+
+function writeExtras(extras: Extras, env: NodeJS.ProcessEnv): void {
+  const dir = serviceConfigDir(env);
+  const file = extrasPath(env);
+  if (Object.keys(extras).length === 0) {
+    rmSync(file, { force: true });
+    return;
+  }
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(extras, null, 2)}\n`, { mode: 0o600 });
+}
+
+/**
+ * Move `<state>/service-config.json` to upstream's layout, once.
+ *
+ * Our extensions (`ports`, a per-agent `remote` salt) are not upstream keys; upstream's schema would
+ * reject `remote: {salt}` (it wants `{route}`), so they go to `service-extras.json`, and our own
+ * readers merge them back. `remote: {route}` (should one exist) stays in the raw file.
+ */
+function migrateLegacy(env: NodeJS.ProcessEnv): void {
+  const dir = serviceConfigDir(env);
+  const legacy = join(dir, 'service-config.json');
+  if (!existsSync(legacy) || existsSync(serviceConfigPath(env))) return;
+  const old = readJsonObject(legacy);
+  if (!old) return;
+  const raw: Record<string, unknown> = { ...old };
+  const extras: Extras = {};
+  if (old['ports'] && typeof old['ports'] === 'object') {
+    extras.ports = old['ports'] as Record<string, number>;
+    delete raw['ports'];
+  }
+  const remote = old['remote'];
+  if (remote !== undefined) {
+    const upstreamShape = typeof remote === 'object' && remote !== null && 'route' in remote;
+    if (!upstreamShape) {
+      extras.remote = remote as Extras['remote'];
+      delete raw['remote'];
+    }
+  }
+  writeRaw(raw, env);
+  writeExtras(extras, env);
+  renameSync(legacy, `${legacy}.migrated`);
 }
 
 /** Read it, tolerating a missing or half-written file (a config is advisory, never load-bearing). */
 export function readServiceConfig(env: NodeJS.ProcessEnv = process.env): ServiceConfigInfo {
-  const file = serviceConfigPath(env);
-  if (!existsSync(file)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as ServiceConfigInfo) : {};
-  } catch {
-    return {};
-  }
+  migrateLegacy(env);
+  const raw = (readJsonObject(serviceConfigPath(env)) ?? {}) as ServiceConfigInfo;
+  const extras = readExtras(env);
+  return {
+    ...raw,
+    ...(extras.ports ? { ports: extras.ports } : {}),
+    ...(extras.remote !== undefined ? { remote: extras.remote } : {}),
+  };
 }
 
+/** Write the merged view back, splitting upstream's keys from our extras. */
 function writeServiceConfig(config: ServiceConfigInfo, env: NodeJS.ProcessEnv = process.env): void {
-  const dir = serviceConfigDir(env);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(serviceConfigPath(env), `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  const { ports, remote, ...raw } = config as Record<string, unknown> & {
+    ports?: Record<string, number>;
+    remote?: ServiceConfigInfo['remote'];
+  };
+  const extras: Extras = {};
+  if (ports) extras.ports = ports;
+  if (remote !== undefined) {
+    const upstreamShape = typeof remote === 'object' && remote !== null && 'route' in remote;
+    if (upstreamShape) (raw as Record<string, unknown>)['remote'] = remote;
+    else extras.remote = remote as Extras['remote'];
+  }
+  writeRaw(raw, env);
+  writeExtras(extras, env);
 }
 
 const fail = (message: string): never => {
@@ -169,18 +267,8 @@ export function setServiceConfig(
     fail(`unknown service setting "${key}" (known: ${SERVICE_CONFIG_KEYS.join(', ')})`);
   }
   const typed = key as ServiceConfigKey;
-  // ★ Refused settings are refused HERE, not stored and silently ignored.
-  //
-  // `remote` needs a tunnel provider this project does not ship (see docs/UPSTREAM-DELTAS.md), and
-  // `disabled` would have to change whether the launcher may auto-start a service — accepting either
-  // and doing nothing with it is the "silent no-op" this repo treats as a bug, and the user would
-  // only find out when the thing they asked for did not happen.
-  if (typed === 'disabled') {
-    fail(
-      '`disabled` is not implemented: this build has no "do not auto-start the service" switch.\n' +
-        '  Stop it instead with `oc-acp-client service stop`. See docs/UPSTREAM-DELTAS.md.',
-    );
-  }
+  // `disabled` is written like any other upstream key; `attachThroughService` refuses to
+  // auto-start when it is set (the user manages the service explicitly).
   const config = readServiceConfig(options.env);
   /** `fail` returns never, but a ternary is what narrows the type for the compiler. */
   const required = (given: string | undefined, what: string): string =>
