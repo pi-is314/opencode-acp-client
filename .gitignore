@@ -7,3 +7,6 @@ dist/
 # Local records of fixed defects: docs/KNOWN-ISSUES.* keeps only what is still open.
 docs/LOCAL-FIXED-ISSUES.*.md
 __pycache__/
+
+# build-time upstream source (never committed)
+.upstream/
