@@ -169,9 +169,13 @@ export function watchStdinLease(onClosed: () => void): () => void {
  * `.cmd`); this is the same fix for the long-running child. A real `.exe` is still spawned
  * directly, so nothing changes on a platform where the shim is not a batch file.
  */
-function spawnHelper(binary: string, args: string[]): ChildProcess {
+function spawnHelper(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ChildProcess {
   const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
-  if (!isBatch) return spawn(binary, args, { detached: false, stdio: 'ignore' });
+  if (!isBatch) return spawn(binary, args, { detached: false, stdio: 'ignore', env });
   // `cmd.exe /d /s /c "<command line>"` with the whole line quoted is the documented form for
   // running a batch file from a non-shell spawn; `/s` makes the outer quotes be stripped once.
   const line = `""${binary}" ${args.map((a) => (/[\s"]/.test(a) ? `"${a}"` : a)).join(' ')}"`;
@@ -179,6 +183,7 @@ function spawnHelper(binary: string, args: string[]): ChildProcess {
     detached: false,
     stdio: 'ignore',
     windowsVerbatimArguments: true,
+    env,
   });
 }
 
@@ -741,6 +746,21 @@ export class Service {
 
     const port = await freePort();
     this.log(`[service] starting the web-UI helper (${binary} serve --port ${port})`);
+    // ★ The helper is an `opencode serve` of OUR OWN. Without this env it writes its projects and
+    // sessions into the user's real opencode state (`~/.local/state/opencode`, whose `opencode.db`
+    // is the owner's native data) and its cache into `~/.cache`. State/data/cache are ours; CONFIG
+    // stays shared on purpose — the TUI reads the same `~/.config/opencode`, and settings/plugins
+    // are meant to be the user's, not a private copy (see docs/WEB-UI.md).
+    const helperRoot = join(serviceDir(), 'opencode');
+    const helperEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      XDG_STATE_HOME: join(helperRoot, 'state'),
+      XDG_DATA_HOME: join(helperRoot, 'data'),
+      XDG_CACHE_HOME: join(helperRoot, 'cache'),
+    };
+    for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
+      mkdirSync(dir!, { recursive: true });
+    }
     const child = spawnHelper(binary, [
       'serve',
       '--hostname', '127.0.0.1',
@@ -749,7 +769,7 @@ export class Service {
       // rejects unknown ones (measured), so it rides on `--cors`, which takes a free-form origin
       // and shows up in the command line on all three platforms.
       '--cors', `oc-acp-client-helper://${process.pid}`,
-    ]);
+    ], helperEnv);
     this.#helper = { child, port };
     // ★ Publish it where a DIFFERENT process can see it.
     //
