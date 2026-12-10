@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { parseArgs, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
+import { parseArgs, parseServiceConfigInvocation, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
 
 function parsed(extra: string[]): ReturnType<typeof parseArgs> {
   return parseArgs([...extra, '--', 'some-agent', '--flag']);
@@ -965,5 +965,88 @@ describe('the flags the bridge refuses', () => {
     expect(args.standalone).toBe(true);
     expect(args.passThrough ?? []).not.toContain('--standalone');
     expect(args.directory).toBe('/work');
+  });
+});
+
+describe('a service command never silently accepts an agent or extra words', () => {
+  // ★ `service status -- dsh` used to answer "stopped" and exit 0: the parser split at `--`, kept
+  // the agent as `agentCommand`, and `runServiceCommand` never looked at it. An accepted word that
+  // changes nothing is the defect class this surface exists to avoid.
+  it.each(['start', 'stop', 'status', 'restart'])(
+    'refuses `service %s -- <agent>`',
+    (action) => {
+      expect(() => parseArgs(['service', action, '--', 'some-agent'])).toThrow(
+        /service.*takes no `-- <agent>`/,
+      );
+    },
+  );
+
+  it('refuses extra words and a second action', () => {
+    expect(() => parseArgs(['service', 'start', 'extra'])).toThrow(/takes no further arguments/);
+    expect(() => parseArgs(['service', 'status', 'status'])).toThrow(/takes one action/);
+  });
+
+  it('refuses unrelated flags instead of parsing and ignoring them', () => {
+    expect(() => parseArgs(['service', 'status', '--port', '1234'])).toThrow(/takes no flag/);
+    expect(() => parseArgs(['service', 'start', '-s', 'ses_x'])).toThrow(/takes no flag/);
+  });
+
+  it('still parses the global flags `service start` uses', () => {
+    const parsed = parseArgs(['service', 'start', '--opencode-bin', '/tmp/opencode']);
+    expect(parsed.bridgeCommand).toBe('service');
+    expect(parsed.serviceAction).toBe('start');
+    expect(parsed.opencodeBin).toBe('/tmp/opencode');
+  });
+
+  it('refuses an agent for the internal `serve --service` process', () => {
+    expect(() => parseArgs(['serve', '--service', '--', 'some-agent'])).toThrow(
+      /serve --service.*takes no agent/,
+    );
+  });
+});
+
+describe('service get|set|unset positionals follow upstream', () => {
+  it('refuses `-- <agent>` with a message that names the right command', () => {
+    for (const argv of [
+      ['service', 'get', '--', 'some-agent'],
+      ['service', 'set', 'env', 'FOO', 'bar', '--', 'some-agent'],
+      ['service', 'unset', 'env', 'FOO', '--', 'some-agent'],
+    ]) {
+      expect(() => parseServiceConfigInvocation(argv)).toThrow(/takes no `-- <agent>`/);
+    }
+  });
+
+  it('takes exactly one value for a normal key', () => {
+    expect(() => parseServiceConfigInvocation(['service', 'set', 'hostname', 'a', 'b'])).toThrow(
+      /takes one value/,
+    );
+    expect(parseServiceConfigInvocation(['service', 'set', 'hostname', '1.2.3.4'])).toMatchObject({
+      key: 'hostname',
+      value: '1.2.3.4',
+    });
+  });
+
+  it('keeps env as upstream three positionals, with the old flag as an alias', () => {
+    expect(parseServiceConfigInvocation(['service', 'set', 'env', 'FOO', 'bar'])).toMatchObject({
+      key: 'env',
+      name: 'FOO',
+      envValue: 'bar',
+    });
+    expect(
+      parseServiceConfigInvocation(['service', 'set', 'env', 'FOO', '--env-value', 'bar']),
+    ).toMatchObject({ key: 'env', name: 'FOO', envValue: 'bar' });
+    expect(() =>
+      parseServiceConfigInvocation(['service', 'set', 'hostname', 'x', '--env-value', 'y']),
+    ).toThrow(/only meaningful for/);
+  });
+
+  it('rejects a second word unless the key is env', () => {
+    expect(() => parseServiceConfigInvocation(['service', 'get', 'hostname', 'extra'])).toThrow(
+      /Usage: oc-acp-client service get hostname/,
+    );
+    expect(parseServiceConfigInvocation(['service', 'get', 'env', 'FOO'])).toMatchObject({
+      key: 'env',
+      name: 'FOO',
+    });
   });
 });

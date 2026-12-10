@@ -601,8 +601,30 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       }
     }
     if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
+      if (serviceAction !== undefined) {
+        throw new Error(
+          `\`service\` takes one action, not \`${serviceAction} ${arg}\``,
+        );
+      }
       serviceAction = arg;
       continue;
+    }
+    // Bare words only for this branch: `--opencode-bin` is the ONE global flag meaningful to
+    // `service start`/`restart` (it selects the binary the web-UI helper runs). Anything else —
+    // a word or an unrelated flag such as `-s` — would be parsed and then ignored by the service
+    // command, which is the same silent no-op as `service status -- <agent>`.
+    if (bridgeCommand === 'service' && serviceAction !== undefined) {
+      if (arg.startsWith('-') && !arg.startsWith('--opencode-bin') && arg !== '--help' && arg !== '-h') {
+        throw new Error(
+          `\`service ${serviceAction}\` takes no flag "${arg}" (only \`--opencode-bin\` for the web-UI helper)`,
+        );
+      }
+      if (!arg.startsWith('-')) {
+        throw new Error(
+          `\`service ${serviceAction}\` takes no further arguments (got "${arg}"): agents start on ` +
+            `first attach, with \`oc-acp-client -- <agent>\``,
+        );
+      }
     }
     if (!arg.startsWith('-') && arg !== '' && !lastWasForwardedFlag) {
       // ★ A bare word after `upgrade` is the VERSION, never a directory. Checked before
@@ -1036,6 +1058,18 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // class as `pair --remote`: the user reads success until something else breaks.
   if (bridgeCommand === 'service' && !serviceAction) {
     throw new Error('`service` needs an action: start, stop, restart, status');
+  }
+  // ★ `oc-acp-client service status -- dsh` used to run and silently ignore `dsh` — a parser
+  // accepting a word it cannot honour, the very defect class this surface is meant to avoid. The
+  // service is per-machine; an agent is started by attaching to it, not by naming it here.
+  if (bridgeCommand === 'service' && (agentCommand !== undefined || agentArgs.length > 0)) {
+    throw new Error(
+      '`service` takes no `-- <agent>`: it manages the background service.\n' +
+        '  Agents start on first attach: `oc-acp-client -- <agent>`.',
+    );
+  }
+  if (serviceMode && (agentCommand !== undefined || agentArgs.length > 0)) {
+    throw new Error('`serve --service` takes no agent: the service hosts one bridge per agent');
   }
   return {
     port,
@@ -2869,6 +2903,12 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
   let envValue: string | undefined;
   for (let i = 2; i < argv.length; i++) {
     const word = argv[i]!;
+    if (word === '--') {
+      throw new Error(
+        `\`service ${action}\` takes no \`-- <agent>\`: it manages the background service, not an agent.\n` +
+          `  Agents start on first attach: \`oc-acp-client -- <agent>\`.`,
+      );
+    }
     if (word === '--env-value') {
       envValue = argv[++i];
       continue;
@@ -2883,8 +2923,11 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
   if (action === 'get') {
     // `service get env NAME` is upstream's form — only `env` takes a second word.
     if (words.length > 1 && words[0] !== 'env') {
+      // Upstream rejects this too (`service get hostname extra` raises its own usage error); only
+      // `env` names a second thing to read.
       throw new Error(`Usage: oc-acp-client service get ${words[0]}`);
     }
+    if (words.length > 2) throw new Error('Usage: oc-acp-client service get env <name>');
     return { action, ...(words[0] ? { key: words[0] } : {}), ...(words[1] ? { name: words[1] } : {}) };
   }
   if (action === 'set') {
@@ -2893,6 +2936,7 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
       // ★ Upstream's form is three positionals: `service set env <key> <value>`. `--env-value` is
       // kept as an alias because this CLI accepted it before the alignment; the positional form
       // is what `opencode` users type and what the help now shows.
+      if (words.length > 3) throw new Error('Usage: oc-acp-client service set env <key> <value>');
       const name = words[1];
       const value = words[2] ?? envValue;
       if (name === undefined || value === undefined) {
@@ -2900,14 +2944,25 @@ export function parseServiceConfigInvocation(argv: readonly string[]): ServiceCo
       }
       return { action, key: 'env', name, value: name, envValue: value };
     }
+    if (envValue !== undefined) {
+      throw new Error('`--env-value` is only meaningful for `service set env <key> <value>`');
+    }
     if (words.length < 2) throw new Error(`\`service set ${words[0]}\` needs a value`);
-    return { action, key: words[0], value: words.slice(1).join(' ') };
+    if (words.length > 2) {
+      // Upstream has one value positional; joining extra words silently stored a value nobody
+      // typed (`service set hostname a b` became "a b"). Quote a value with spaces instead.
+      throw new Error(`\`service set ${words[0]}\` takes one value (quote a value with spaces)`);
+    }
+    return { action, key: words[0], value: words[1] };
   }
   if (words.length === 0) throw new Error('`service unset` needs a setting name');
   // `unset env NAME` removes one variable; every other key takes no second word.
   if (words.length > 1 && words[0] !== 'env') {
+    // Upstream's spec has an optional `name` for every key, but only `env` uses it; accepting a
+    // second word on `hostname` and ignoring it is the silent no-op this surface refuses.
     throw new Error(`Usage: oc-acp-client service unset ${words[0]}`);
   }
+  if (words.length > 2) throw new Error('Usage: oc-acp-client service unset env <name>');
   return { action, key: words[0], ...(words[1] ? { name: words[1] } : {}) };
 }
 

@@ -201,6 +201,28 @@ try {
   // ★ A setting change stops the running service, exactly as upstream's `Service.stop` before every
   // write: otherwise the new port is written and the old service keeps serving the old one.
   const portBefore = run(['service', 'get', 'port']);
+  // ★ Our bridge's one systematic difference is `-- <agent>`; a service command must not accept
+  // it (or any extra word) and silently ignore it. These were real holes: `service status -- dsh`
+  // answered "stopped" and exited 0.
+  const agentOnService = run(['service', 'status', '--', 'fake-agent']);
+  check(
+    '`service status -- <agent>` is refused, not silently ignored',
+    agentOnService.code !== 0 && /takes no `-- <agent>`/.test(agentOnService.text),
+    agentOnService.text.trim(),
+  );
+  const extraWord = run(['service', 'start', 'extra']);
+  check(
+    '`service start <extra>` is refused',
+    extraWord.code !== 0 && /takes no further arguments/.test(extraWord.text),
+    extraWord.text.trim(),
+  );
+  const extraValue = run(['service', 'set', 'hostname', 'a', 'b']);
+  check(
+    '`service set` takes one value (an extra word is not joined into it)',
+    extraValue.code !== 0 && /takes one value/.test(extraValue.text),
+    extraValue.text.trim(),
+  );
+
   const setPort = run(['service', 'set', 'port', '51234']);
   const stillRegistered = existsSync(servicePath());
   check(

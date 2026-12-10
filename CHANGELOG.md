@@ -11,6 +11,10 @@ know what changed.
 
 ## Unreleased
 
+- **`service` refuses words it cannot honour.** `service status -- dsh` used to answer
+  `stopped` and exit 0 (the agent was parsed and never looked at); lifecycle actions now refuse
+  `-- <agent>`, extra words and unrelated flags, and `service set` takes exactly one value instead of
+  joining extra words into it.
 - **The `service` configuration commands are opencode's own code now.** `service get | set | unset`
   run the handlers from a pinned upstream checkout (fetched by tag + sha256 at build time; no upstream
   source is committed), so validation, output, `set env` positionals, password redaction and the

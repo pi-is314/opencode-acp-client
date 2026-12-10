@@ -10,6 +10,9 @@
 
 ## 未发布
 
+- **`service` 拒绝它无法执行的词。** `service status -- dsh` 以前会回答 `stopped` 并退出 0（agent
+  被解析后从未被使用）；生命周期命令现在拒绝 `-- <agent>`、多余单词和不相关 flag，`service set`
+  只接受一个值，不再把多余单词拼进值里。
 - **`service` 配置命令现在就是 opencode 自己的代码。** `service get | set | unset` 运行从钉住的
   上游 tag（tag + sha256，构建时拉取，源码不进仓库）编译出来的 handler：校验、输出、`set env`
   位置参数、密码脱敏、写前停服务，都是上游行为。`disabled` 生效，`port` 是 service 自己的端口；
