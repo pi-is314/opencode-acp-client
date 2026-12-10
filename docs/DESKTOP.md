@@ -48,33 +48,33 @@ authorises still passes the password rule on its own credentials. Regression:
 
 ---
 
-## Launch desktop in an isolated profile (experimental)
+## Launch desktop from this CLI (normal profile, or an isolated one)
 
 ```bash
 oc-acp-client desktop [--root <dir>] [--no-open] -- <agent>
 ```
 
-It starts a service for that agent and launches the installed upstream desktop in a profile of its
-own, then prints the bridge URL to add under **Settings → Servers**:
+It starts the agent's bridge and launches the installed upstream desktop, then prints the server URL
+to add under **Settings → Servers**:
 
 ```
-  profile: ~/.opencode-acp-client/desktop
+  profile: (your normal desktop profile)
   server:  http://127.0.0.1:61739
-  manage:  OPENCODE_ACP_CLIENT_STATE=…/acp OPENCODE_ACP_CLIENT_HELPER_CONFIG=…/config oc-acp-client service status|stop
 ```
 
-The isolation is upstream's own `OPENCODE_DESKTOP_TEST_ROOT`: it moves desktop's userData and all
-four XDG roots into the profile. Our web-UI helper is given the **same config directory**
-(`OPENCODE_ACP_CLIENT_HELPER_CONFIG`) but its own state/data under the service state, because two
-opencode servers must not share one SQLite database. So a config or plugin changed in the desktop
-profile is the same config the helper answers from, while the user's real desktop and opencode TUI
-are never touched. `--no-open` prepares everything and prints the launch line instead of spawning
-the app; `OPENCODE_DESKTOP_BIN` overrides the app path.
+**By default it uses the user's real desktop profile** — the same one a double-click opens — so the
+server is added once and later double-clicks use it too. There is no second, invisible world.
 
-Caveats: `OPENCODE_DESKTOP_TEST_ROOT` is an upstream test switch (pin the desktop version you
-support); a packaged desktop's own local service still uses its channel's port, so the command asks
-for channel `local` (49375) to avoid the usual `latest` (49374); the server has to be added once in
-the profile (it persists there afterwards).
+`--root <dir>` opts into an **isolated profile** instead: upstream's `OPENCODE_DESKTOP_TEST_ROOT`
+moves desktop's userData and all four XDG roots into `<dir>`, our helper is given the same config
+directory (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`) but its own state/data under `<dir>/acp/opencode`
+(two opencode servers must not share one SQLite database), and the command prints the env needed to
+manage that sandbox (`OPENCODE_ACP_CLIENT_STATE=<dir>/acp … service status|stop`). A double-click
+does **not** see this profile, by design; it is for tests and experiments (the e2e harness uses it).
+
+`--no-open` prepares everything and prints the launch line instead of spawning the app;
+`OPENCODE_DESKTOP_BIN` overrides the app path. The isolated mode asks for channel `local` (49375) so
+it does not collide with the user's usual `latest` (49374) and disables `opencode://` registration.
 
 ## What the bridge answers for a desktop
 

@@ -1355,7 +1355,7 @@ export function printHelp(): void {
         ['service <a>', 'start | restart | stop | status the background server'],
         ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
         ['pair', 'Print the service password and a tokenised link for each running agent'],
-        ['desktop [--root <dir>] [--no-open]', 'Launch upstream desktop in an isolated profile (needs -- <agent>)'],
+        ['desktop [--root <dir>] [--no-open]', 'Launch desktop; --root makes an isolated profile (needs -- <agent>)'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
@@ -2112,11 +2112,32 @@ export function resolveDesktopBinary(): string | undefined {
  * opencode TUI configuration.
  */
 async function runDesktopCommand(args: ParsedArgs): Promise<void> {
+  // ★ DEFAULT = the user's real desktop profile. A profile of our own is opt-in with `--root`,
+  // because an isolated desktop looks exactly like the real one but has none of the user's tabs,
+  // projects or settings: double-clicking the app and running this command would show two
+  // different worlds, which is the confusion this default avoids. With the real profile, adding
+  // the server once is enough and a later double-click uses it too.
+  const isolated = args.desktopRoot !== undefined;
   const root = args.desktopRoot ?? join(serviceDir(), 'desktop');
   const acpState = join(root, 'acp');
   const config = join(root, 'config');
-  for (const dir of [root, acpState, config, join(root, 'state'), join(root, 'data'), join(root, 'cache'), join(root, 'desktop')]) {
-    mkdirSync(dir, { recursive: true });
+  if (isolated) {
+    for (const dir of [
+      root,
+      acpState,
+      config,
+      join(root, 'state'),
+      join(root, 'data'),
+      join(root, 'cache'),
+      join(root, 'desktop'),
+    ]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    // Set the isolation BEFORE anything imports the state helpers: `ensureService` reads the
+    // service configuration/password from this env, and the spawned service (and its helper)
+    // inherit it. The desktop is a separate process and gets the test root below.
+    process.env['OPENCODE_ACP_CLIENT_STATE'] = acpState;
+    process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] = config;
   }
   const binary = resolveDesktopBinary();
   if (!binary) {
@@ -2126,12 +2147,6 @@ async function runDesktopCommand(args: ParsedArgs): Promise<void> {
         '  `/Applications/OpenCode.app/Contents/MacOS/OpenCode`).',
     );
   }
-
-  // ★ Set the isolation BEFORE anything imports the state helpers: `ensureService` reads the
-  // service configuration/password from this env, and the spawned service (and its helper) inherit
-  // it. The desktop is a separate process and gets the test root below.
-  process.env['OPENCODE_ACP_CLIENT_STATE'] = acpState;
-  process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] = config;
 
   const { ensureService } = await import('./service-server.js');
   const { requestAgent } = await import('./service.js');
@@ -2147,33 +2162,46 @@ async function runDesktopCommand(args: ParsedArgs): Promise<void> {
   });
   const server = `http://${endpoint.host}:${endpoint.port}`;
 
-  process.stdout.write(`  profile: ${root}\n  server:  ${server}\n`);
-  process.stderr.write('  add this server in desktop: Settings → Servers → Add server\n');
-  process.stderr.write(
-    `  manage:  OPENCODE_ACP_CLIENT_STATE=${acpState} OPENCODE_ACP_CLIENT_HELPER_CONFIG=${config} ` +
-      'oc-acp-client service status|stop\n',
+  process.stdout.write(
+    `  profile: ${isolated ? root : '(your normal desktop profile)'}\n  server:  ${server}\n`,
   );
+  process.stderr.write('  add this server once in desktop: Settings → Servers → Add server\n');
+  if (isolated) {
+    process.stderr.write(
+      `  manage:  OPENCODE_ACP_CLIENT_STATE=${acpState} OPENCODE_ACP_CLIENT_HELPER_CONFIG=${config} ` +
+        'oc-acp-client service status|stop\n',
+    );
+    process.stderr.write(
+      '  isolated profile: a double-click on the app opens your normal desktop, not this one\n',
+    );
+  }
 
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    OPENCODE_DESKTOP_TEST_ROOT: root,
-    // The user's real desktop is almost certainly on `latest` (49374); the sandbox takes `local`
-    // (49375), and an unpackaged build can randomise it. Setting the isolated flag is harmless in a
-    // packaged build (upstream only honours it when !app.isPackaged).
-    OPENCODE_DESKTOP_SERVER_CHANNEL: 'local',
-    OPENCODE_DESKTOP_ISOLATED_SERVER: '1',
-    // A sandbox must not register itself as the system's `opencode://` handler.
-    OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION: '1',
-  };
+  const env: NodeJS.ProcessEnv = isolated
+    ? {
+        ...process.env,
+        OPENCODE_DESKTOP_TEST_ROOT: root,
+        // The user's real desktop is almost certainly on `latest` (49374); the sandbox takes `local`
+        // (49375), and an unpackaged build can randomise it. Setting the isolated flag is harmless
+        // in a packaged build (upstream only honours it when !app.isPackaged).
+        OPENCODE_DESKTOP_SERVER_CHANNEL: 'local',
+        OPENCODE_DESKTOP_ISOLATED_SERVER: '1',
+        // A sandbox must not register itself as the system's `opencode://` handler.
+        OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION: '1',
+      }
+    : { ...process.env };
   if (args.desktopNoOpen) {
     process.stdout.write(
-      `  launch:  OPENCODE_DESKTOP_TEST_ROOT=${root} OPENCODE_DESKTOP_SERVER_CHANNEL=local ${binary}\n`,
+      isolated
+        ? `  launch:  OPENCODE_DESKTOP_TEST_ROOT=${root} OPENCODE_DESKTOP_SERVER_CHANNEL=local ${binary}\n`
+        : `  launch:  ${binary}\n`,
     );
     return;
   }
   const child = spawn(binary, [], { detached: true, stdio: 'ignore', env });
   child.unref();
-  process.stderr.write('  desktop launched in the isolated profile\n');
+  process.stderr.write(
+    isolated ? '  desktop launched in the isolated profile\n' : '  desktop launched (normal profile)\n',
+  );
 }
 
 async function runServiceCommand(args: ParsedArgs): Promise<void> {
