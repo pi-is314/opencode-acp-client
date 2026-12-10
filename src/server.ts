@@ -51,6 +51,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSyn
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
+import { Readable } from 'node:stream';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
@@ -411,6 +412,8 @@ export class BridgeServer {
    * (so a broken helper does not cost a service round trip on every asset).
    */
   private resolvedWebProxy: string | null | undefined;
+  /** Upgraded PTY sockets, so `close()` does not wait on a terminal that is still open. */
+  private readonly upgradeSockets = new Set<import('node:stream').Duplex>();
 
   constructor(readonly options: BridgeServerOptions) {
     // ★ Normalise the workspace once, at the boundary. On Windows a caller can pass
@@ -488,6 +491,13 @@ export class BridgeServer {
         res.end(JSON.stringify({ error: String(err) }));
       });
     });
+    // ★ The terminal's live channel is a WebSocket (`GET /api/pty/{id}/connect`), which the normal
+    // request handler never sees: Node hands it to an `upgrade` listener. It is proxied to the same
+    // helper, with the same Origin allowlist; the helper validates the single-use token that the
+    // client fetched through our authenticated HTTP surface.
+    this.server.on('upgrade', (req, socket, head) => {
+      void this.proxyUpgrade(req, socket, head);
+    });
     await new Promise<void>((resolve) => this.server!.listen(this.options.port ?? 0, host, resolve));
     if (this.options.eagerCatalog) {
       // Wrapped-subcommand mode: no prompt will ever arrive, so the agent (and
@@ -510,6 +520,8 @@ export class BridgeServer {
 
   async close(): Promise<void> {
     this.closing = true;
+    for (const socket of this.upgradeSockets) socket.destroy();
+    this.upgradeSockets.clear();
     for (const timer of this.loadingNoticeTimers.values()) clearTimeout(timer);
     this.loadingNoticeTimers.clear();
     this.loadingNoticesEmitted.clear();
@@ -587,15 +599,16 @@ export class BridgeServer {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const path = url.pathname;
     const method = (req.method ?? 'GET').toUpperCase();
-    const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
-
+    // ★ The body is read AFTER the local-file/PTY proxy decision below: a proxied request must
+    // reach the helper as the bytes the client sent (a file write is not always JSON, and reading
+    // it as JSON here would consume the stream and could reject it).
+    //
     // Trace every request. Without this the only visible traffic is *unhandled*
     // routes, which makes "the client did nothing" indistinguishable from "the
     // client called something we handled". Set OPENCODE_ACP_CLIENT_TRACE=0 to quiet it.
     if (process.env.OPENCODE_ACP_CLIENT_TRACE !== '0') {
       const qs = url.search && url.search !== '?' ? ` ${url.search}` : '';
-      const summary = body === undefined ? '' : ` body=${JSON.stringify(body).slice(0, 120)}`;
-      this.log(`[http] ${method} ${path}${qs}${summary}`);
+      this.log(`[http] ${method} ${path}${qs}`);
     }
 
     // ★ A pairing link signs the browser in for one request; this hands it a cookie so the page's
@@ -711,6 +724,28 @@ export class BridgeServer {
       }
     }
 
+    // ★ Local-machine surfaces that are NOT about the agent — files, terminals and shells — are
+    // served by the real `opencode serve` this bridge already borrows for the web page. They are
+    // directory-scoped (`location[directory]`) and stateless as far as this product is concerned,
+    // so a proxy is honest: the filesystem and the shell belong to the machine, not to our session
+    // store. Everything agent-scoped (`/api/session*`, `/api/project`, models, permissions, MCP) is
+    // deliberately NOT proxied — it would answer from opencode's own state instead of ours.
+    if (BridgeServer.isLocalProxyRoute(path)) {
+      const helper = await this.webProxyBase();
+      if (!helper) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: { type: 'ServiceUnavailable', message: 'the web-UI helper (opencode serve) is not running' },
+          }),
+        );
+        return;
+      }
+      await this.proxyLocal(req, res, helper);
+      return;
+    }
+
+    const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
     const json = (data: unknown, status = 200): void => {
       if (process.env.OPENCODE_ACP_CLIENT_TRACE !== '0') this.log(`[http] -> ${status} ${method} ${path}`);
       res.writeHead(status, { 'content-type': 'application/json' });
@@ -2105,15 +2140,22 @@ export class BridgeServer {
     '',
   ].join('\n');
 
-  private async serveWebUi(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    method: string,
-    path: string,
-  ): Promise<void> {
-    // Resolve once and remember: a page load is dozens of asset requests, and asking the
-    // service each time would be a round trip per file for an answer that only changes when the
-    // helper dies — and then the fetch fails and the next request resolves again.
+  /** Paths whose state is the MACHINE, not this bridge's sessions: safe to hand to opencode's server. */
+  private static isLocalProxyRoute(path: string): boolean {
+    // ★ Only routes this bridge does NOT implement. `fs/list`, `fs/find` and the whole `shell`
+    // surface are already ours (the TUI's file picker and `!command` run on them), so proxying them
+    // would replace a working, session-aware implementation with opencode's — the regression the
+    // unit tests caught immediately.
+    return (
+      /^\/api\/experimental\/fs\/(write|watch)$/.test(path) ||
+      /^\/api\/(?:pty|experimental\/persistent-pty)(?:\/[^/]+(?:\/(?:connect|connect-token|snapshot))?|\/(?:handoff|shutdown))?$/.test(
+        path,
+      )
+    );
+  }
+
+  /** The web-UI helper's base URL, resolved at most once (the page and the local routes share it). */
+  private async webProxyBase(): Promise<string | undefined> {
     if (this.resolvedWebProxy === undefined && this.options.webProxyResolver) {
       try {
         this.resolvedWebProxy = await this.options.webProxyResolver();
@@ -2122,8 +2164,153 @@ export class BridgeServer {
         this.resolvedWebProxy = null;
       }
     }
-    const proxy =
-      this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
+    return this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
+  }
+
+  /**
+   * Reverse-proxy one local-machine request to the helper, streaming both ways.
+   *
+   * The helper is a loopback opencode server; it needs no credentials of ours and must not see the
+   * client's (a bridge password is for us, not for it). Origin/Referer are dropped for the same
+   * reason: the helper's own cross-site check is not meant to judge our clients.
+   */
+  private async proxyLocal(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    helper: string,
+  ): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const target = new URL(req.url ?? '/', helper);
+    const headers = new Headers();
+    const drop = new Set([
+      'host',
+      'connection',
+      'content-length',
+      'transfer-encoding',
+      'keep-alive',
+      'authorization',
+      'cookie',
+      'origin',
+      'referer',
+    ]);
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (drop.has(name) || value === undefined) continue;
+      if (Array.isArray(value)) for (const one of value) headers.append(name, one);
+      else headers.set(name, value);
+    }
+    let upstream: Response;
+    try {
+      upstream = await fetch(target, {
+        method,
+        headers,
+        ...(method === 'GET' || method === 'HEAD'
+          ? {}
+          : { body: req as unknown as RequestInit['body'], duplex: 'half' } as RequestInit),
+      });
+    } catch (error) {
+      this.log(`[local-proxy] ${method} ${req.url ?? '/'} -> ${String(error)}`);
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'BadGateway', message: 'the local server is not reachable' } }));
+      return;
+    }
+    const out: Record<string, string> = {};
+    upstream.headers.forEach((value, name) => {
+      if (['connection', 'transfer-encoding', 'content-length', 'keep-alive'].includes(name)) return;
+      out[name] = value;
+    });
+    res.writeHead(upstream.status, out);
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    if (out['content-type']?.includes('text/event-stream')) res.flushHeaders();
+    const stream = Readable.fromWeb(upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+    res.on('close', () => stream.destroy());
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+  }
+
+  /** Proxy a PTY WebSocket upgrade to the helper; everything else is not a tunnel. */
+  private async proxyUpgrade(
+    req: http.IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer,
+  ): Promise<void> {
+    const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    if (!/^\/api\/(?:pty|experimental\/persistent-pty)\/[^/]+\/connect$/.test(path)) {
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedRequestOrigin(req.headers.origin, req.headers.host, this.options.corsOrigins)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const helper = await this.webProxyBase();
+    if (!helper) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const target = new URL(req.url ?? '/', helper);
+    const headers: http.OutgoingHttpHeaders = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue;
+      if (['host', 'authorization', 'cookie', 'content-length'].includes(name)) continue;
+      headers[name] = value;
+    }
+    const upstream = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      method: 'GET',
+      headers,
+    });
+    upstream.on('upgrade', (response, upstreamSocket, upstreamHead) => {
+      this.upgradeSockets.add(socket);
+      this.upgradeSockets.add(upstreamSocket);
+      const forget = (): void => {
+        this.upgradeSockets.delete(socket);
+        this.upgradeSockets.delete(upstreamSocket);
+      };
+      socket.on('close', forget);
+      upstreamSocket.on('close', forget);
+      const lines = ['HTTP/1.1 101 Switching Protocols'];
+      for (const [name, value] of Object.entries(response.headers)) {
+        if (value === undefined) continue;
+        if (['connection', 'upgrade', 'transfer-encoding', 'content-length'].includes(name)) continue;
+        lines.push(`${name}: ${Array.isArray(value) ? value.join(', ') : value}`);
+      }
+      lines.push('connection: Upgrade', 'upgrade: websocket', '', '');
+      socket.write(lines.join('\r\n'));
+      if (head.length > 0) upstreamSocket.write(head);
+      if (upstreamHead.length > 0) socket.write(upstreamHead);
+      upstreamSocket.on('error', () => socket.destroy());
+      socket.on('error', () => upstreamSocket.destroy());
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+    });
+    upstream.on('response', (response) => {
+      socket.write(`HTTP/1.1 ${response.statusCode ?? 502} ${response.statusMessage ?? 'Bad Gateway'}\r\n\r\n`);
+      response.pipe(socket);
+    });
+    upstream.on('error', () => {
+      socket.write('HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\n\r\n');
+      socket.destroy();
+    });
+    upstream.end();
+  }
+
+  private async serveWebUi(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    method: string,
+    path: string,
+  ): Promise<void> {
+    // Resolve once and remember: a page load is dozens of asset requests, and the local-proxy
+    // routes share the same helper. Asking the service each time would be a round trip per file for
+    // an answer that only changes when the helper dies.
+    const proxy = await this.webProxyBase();
     if (!proxy) {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       res.end(`not implemented: ${method} ${path}`);
