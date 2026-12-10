@@ -17,6 +17,10 @@ know what changed.
   stop-before-write rule are upstream's. `disabled` is honoured, `port` is the service's own port,
   and the config lives at `<state>/config/service.json` (the old file is migrated once; our
   `ports`/`remote` extensions move to `service-extras.json`).
+- **The supervisor is opencode's `@opencode/client` `Service`**: `ensure`/`discover`/`stop`
+  (registration, contender, version mismatch, SIGTERM→SIGKILL on POSIX) come from the published
+  package; our service answers its `/api/info` probe, and the Windows stop keeps our `taskkill /T`
+  because a detached Windows process never runs the shutdown handler.
 - **A service restart restores its agents itself.** The recorded endpoint files survive a shutdown
   and the service re-attaches each bridge on its recorded port, so a `service restart` — and the
   automatic version-change restart — keeps a TUI on screen reconnecting without the CLI re-requesting

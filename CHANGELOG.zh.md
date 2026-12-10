@@ -15,6 +15,10 @@
   位置参数、密码脱敏、写前停服务，都是上游行为。`disabled` 生效，`port` 是 service 自己的端口；
   配置在 `<state>/config/service.json`（旧文件自动迁移一次；`ports`/`remote` 扩展移到
   `service-extras.json`）。
+- **supervisor 使用 opencode 的 `@opencode/client` `Service`**：`ensure`/`discover`/`stop`
+  （注册、contender、版本不匹配重启、POSIX 的 SIGTERM→SIGKILL）来自已发布包；我们的 service 应答
+  它的 `/api/info` 探针；Windows 的 stop 保留我们的 `taskkill /T`（detached 的 Windows 进程不会跑
+  shutdown handler）。
 - **service 重启会自己恢复 agent。** 端点记录在 shutdown 后保留，service 启动时按记录端口重新接上
   每个桥；所以手动 `service restart` 和版本变更触发的自动重启都能让屏幕上的 TUI 自行重连，CLI 不再
   逐个 requestAgent。

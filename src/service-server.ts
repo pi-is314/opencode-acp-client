@@ -3,6 +3,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { BridgeServer } from './server.js';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 
@@ -425,6 +426,19 @@ export class Service {
       }
     };
 
+    // ★ Upstream's `Service.ensure` probes `GET /api/info` on the service URL and classifies a 404
+    // as "incompatible health protocol" — it would refuse to reuse (or start) our service. The
+    // control port is not the per-agent API, so answer the probe here with the same shape the
+    // bridges use: the registered pid/version, which the probe compares against the registration.
+    if (url.pathname === '/api/info') {
+      answer({
+        version: this.options.version,
+        pid: process.pid,
+        urls: this.#record ? [this.#record.url] : [],
+        paths: { tmp: tmpdir() },
+      });
+      return;
+    }
     if (url.pathname === '/health') {
       answer({ ok: true, pid: process.pid, agents: [...this.#agents.keys()] });
       return;
@@ -868,57 +882,45 @@ export async function ensureService(options: {
   onLog?: (line: string) => void;
   timeoutMs?: number;
 }): Promise<ServiceRecord> {
-  const { findService } = await import('./service.js');
-  const running = findService();
-  if (running) {
-    // ★ A package upgrade replaces the code on disk; the service already running is still the
-    // old one, and every daemon it starts inherits that. Silently keeping it means a user upgrades,
-    // sees no change, and cannot tell why — so a version mismatch restarts the tree.
-    //
-    // The shutdown is the ordinary one (SIGTERM, children get it, the endpoint files are removed),
-    // and it is awaited: two services fighting over the same agents is a worse failure than a
-    // slow restart.
-    if (running.record.version !== options.version) {
-      options.onLog?.(`[service] ${running.record.version} -> ${options.version}; restarting`);
-      await stopService(running.record, 'version changed');
-    } else {
-      return running.record;
-    }
-  }
-
-  // ★ The service's password is `service-config.json`'s, and on first use it is written there —
-  // the same value `service get password` prints, `pair` hands out and the bridges check. Before
-  // this, the service generated its own random password at start while `get password` generated a
-  // *different* one on demand: the two disagreed, and a client using one could not authenticate to
-  // the other. Upstream keeps one password in the service configuration; so do we.
+  const { findService, servicePath } = await import('./service.js');
+  // ★ Upstream's own supervisor (`@opencode/client/service`, the promise entry): it spawns the
+  // command, handles the contender/registration race, restarts on a version mismatch, and stops
+  // with SIGTERM→SIGKILL. We only supply OUR command (`serve --service`), OUR registration path,
+  // OUR version, and the environment. The multi-agent layer inside that service is still ours.
+  const { Service } = await import('@opencode/client/service');
   const { readServiceConfig, ensureServicePassword } = await import('./service-config.js');
   const config = readServiceConfig();
-  const configuredPassword = options.webPassword ?? config.password ?? ensureServicePassword();
-  // ★ Upstream's `port` is the SERVICE's own port (clients use the per-agent bridges). It is
-  // honoured here; a free port is the fallback when it is unset.
-  const port = config.port ?? (await freePort());
-  // ★ `serve --service`, which is opencode's own spelling for exactly this: its service
-  //   configuration builds the command as `[...selfCommand(), "serve", "--service"]`
-  //   (`packages/cli/src/services/service-config.ts`).
-  const child = spawn(
+  // One password, in the configuration: `service get password`, `pair` and the bridges must agree.
+  const password = options.webPassword ?? config.password ?? ensureServicePassword();
+  const command = [
     process.execPath,
-    [
-      process.argv[1] ?? '',
-      'serve',
-      '--service',
-      '--service-port', String(port),
-      '--web-password', configuredPassword,
-      ...(options.opencodeBinary ? ['--opencode-bin', options.opencodeBinary] : []),
-    ],
-    { detached: true, stdio: 'ignore' },
-  );
-  child.unref();
-
+    process.argv[1] ?? '',
+    'serve',
+    '--service',
+    '--web-password', password,
+    ...(options.opencodeBinary ? ['--opencode-bin', options.opencodeBinary] : []),
+  ];
+  await Service.ensure({
+    file: servicePath(),
+    version: options.version,
+    command,
+    env: {
+      ...(config.env ?? {}),
+      ...(options.opencodeBinary ? { OPENCODE_BIN: options.opencodeBinary } : {}),
+    },
+    onStart: (reason, previousVersion) => {
+      options.onLog?.(
+        reason === 'version-mismatch'
+          ? `[service] ${previousVersion ?? '?'} -> ${options.version}; restarting`
+          : '[service] starting',
+      );
+    },
+  });
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   while (Date.now() < deadline) {
     const maybe = findService();
     if (maybe) return maybe.record;
-    await new Promise((done) => setTimeout(done, 200));
+    await new Promise((done) => setTimeout(done, 100));
   }
   throw new Error('the service did not come up; run `oc-acp-client service start` to see why');
 }
@@ -941,17 +943,19 @@ export async function stopService(
   const { isAlive } = await import('./daemons.js');
   if (!isAlive(record.pid)) return;
   if (process.platform === 'win32') {
+    // Upstream's stop is SIGTERM→SIGKILL; on Windows the service is a detached process, so that
+    // would TerminateProcess WITHOUT running our shutdown (agents orphaned, service.json left).
+    // The tree-kill branch stays ours.
     try {
       execFileSync('taskkill', ['/PID', String(record.pid), '/T', '/F'], { stdio: 'ignore' });
     } catch {
       /* already gone, or no permission — the wait below reports it */
     }
   } else {
-    try {
-      process.kill(record.pid, 'SIGTERM');
-    } catch {
-      /* already gone */
-    }
+    // Upstream's supervisor stops it: SIGTERM, wait, escalate to SIGKILL, remove the registration.
+    const { servicePath } = await import('./service.js');
+    const { Service } = await import('@opencode/client/service');
+    await Service.stop({ file: servicePath() }).catch(() => undefined);
   }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

@@ -76,7 +76,7 @@ opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来
 | `upgrade` / `update` | ✅ | 对齐 | — |
 | `serve` | ✅ | 对齐 | 含 `--service`，opencode 就是这样起自己的后台 server 的 |
 | `service start` / `restart` / `status` / `stop` | ✅ | 对齐 | `restart` 就是 stop 再 start |
-| `service get` / `set` / `unset` | ✅ | 直接使用上游 handler | 现在就是 opencode 的 handler：构建时从钉住的 tag（tag + sha256）取源码编译，源码不进本仓库。输出、校验、`set env` 位置参数、密码脱敏、写前停服务，全部是上游行为。`disabled` 生效（设了之后启动器不会自动起服务）。有意差异：`port` 是**service 自己的端口**（与上游一致），每个 agent 的端口走 `ports` 扩展；`remote` 是每 agent 一条 route（上游单 route 无法服务多个桥）；两个扩展存在 `service-extras.json`，上游配置在 `<state>/config/service.json` 且保持 schema 合法（旧的 `service-config.json` 自动迁移一次）。 |
+| `service get` / `set` / `unset` | ✅ | 直接使用上游 handler | 现在就是 opencode 的 handler：构建时从钉住的 tag（tag + sha256）取源码编译，源码不进本仓库。输出、校验、`set env` 位置参数、密码脱敏、写前停服务，全部是上游行为。`disabled` 生效（设了之后启动器不会自动起服务）。有意差异：`port` 是**service 自己的端口**（与上游一致），每个 agent 的端口走 `ports` 扩展；`remote` 是每 agent 一条 route（上游单 route 无法服务多个桥）；supervisor 用上游 `@opencode/client` 的 `Service`（POSIX stop 也用它）；Windows 的 stop 保留我们的树杀（SIGTERM 在那边不会跑 shutdown handler）；两个扩展存在 `service-extras.json`，上游配置在 `<state>/config/service.json` 且保持 schema 合法（旧的 `service-config.json` 自动迁移一次）。 |
 | `session list` | ✅ | 对齐 | — |
 | `session delete` / `export` / `import` | ❌ 拒绝 | 不实现 | 它们管理的是 **opencode 的**会话存储，不是 agent 的 |
 | `pair` | ✅ | 对齐 | 每个 agent 打印一个链接，因为我们服务多个 |
