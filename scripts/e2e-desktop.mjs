@@ -630,6 +630,34 @@ async function main() {
     await cdp.eval('location.reload(); return 1;');
     await sleep(20_000);
 
+    // ★ Wait for the app to be READY, not just for its window. On a wiped profile the desktop
+    // shows a first-launch splash while its own local server starts, and that can outlast every
+    // fixed wait above: measured once, `ADD_SERVER` found no controls at all ("labels on screen:
+    // []") and a CDP snapshot of the same page was the startup overlay; four minutes later the
+    // same app was painted and the identical run passed. Poll the splash away (or any button up)
+    // with a real deadline, so a slow machine is slow rather than broken.
+    const painted = await waitFor(
+      async () => {
+        const state = await cdp
+          .eval(
+            'return JSON.stringify({' +
+              'splash: !!document.querySelector("[data-component=startup-overlay]"),' +
+              'buttons: document.querySelectorAll("button").length,' +
+              'rows: document.querySelectorAll("[data-home-row]").length})',
+          )
+          .catch(() => undefined);
+        if (typeof state !== 'string') return undefined;
+        const parsed = JSON.parse(state);
+        // ★ Controls, not the overlay's presence: the splash element STAYS in the DOM after the
+        // app is usable (measured: 13 buttons and the project rows painted, `splash: true`), so
+        // requiring its absence waits forever. An empty document has neither.
+        return parsed.buttons > 0 || parsed.rows > 0 ? parsed : undefined;
+      },
+      Number(process.env.DESKTOP_READY_MS ?? 240_000),
+      2000,
+    );
+    painted ? ok('the desktop finished starting (splash cleared)') : bad('the desktop never left its startup splash');
+
     // ★ The desktop PROBES a new server (`/api/health`) before it will ever ask for sessions.
     // Measured: the run that listed a conversation showed `health, health, event, location,
     // project, session/active, … project, session?limit=5000`, while the failing run reached
