@@ -273,7 +273,19 @@ const ADD_SERVER = (url, password) => `
   // first, the way a person would.
   const onHome = () => !!document.querySelector('[data-home-row]');
   if (!onHome()) {
-    const home = [...document.querySelectorAll('button')].find((b) => /^(主页|Home)$/.test(text(b)));
+    // The session view's home control is the titlebar tab (data-action vertical-tabs-home, or
+    // mobile-tabs-home): an icon button whose label lives in aria-label, not in innerText — which
+    // is why matching the visible text alone found nothing and the walk still reported
+    // "no 服务器 nav". Fall back to the label for builds that render it as text.
+    const homeControl = (el) =>
+      el.getAttribute('data-action') === 'vertical-tabs-home' ||
+      el.getAttribute('data-action') === 'mobile-tabs-home' ||
+      /^(主页|Home)$/.test(text(el)) ||
+      /^(主页|Home)$/.test(el.getAttribute('aria-label') || '');
+    const home = [...document.querySelectorAll('[data-action], button, a, [role=button]')]
+      .map((el) => (el.matches('button, a, [role=button], [data-action]') ? el : el.closest('button, a, [role=button]')))
+      .filter((el) => el && homeControl(el))
+      .find((el) => el);
     if (home) {
       click(home);
       for (let i = 0; i < 40 && !onHome(); i++) await sleep(500);
