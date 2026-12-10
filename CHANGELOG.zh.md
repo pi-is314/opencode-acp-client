@@ -10,6 +10,9 @@
 
 ## 未发布
 
+- **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
+  （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
+  `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
 - **`oc-acp-client desktop`**：从本 CLI 启动已安装的 desktop。默认使用用户真实的 desktop
   profile（server 添加一次后，双击图标也能用）；`--root <dir>` 通过上游
   `OPENCODE_DESKTOP_TEST_ROOT` 使用隔离 profile，web-UI helper 共用同一份 config、state/data

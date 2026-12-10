@@ -11,6 +11,10 @@ know what changed.
 
 ## Unreleased
 
+- **`service stop` no longer mistakes a Linux zombie for a live service.** On a container whose
+  PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
+  registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
+  state from `/proc` and treats `Z` as gone.
 - **`oc-acp-client desktop`** launches the installed desktop from this CLI. The default is the
   user's normal desktop profile (a server added once is then visible to a double-click too);
   `--root <dir>` opts into an isolated profile via upstream's `OPENCODE_DESKTOP_TEST_ROOT`, with the

@@ -69,6 +69,22 @@ export function daemonsDir(env: NodeJS.ProcessEnv = process.env): string {
 /** Whether a pid exists. Signal 0 does the permission check and nothing else. */
 export function isAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  // ★ A zombie is not alive, and `kill(pid, 0)` says it is. On a container whose PID 1 does not
+  // reap orphans (measured on the 5090 host: the service was `Zs`, ppid 1, registration already
+  // removed, and `service stop` waited ten seconds and then reported that pid 18035 "did not
+  // stop"), the dead process stays visible as `<defunct>` forever. Read the state from /proc on
+  // Linux and answer honestly; other platforms have no equivalent.
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // The command name may contain spaces/parentheses; the state is the first field after the
+      // LAST ')' (fields: pid (comm) state ...).
+      const rest = stat.slice(stat.lastIndexOf(')') + 2);
+      if (rest.startsWith('Z')) return false;
+    } catch {
+      /* /proc may not exist (unusual); fall through to the probe */
+    }
+  }
   try {
     process.kill(pid, 0);
     return true;
