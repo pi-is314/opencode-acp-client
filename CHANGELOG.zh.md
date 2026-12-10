@@ -13,10 +13,9 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
-- **`oc-acp-client desktop`**：从本 CLI 启动已安装的 desktop。默认使用用户真实的 desktop
-  profile（server 添加一次后，双击图标也能用）；`--root <dir>` 通过上游
-  `OPENCODE_DESKTOP_TEST_ROOT` 使用隔离 profile，web-UI helper 共用同一份 config、state/data
-  分开。实验性，见 DESKTOP.md。
+- **`oc-acp-client desktop`**：启动**沙箱** desktop；原版 app 保留自己的 profile 和双击入口。
+  沙箱用上游 `OPENCODE_DESKTOP_TEST_ROOT`（userData + XDG 根），web-UI helper 共用同一份 config、
+  state/data 分开。实验性，见 DESKTOP.md。
 
 - **可被外部访问的桥，浏览器页面又能用了。** CORS **预检**在密码检查之前被答成 `401`，于是另一个 origin
   上的页面永远发不出带认证的请求 —— 浏览器不会在 `OPTIONS` 上带 `Authorization`。实测：密码正确的桥 +

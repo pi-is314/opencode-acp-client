@@ -1389,7 +1389,7 @@ export function printHelp(): void {
         ['service <a>', 'start | restart | stop | status the background server'],
         ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
         ['pair', 'Print the service password and a tokenised link for each running agent'],
-        ['desktop [--root <dir>] [--no-open]', 'Launch desktop; --root makes an isolated profile (needs -- <agent>)'],
+        ['desktop [--root <dir>] [--no-open]', 'Launch the sandbox desktop (needs -- <agent>)'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
@@ -2146,32 +2146,14 @@ export function resolveDesktopBinary(): string | undefined {
  * opencode TUI configuration.
  */
 async function runDesktopCommand(args: ParsedArgs): Promise<void> {
-  // ★ DEFAULT = the user's real desktop profile. A profile of our own is opt-in with `--root`,
-  // because an isolated desktop looks exactly like the real one but has none of the user's tabs,
-  // projects or settings: double-clicking the app and running this command would show two
-  // different worlds, which is the confusion this default avoids. With the real profile, adding
-  // the server once is enough and a later double-click uses it too.
-  const isolated = args.desktopRoot !== undefined;
+  // ★ The original app keeps its own profile and its own double-click: this command is the only
+  // way into the sandbox, and it exists as a command rather than a second icon on purpose. A
+  // user who wants the normal desktop uses the app; a user who wants the agent bridge uses this.
   const root = args.desktopRoot ?? join(serviceDir(), 'desktop');
   const acpState = join(root, 'acp');
   const config = join(root, 'config');
-  if (isolated) {
-    for (const dir of [
-      root,
-      acpState,
-      config,
-      join(root, 'state'),
-      join(root, 'data'),
-      join(root, 'cache'),
-      join(root, 'desktop'),
-    ]) {
-      mkdirSync(dir, { recursive: true });
-    }
-    // Set the isolation BEFORE anything imports the state helpers: `ensureService` reads the
-    // service configuration/password from this env, and the spawned service (and its helper)
-    // inherit it. The desktop is a separate process and gets the test root below.
-    process.env['OPENCODE_ACP_CLIENT_STATE'] = acpState;
-    process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] = config;
+  for (const dir of [root, acpState, config, join(root, 'state'), join(root, 'data'), join(root, 'cache'), join(root, 'desktop')]) {
+    mkdirSync(dir, { recursive: true });
   }
   const binary = resolveDesktopBinary();
   if (!binary) {
@@ -2181,6 +2163,11 @@ async function runDesktopCommand(args: ParsedArgs): Promise<void> {
         '  `/Applications/OpenCode.app/Contents/MacOS/OpenCode`).',
     );
   }
+
+  // Set the isolation BEFORE anything imports the state helpers: `ensureService` reads the service
+  // configuration/password from this env, and the spawned service (and its helper) inherit it.
+  process.env['OPENCODE_ACP_CLIENT_STATE'] = acpState;
+  process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] = config;
 
   const { ensureService } = await import('./service-server.js');
   const { requestAgent } = await import('./service.js');
@@ -2196,46 +2183,42 @@ async function runDesktopCommand(args: ParsedArgs): Promise<void> {
   });
   const server = `http://${endpoint.host}:${endpoint.port}`;
 
-  process.stdout.write(
-    `  profile: ${isolated ? root : '(your normal desktop profile)'}\n  server:  ${server}\n`,
-  );
+  process.stdout.write(`  profile: ${root}\n  server:  ${server}\n`);
   process.stderr.write('  add this server once in desktop: Settings → Servers → Add server\n');
-  if (isolated) {
-    process.stderr.write(
-      `  manage:  OPENCODE_ACP_CLIENT_STATE=${acpState} OPENCODE_ACP_CLIENT_HELPER_CONFIG=${config} ` +
-        'oc-acp-client service status|stop\n',
-    );
-    process.stderr.write(
-      '  isolated profile: a double-click on the app opens your normal desktop, not this one\n',
-    );
-  }
+  process.stderr.write(
+    `  manage:  OPENCODE_ACP_CLIENT_STATE=${acpState} OPENCODE_ACP_CLIENT_HELPER_CONFIG=${config} ` +
+      'oc-acp-client service status|stop\n',
+  );
+  process.stderr.write(
+    '  isolated profile: a double-click on the original app opens your normal desktop, not this one\n',
+  );
 
-  const env: NodeJS.ProcessEnv = isolated
-    ? {
-        ...process.env,
-        OPENCODE_DESKTOP_TEST_ROOT: root,
-        // The user's real desktop is almost certainly on `latest` (49374); the sandbox takes `local`
-        // (49375), and an unpackaged build can randomise it. Setting the isolated flag is harmless
-        // in a packaged build (upstream only honours it when !app.isPackaged).
-        OPENCODE_DESKTOP_SERVER_CHANNEL: 'local',
-        OPENCODE_DESKTOP_ISOLATED_SERVER: '1',
-        // A sandbox must not register itself as the system's `opencode://` handler.
-        OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION: '1',
-      }
-    : { ...process.env };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    OPENCODE_DESKTOP_TEST_ROOT: root,
+    // The user's real desktop is almost certainly on `latest` (49374); the sandbox takes `local`
+    // (49375), and an unpackaged build can randomise it. Setting the isolated flag is harmless in a
+    // packaged build (upstream only honours it when !app.isPackaged).
+    OPENCODE_DESKTOP_SERVER_CHANNEL: 'local',
+    OPENCODE_DESKTOP_ISOLATED_SERVER: '1',
+    // A sandbox must not register itself as the system's `opencode://` handler.
+    OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION: '1',
+  };
   if (args.desktopNoOpen) {
     process.stdout.write(
-      isolated
-        ? `  launch:  OPENCODE_DESKTOP_TEST_ROOT=${root} OPENCODE_DESKTOP_SERVER_CHANNEL=local ${binary}\n`
-        : `  launch:  ${binary}\n`,
+      `  launch:  OPENCODE_DESKTOP_TEST_ROOT=${root} OPENCODE_DESKTOP_SERVER_CHANNEL=local ${binary}\n`,
     );
     return;
   }
   const child = spawn(binary, [], { detached: true, stdio: 'ignore', env });
+  // A bad `OPENCODE_DESKTOP_BIN` must be a readable line, not an unhandled 'error' that prints a
+  // stack: the wrapper's log is the only place a Finder launch can say anything.
+  child.on('error', (error) => {
+    process.stderr.write(`  desktop could not start: ${String(error)}\n`);
+    process.exitCode = 1;
+  });
   child.unref();
-  process.stderr.write(
-    isolated ? '  desktop launched in the isolated profile\n' : '  desktop launched (normal profile)\n',
-  );
+  process.stderr.write('  desktop launched in the isolated profile\n');
 }
 
 async function runServiceCommand(args: ParsedArgs): Promise<void> {
