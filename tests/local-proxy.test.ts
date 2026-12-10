@@ -5,6 +5,9 @@
  * `location[directory]`. Everything agent-scoped must stay OURS.
  */
 import http from 'node:http';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -191,6 +194,29 @@ function upgrade(
     req.end();
   });
 }
+
+describe('the native fs routes', () => {
+  it('resolves a relative fs/list path against the requested location', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-fslist-'));
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(dir, 'sub', 'a.txt'), '');
+    try {
+      const base = await bridge();
+      const response = await fetch(
+        `${base}/api/fs/list?location%5Bdirectory%5D=${encodeURIComponent(dir)}&path=sub`,
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        location: { directory: string };
+        data: Array<{ path: string; type: string }>;
+      };
+      expect(body.location.directory).toBe(join(dir, 'sub'));
+      expect(body.data).toEqual([{ path: 'a.txt', type: 'file' }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('the PTY terminal channel (a WebSocket) is proxied too', () => {
   it('proxies a persistent-pty create over HTTP', async () => {

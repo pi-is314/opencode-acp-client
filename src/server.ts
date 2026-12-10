@@ -1689,7 +1689,13 @@ export class BridgeServer {
     // and the client resolves each entry against the response's `location.directory`.
     if (path === '/api/fs/list') {
       const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
-      const askedPath = query.get('path') ?? envelopeDirectory;
+      // ★ The spec says `path` is "an absolute path or a path relative to the requested location".
+      // Passing a relative path straight to `readdirSync` resolved it against the bridge's cwd, so
+      // the desktop's file tree listed the wrong directory (the TUI's `/cd` often passes an
+      // absolute path, which is why this survived). Resolve against the location, as the spec and
+      // the official server do.
+      const rawPath = query.get('path') ?? envelopeDirectory;
+      const askedPath = isAbsolute(rawPath) ? rawPath : resolve(envelopeDirectory, rawPath);
       let entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
       try {
         entries = readdirSync(askedPath, { withFileTypes: true })
