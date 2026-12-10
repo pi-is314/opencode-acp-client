@@ -20,10 +20,20 @@
  * reads. This is display metadata only (the agent owns the actual connection):
  * `disabled` is read from the config, everything else is shown as connected.
  */
-function configuredMcpServers(): Array<{ name: string; status: { status: 'connected' | 'disabled' } }> {
-  const base = process.env.XDG_CONFIG_HOME
+function opencodeConfigBase(): string {
+  // ★ In a `desktop --root` sandbox, the desktop and the helper read this config directory
+  // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`), so the bridge's own config-reading routes must read the
+  // SAME one. Without this, `/api/mcp` reported the user's real opencode servers inside the
+  // sandbox — a leak that contradicts the profile isolation.
+  const sandbox = process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'];
+  if (sandbox) return join(sandbox, 'opencode');
+  return process.env.XDG_CONFIG_HOME
     ? join(process.env.XDG_CONFIG_HOME, 'opencode')
     : join(homedir(), '.config', 'opencode');
+}
+
+function configuredMcpServers(): Array<{ name: string; status: { status: 'connected' | 'disabled' } }> {
+  const base = opencodeConfigBase();
   const file = process.env.OPENCODE_CONFIG ?? join(base, 'opencode.json');
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as {
@@ -1921,7 +1931,7 @@ export class BridgeServer {
       json([
         {
           type: 'document',
-          path: join(homedir(), '.config', 'opencode', 'opencode.json'),
+          path: join(opencodeConfigBase(), 'opencode.json'),
           info: {
             $schema: 'https://opencode.ai/config.json',
             ...(first
