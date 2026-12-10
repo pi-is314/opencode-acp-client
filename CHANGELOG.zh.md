@@ -13,6 +13,10 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **sandbox 的 config/plugin 管理代理到 helper。** 设置 `OPENCODE_ACP_CLIENT_HELPER_CONFIG`
+  （desktop sandbox）时，`GET /api/config` 返回 sandbox document 并把 model 换成 ACP 的（不是
+  opencode 的），`PATCH /api/experimental/config` 写 sandbox config，插件 list/check/gui/update 走
+  helper；正常 service/TUI 保持 native。
 - **`oc-acp-client desktop`**：启动**沙箱** desktop；原版 app 保留自己的 profile 和双击入口。
   沙箱用上游 `OPENCODE_DESKTOP_TEST_ROOT`（userData + XDG 根），web-UI helper 共用同一份 config、
   state/data 分开。实验性，见 DESKTOP.md。

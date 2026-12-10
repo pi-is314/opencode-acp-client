@@ -71,7 +71,9 @@ TUI or the original desktop.
 
 `OPENCODE_ACP_CLIENT_HELPER_CONFIG` is what makes the helper and the desktop's local service agree on
 config. The bridge honours it in `opencodeConfigBase()`; without that, `/api/mcp` would read the
-user's real config inside a sandbox.
+user's real config inside a sandbox. The same env turns on config/plugin proxying: the sandbox
+Settings and Plugins panels now read/write the sandbox config instead of the bridge's synthetic
+answers (and the model field stays the ACP catalog's, not opencode's).
 
 ## 4. Requests the bridge proxies to the helper
 
@@ -86,6 +88,11 @@ Only routes that are machine-local and that the bridge does not implement itself
 | `/api/pty/{id}/connect-token` | POST | single-use ticket |
 | `/api/pty/{id}/connect` | **WebSocket upgrade** | terminal data, both directions |
 | `/api/experimental/persistent-pty*` | all | create/read/update/delete, snapshot, connect-token, connect, handoff, shutdown |
+| `/api/config` | GET | sandbox config document; its `info.model` is replaced by the ACP catalog's (or omitted) |
+| `/api/config/shell` | GET | the sandbox's shell list |
+| `/api/experimental/config` | PATCH | writes the sandbox config |
+| `/api/plugin` | GET | sandbox plugin list |
+| `/api/plugin/check`, `/api/plugin/gui`, `/api/plugin/update` | POST/GET/POST | sandbox plugin checks/UI/updates |
 | `GET /` and assets | GET | the web page (outside `/api/`) |
 
 The helper is loopback-only; the bridge's password and CORS allowlist run before the proxy, and the
@@ -101,9 +108,12 @@ bridge's own `Authorization`/cookie headers are not forwarded. Path, query (incl
 | `/api/vcs*` | real git data, already native |
 | `/api/session*`, messages, prompt, permission, form, model, agent | the session/agent surface is ours; proxying would answer from opencode's own session store |
 | `/api/project*` | derived from this bridge's sessions |
-| `/api/config` | synthetic document carrying the ACP model; its `path` points at the sandbox config |
 | `/api/mcp` | native list from the sandbox `opencode.json` (status only) |
-| `/api/plugin*`, `/api/credential`, `/api/integration*` | currently empty / declared refusals; not proxied yet |
+| `/api/credential`, `/api/integration*` | currently empty / declared refusals; not proxied yet |
+
+Outside a sandbox (TUI/normal service) there is no `OPENCODE_ACP_CLIENT_HELPER_CONFIG`, so
+`/api/config`, `/api/config/shell` and the plugin routes stay native/empty — the TUI must not need a
+helper to start. Config/plugin proxying is a **sandbox-only** rule.
 
 ## 6. What is isolated — and what is not
 

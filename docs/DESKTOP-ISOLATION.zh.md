@@ -67,7 +67,9 @@ sandbox 里的修改也不影响 TUI 或原版 desktop。
 | bridge ⇄ helper | 代理目标；桥自己的 `/api/config`、`/api/mcp` 也读 `<root>/config` | service state 与 helper state |
 
 `OPENCODE_ACP_CLIENT_HELPER_CONFIG` 让 helper 和 desktop 的 local service 对 config 达成一致；
-桥的 `opencodeConfigBase()` 也用它，否则 sandbox 里的 `/api/mcp` 会读用户真实配置。
+桥的 `opencodeConfigBase()` 也用它，否则 sandbox 里的 `/api/mcp` 会读用户真实配置。同一个 env
+也开启 config/plugin 代理：sandbox 的设置/插件面板读写 sandbox config，而不是桥的合成答案
+（model 字段仍是 ACP catalog 的，不是 opencode 的）。
 
 ## 4. 桥代理给 helper 的请求
 
@@ -82,6 +84,11 @@ sandbox 里的修改也不影响 TUI 或原版 desktop。
 | `/api/pty/{id}/connect-token` | POST | 单次票据 |
 | `/api/pty/{id}/connect` | **WebSocket upgrade** | 终端双向数据 |
 | `/api/experimental/persistent-pty*` | 全部 | create/read/update/delete、snapshot、connect-token、connect、handoff、shutdown |
+| `/api/config` | GET | sandbox config document；`info.model` 换成 ACP catalog 的（没有则不写） |
+| `/api/config/shell` | GET | sandbox 的 shell 列表 |
+| `/api/experimental/config` | PATCH | 写 sandbox config |
+| `/api/plugin` | GET | sandbox 插件列表 |
+| `/api/plugin/check`、`/api/plugin/gui`、`/api/plugin/update` | POST/GET/POST | sandbox 插件检查/UI/更新 |
 | `GET /` 与静态资源 | GET | web 页面（不在 `/api/` 下） |
 
 helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，桥自己的
@@ -96,9 +103,12 @@ helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，
 | `/api/vcs*` | 真实 git 数据，已是 native |
 | `/api/session*`、消息、prompt、permission、form、model、agent | 会话/agent 面是我们的；代理会答成 opencode 自己的会话状态 |
 | `/api/project*` | 由本桥的会话推导 |
-| `/api/config` | 带 ACP model 的合成 document；`path` 指向 sandbox config |
 | `/api/mcp` | 从 sandbox `opencode.json` native 读出的列表（仅状态） |
-| `/api/plugin*`、`/api/credential`、`/api/integration*` | 目前空/声明式拒绝，尚未代理 |
+| `/api/credential`、`/api/integration*` | 目前空/声明式拒绝，尚未代理 |
+
+不在 sandbox 时（TUI/正常 service）没有 `OPENCODE_ACP_CLIENT_HELPER_CONFIG`，`/api/config`、
+`/api/config/shell` 和插件路由保持 native/空——TUI 启动不能依赖 helper。config/plugin 代理是
+**仅 sandbox** 的规则。
 
 ## 6. 隔离了什么、没隔离什么
 

@@ -755,6 +755,26 @@ export class BridgeServer {
       return;
     }
 
+    // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
+    // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`). Config and plugin management are therefore sandbox
+    // state, not agent state: proxy them to the same helper the desktop reads. Outside a sandbox
+    // (TUI/normal service) they stay native — the TUI must not need a helper to start.
+    if (this.isSandboxConfigRoute(path, method)) {
+      const helper = await this.webProxyBase();
+      if (helper) {
+        if (path === '/api/config' && method === 'GET') {
+          // Read + merge: the helper's config document carries the sandbox's theme/plugins/etc., but
+          // its `info.model` is an opencode model; the desktop would then send that model to OUR
+          // bridge. Keep everything else, replace/omit the model with the ACP catalog's.
+          if (await this.proxySandboxConfig(helper, res)) return;
+        } else {
+          await this.proxyLocal(req, res, helper);
+          return;
+        }
+      }
+      // No helper (or it failed): fall through to the native/empty answers below.
+    }
+
     const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
     const json = (data: unknown, status = 200): void => {
       if (process.env.OPENCODE_ACP_CLIENT_TRACE !== '0') this.log(`[http] -> ${status} ${method} ${path}`);
@@ -2155,6 +2175,59 @@ export class BridgeServer {
     '})',
     '',
   ].join('\n');
+
+  /** Config/plugin routes that belong to the sandbox when one is active. */
+  private isSandboxConfigRoute(path: string, method: string): boolean {
+    if (!process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']) return false;
+    return (
+      (path === '/api/config' && method === 'GET') ||
+      (path === '/api/config/shell' && method === 'GET') ||
+      (path === '/api/experimental/config' && method === 'PATCH') ||
+      (path === '/api/plugin' && method === 'GET') ||
+      (path === '/api/plugin/check' && method === 'POST') ||
+      (path === '/api/plugin/gui' && method === 'GET') ||
+      (path === '/api/plugin/update' && method === 'POST')
+    );
+  }
+
+  /**
+   * Proxy `GET /api/config`, keeping the sandbox document but replacing its model with ours.
+   *
+   * Returns false when the helper did not answer, so the caller falls back to the native document.
+   */
+  private async proxySandboxConfig(helper: string, res: http.ServerResponse): Promise<boolean> {
+    try {
+      const upstream = await fetch(new URL('/api/config', helper));
+      if (!upstream.ok) return false;
+      const data = (await upstream.json()) as unknown;
+      const models = this.modelCatalog().models.filter((model) => this.isRealModel(model));
+      const first = models[0];
+      const patched = Array.isArray(data)
+        ? data.map((entry) => {
+            if (!entry || typeof entry !== 'object') return entry;
+            const document = entry as { type?: unknown; info?: unknown };
+            if (document.type !== 'document' || !document.info || typeof document.info !== 'object') {
+              return entry;
+            }
+            const info = { ...(document.info as Record<string, unknown>) };
+            delete info['model'];
+            if (first) {
+              info['model'] = {
+                providerID: String(first['providerID']),
+                model: String(first['modelID'] ?? first['id']),
+              };
+            }
+            return { ...document, info };
+          })
+        : data;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(patched));
+      return true;
+    } catch (error) {
+      this.log(`[local-proxy] GET /api/config -> ${String(error)}`);
+      return false;
+    }
+  }
 
   /** Paths whose state is the MACHINE, not this bridge's sessions: safe to hand to opencode's server. */
   private static isLocalProxyRoute(path: string): boolean {
