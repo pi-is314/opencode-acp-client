@@ -9,7 +9,7 @@
 // contains only the adapter and the pin below.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 /** The one place the upstream version is pinned. Bump both fields together. */
@@ -21,7 +21,11 @@ const LOCK = {
 const root = dirname(dirname(new URL(import.meta.url).pathname));
 const version = LOCK.tag.replace(/^v/, '');
 const dest = join(root, '.upstream', `opencode-${version}`);
-const tarball = join(root, '.cache', 'upstream', `opencode-${LOCK.tag}.tar.gz`);
+const tarball = join(root, '.cache', 'upstream', `opencode-${version}.tar.gz`);
+// Accept the tag-named form too (`opencode-v2.5.0.tar.gz`), so a cache prepared either way is used
+// instead of hitting GitHub.
+const taggedTarball = join(root, '.cache', 'upstream', `opencode-${LOCK.tag}.tar.gz`);
+if (!existsSync(tarball) && existsSync(taggedTarball)) copyFileSync(taggedTarball, tarball);
 
 if (existsSync(join(dest, 'packages', 'cli', 'src', 'services', 'service-config.ts'))) {
   process.stderr.write(`  upstream ${LOCK.tag} already at ${dest}\n`);

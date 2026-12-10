@@ -50,7 +50,7 @@ def tracked_markdown() -> list[pathlib.Path]:
         ).stdout
         return [ROOT / line for line in out.splitlines() if line]
     except (FileNotFoundError, subprocess.CalledProcessError):
-        skip = {".git", "node_modules", ".artifacts", ".cache"}
+        skip = {".git", "node_modules", ".artifacts", ".cache", ".upstream"}
         return sorted(
             path
             for path in ROOT.rglob("*.md")
