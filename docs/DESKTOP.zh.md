@@ -1,6 +1,9 @@
 # 用 opencode desktop 驱动这个桥
 
 > [English](DESKTOP.md)
+> 用命令启动的沙箱 desktop（`oc-acp-client desktop`）的隔离 / 代理 / 共享会话契约，见
+> [DESKTOP-ISOLATION.zh.md](DESKTOP-ISOLATION.zh.md)。
+
 
 opencode desktop 说的是和 TUI 同一套 HTTP/SSE 接口，所以它可以连这个桥，而不是连 opencode 自己的
 服务端。**用 desktop 本身的一切 —— 加 server、加项目、打开会话、终端页签、`/agent`、模型选择器 ——

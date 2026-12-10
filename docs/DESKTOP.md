@@ -61,6 +61,8 @@ There is deliberately **no second icon**. The command is the sandbox's entry poi
 agent's bridge URL, which is added once under **Settings → Servers** and then stored in the sandbox
 profile, so later invocations of the same command reconnect to it.
 
+The full isolation/proxy/shared-session contract is [DESKTOP-ISOLATION.md](DESKTOP-ISOLATION.md).
+
 The sandbox uses upstream's `OPENCODE_DESKTOP_TEST_ROOT`: desktop's userData (tabs, project
 selection, its own local service) and all four XDG roots live under the profile (default
 `~/.opencode-acp-client/desktop`). The web-UI helper is given the **same config directory**
