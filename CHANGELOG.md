@@ -11,6 +11,10 @@ know what changed.
 
 ## Unreleased
 
+- **`oc-acp-client desktop`** launches upstream desktop in an isolated profile (upstream
+  `OPENCODE_DESKTOP_TEST_ROOT`), starts the agent's bridge, and points the web-UI helper at the
+  same config directory while keeping state/data separate. Experimental; see DESKTOP.md.
+
 - **A reachable bridge can be used from a browser page again.** The CORS **preflight** was answered
   `401` before the password check, so a page on another origin could never make an authenticated
   call — a browser does not send `Authorization` on `OPTIONS`. Measured with the desktop's

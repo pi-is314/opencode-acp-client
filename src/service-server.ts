@@ -695,6 +695,13 @@ export class Service {
       XDG_STATE_HOME: join(helperRoot, 'state'),
       XDG_DATA_HOME: join(helperRoot, 'data'),
       XDG_CACHE_HOME: join(helperRoot, 'cache'),
+      // ★ `oc-acp-client desktop` starts the service with this pointing at the sandbox profile's
+      // config directory, which is the SAME directory the isolated desktop reads. Config and
+      // plugins then mean one thing in both processes, while state/data/cache stay separate (two
+      // opencode servers sharing one SQLite database would fight over it).
+      ...(process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']
+        ? { XDG_CONFIG_HOME: process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] }
+        : {}),
     };
     for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
       mkdirSync(dir!, { recursive: true });

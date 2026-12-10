@@ -967,3 +967,19 @@ describe('the flags the bridge refuses', () => {
     expect(args.directory).toBe('/work');
   });
 });
+
+describe('the desktop launcher', () => {
+  it('parses the isolated root, --no-open and the agent separator', () => {
+    const parsed = parseArgs(['desktop', '--root', '/tmp/profile', '--no-open', '--', 'agent', '--flag']);
+    expect(parsed.bridgeCommand).toBe('desktop');
+    expect(parsed.desktopRoot).toBe('/tmp/profile');
+    expect(parsed.desktopNoOpen).toBe(true);
+    expect(parsed.agentCommand).toBe('agent');
+    expect(parsed.agentArgs).toEqual(['--flag']);
+  });
+
+  it('requires an agent and a root value', () => {
+    expect(() => parseArgs(['desktop'])).toThrow(/needs an agent/);
+    expect(() => parseArgs(['desktop', '--root'])).toThrow(/needs a directory/);
+  });
+});

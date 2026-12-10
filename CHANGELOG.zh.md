@@ -10,6 +10,10 @@
 
 ## 未发布
 
+- **`oc-acp-client desktop`**：用上游的 `OPENCODE_DESKTOP_TEST_ROOT` 在隔离 profile 中启动
+desktop，同时启动该 agent 的桥；web-UI helper 指向同一份 config，但 state/data 分开。实验性，见
+DESKTOP.md。
+
 - **可被外部访问的桥，浏览器页面又能用了。** CORS **预检**在密码检查之前被答成 `401`，于是另一个 origin
   上的页面永远发不出带认证的请求 —— 浏览器不会在 `OPTIONS` 上带 `Authorization`。实测：密码正确的桥 +
   desktop 的"添加服务器"对话框，预检拿到 `401` 且没有 CORS 头，浏览器拒绝随后的 `GET /api/info`，对话框

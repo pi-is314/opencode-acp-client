@@ -48,6 +48,34 @@ authorises still passes the password rule on its own credentials. Regression:
 
 ---
 
+## Launch desktop in an isolated profile (experimental)
+
+```bash
+oc-acp-client desktop [--root <dir>] [--no-open] -- <agent>
+```
+
+It starts a service for that agent and launches the installed upstream desktop in a profile of its
+own, then prints the bridge URL to add under **Settings → Servers**:
+
+```
+  profile: ~/.opencode-acp-client/desktop
+  server:  http://127.0.0.1:61739
+  manage:  OPENCODE_ACP_CLIENT_STATE=…/acp OPENCODE_ACP_CLIENT_HELPER_CONFIG=…/config oc-acp-client service status|stop
+```
+
+The isolation is upstream's own `OPENCODE_DESKTOP_TEST_ROOT`: it moves desktop's userData and all
+four XDG roots into the profile. Our web-UI helper is given the **same config directory**
+(`OPENCODE_ACP_CLIENT_HELPER_CONFIG`) but its own state/data under the service state, because two
+opencode servers must not share one SQLite database. So a config or plugin changed in the desktop
+profile is the same config the helper answers from, while the user's real desktop and opencode TUI
+are never touched. `--no-open` prepares everything and prints the launch line instead of spawning
+the app; `OPENCODE_DESKTOP_BIN` overrides the app path.
+
+Caveats: `OPENCODE_DESKTOP_TEST_ROOT` is an upstream test switch (pin the desktop version you
+support); a packaged desktop's own local service still uses its channel's port, so the command asks
+for channel `local` (49375) to avoid the usual `latest` (49374); the server has to be added once in
+the profile (it persists there afterwards).
+
 ## What the bridge answers for a desktop
 
 The TUI exercises a narrow part of the surface; the desktop decodes more of it, and the difference

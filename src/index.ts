@@ -146,7 +146,7 @@ interface ParsedArgs {
    * A bridge-owned subcommand (`ps`): no agent, no TUI, no opencode binary.
    * Handled in `main` before the agent preflight, like the native ones.
    */
-  bridgeCommand?: 'sessions' | 'upgrade' | 'service' | 'pair';
+  bridgeCommand?: 'sessions' | 'upgrade' | 'service' | 'pair' | 'desktop';
   /** `service start|stop|status`. */
   serviceAction?: 'start' | 'stop' | 'status' | 'restart';
   /** `--agent-name <name>`: the identity this daemon answers to. */
@@ -164,6 +164,10 @@ interface ParsedArgs {
   pairRemote?: boolean;
   /** `pair --url <base>`: build the links against this origin instead of the server's own. */
   pairUrl?: string;
+  /** `desktop --root <dir>`: the isolated profile root (userData + XDG dirs). */
+  desktopRoot?: string;
+  /** `desktop --no-open`: prepare the sandbox and print how to launch, without spawning the app. */
+  desktopNoOpen?: boolean;
   /** `serve --service`: be the BACKGROUND service instead of a foreground bridge (opencode's flag). */
   serviceMode: boolean;
   /** `serve --cors`: allowed origins; empty means `*` (the bridge's long-standing answer). */
@@ -492,12 +496,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let logPath: string | undefined;
   let session: string | undefined;
   let continueSession = false;
-  let bridgeCommand: 'sessions' | 'upgrade' | 'service' | 'pair' | undefined;
+  let bridgeCommand: 'sessions' | 'upgrade' | 'service' | 'pair' | 'desktop' | undefined;
   /** The next bare word after `service` is its subcommand. */
   /** `session` was typed, so its next word (`list`) belongs to it. */
   let sawSessionWord = false;
   /** `service start|stop|status`. */
   let serviceAction: 'start' | 'stop' | 'status' | 'restart' | undefined;
+  let desktopRoot: string | undefined;
+  let desktopNoOpen = false;
   let sessionsJson = false;
   /** 0 means "every row"; `--all`. */
   let sessionsLimit = DEFAULT_PAGE;
@@ -673,6 +679,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
           lastWasForwardedFlag = false;
           continue;
         }
+        // ★ OUR subcommand: launch upstream desktop in an isolated profile whose opencode
+        // configuration is shared with the helper this bridge proxies local panels to. The
+        // isolation switch is upstream's own (`OPENCODE_DESKTOP_TEST_ROOT`), not a guess at XDG.
+        if (arg === 'desktop') {
+          bridgeCommand = 'desktop';
+          lastWasForwardedFlag = false;
+          continue;
+        }
         // ★ `session list` — opencode's spelling, and the rule for everything here: what we
         // implement must look like what opencode implements. `sessions` and `ls` remain as
         // aliases so existing muscle memory and scripts keep working; the documented form is
@@ -809,6 +823,15 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       } catch (error) {
         throw new Error(`--url ${urlValue}: ${(error as Error).message}`);
       }
+      continue;
+    }
+    if (bridgeCommand === 'desktop' && (arg === '--root' || arg.startsWith('--root='))) {
+      desktopRoot = arg === '--root' ? String(argv[++index] ?? '') : arg.slice('--root='.length);
+      if (!desktopRoot) throw new Error('`desktop --root` needs a directory');
+      continue;
+    }
+    if (bridgeCommand === 'desktop' && arg === '--no-open') {
+      desktopNoOpen = true;
       continue;
     }
     if (bridgeCommand === 'pair' && (arg === '--yes' || arg === '-y')) {
@@ -1034,6 +1057,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   // accepted (and `service bogus` was even claimed as a directory), with the failure surfacing later
   // inside `runServiceCommand`; a parser that accepts a word it cannot honour is the same defect
   // class as `pair --remote`: the user reads success until something else breaks.
+  if (bridgeCommand === 'desktop' && !agentCommand) {
+    throw new Error(
+      '`desktop` needs an agent: `oc-acp-client desktop -- <agent>`\n' +
+        '  the desktop connects to that agent\'s bridge inside the isolated profile',
+    );
+  }
   if (bridgeCommand === 'service' && !serviceAction) {
     throw new Error('`service` needs an action: start, stop, restart, status');
   }
@@ -1044,6 +1073,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     nativeCommand,
     nativeSubcommand,
     bridgeCommand,
+    ...(desktopRoot !== undefined ? { desktopRoot } : {}),
+    ...(desktopNoOpen ? { desktopNoOpen } : {}),
     sessionsJson,
     sessionsLimit,
     sessionsOffset,
@@ -1284,7 +1315,7 @@ export function printHelp(): void {
       '  oc-acp-client -s <session> | -c [flags]',
       // ★ No `ps`: it existed in v0.1–v0.3 and is refused by name now. Help must not advertise a
       //   command that answers with an error — the subcommand list below is the authority.
-      '  oc-acp-client session | upgrade | --help | --version',
+      '  oc-acp-client session | desktop | upgrade | --help | --version',
       '',
       H('FLAGS'),
       ...helpRows(paint, [
@@ -1324,6 +1355,7 @@ export function printHelp(): void {
         ['service <a>', 'start | restart | stop | status the background server'],
         ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
         ['pair', 'Print the service password and a tokenised link for each running agent'],
+        ['desktop [--root <dir>] [--no-open]', 'Launch upstream desktop in an isolated profile (needs -- <agent>)'],
         ['upgrade, update', 'Move this package to a newer version'],
       ]),
       '',
@@ -2046,6 +2078,104 @@ async function runUpgradeCommand(args: ParsedArgs): Promise<void> {
  * ★ `status` is the one that earns its keep: with several agents it is the only place a person can
  * see WHICH agents are being served and on what port, without reading `ps` output.
  */
+/** Find upstream desktop: an explicit override, the platform's app, then PATH. */
+export function resolveDesktopBinary(): string | undefined {
+  const override = process.env['OPENCODE_DESKTOP_BIN']?.trim();
+  if (override) return override;
+  const candidates: string[] = [];
+  if (process.platform === 'darwin') {
+    candidates.push('/Applications/OpenCode.app/Contents/MacOS/OpenCode');
+    candidates.push(join(homedir(), 'Applications/OpenCode.app/Contents/MacOS/OpenCode'));
+  } else if (process.platform === 'win32') {
+    const local = process.env['LOCALAPPDATA'];
+    if (local) {
+      candidates.push(join(local, 'Programs', 'opencode', 'opencode-desktop.exe'));
+      candidates.push(join(local, 'Programs', 'OpenCode', 'OpenCode.exe'));
+    }
+  }
+  for (const candidate of candidates) if (existsSync(candidate)) return candidate;
+  return findExecutable(process.platform === 'win32' ? 'opencode-desktop.exe' : 'opencode-desktop');
+}
+
+/**
+ * `oc-acp-client desktop [--root <dir>] [--no-open] -- <agent>`
+ *
+ * Launches upstream desktop in an ISOLATED profile and starts a service whose only job is the
+ * bridge the desktop talks to. The isolation switch is upstream's own
+ * `OPENCODE_DESKTOP_TEST_ROOT`: it moves desktop's userData (tabs, project selection, its own
+ * local service's state) and sets all four XDG roots inside the profile. Our helper gets the SAME
+ * config directory (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`), so config/plugin panels mean one thing
+ * in both processes, while the helper's state/data stay under the service state — two opencode
+ * servers must not share one SQLite database.
+ *
+ * This is a sandbox profile by design: nothing here reads or writes the user's real desktop or
+ * opencode TUI configuration.
+ */
+async function runDesktopCommand(args: ParsedArgs): Promise<void> {
+  const root = args.desktopRoot ?? join(serviceDir(), 'desktop');
+  const acpState = join(root, 'acp');
+  const config = join(root, 'config');
+  for (const dir of [root, acpState, config, join(root, 'state'), join(root, 'data'), join(root, 'cache'), join(root, 'desktop')]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const binary = resolveDesktopBinary();
+  if (!binary) {
+    throw new Error(
+      'no opencode desktop was found.\n' +
+        '  Point `OPENCODE_DESKTOP_BIN` at the app binary (for example\n' +
+        '  `/Applications/OpenCode.app/Contents/MacOS/OpenCode`).',
+    );
+  }
+
+  // ★ Set the isolation BEFORE anything imports the state helpers: `ensureService` reads the
+  // service configuration/password from this env, and the spawned service (and its helper) inherit
+  // it. The desktop is a separate process and gets the test root below.
+  process.env['OPENCODE_ACP_CLIENT_STATE'] = acpState;
+  process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] = config;
+
+  const { ensureService } = await import('./service-server.js');
+  const { requestAgent } = await import('./service.js');
+  const record = await ensureService({
+    version: PACKAGE_VERSION,
+    onLog: (line) => process.stderr.write(`  ${line.replace('[service] ', '')}\n`),
+    ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
+  });
+  const endpoint = await requestAgent(record, {
+    command: args.agentCommand!,
+    args: args.agentArgs ?? [],
+    directory: args.directory,
+  });
+  const server = `http://${endpoint.host}:${endpoint.port}`;
+
+  process.stdout.write(`  profile: ${root}\n  server:  ${server}\n`);
+  process.stderr.write('  add this server in desktop: Settings → Servers → Add server\n');
+  process.stderr.write(
+    `  manage:  OPENCODE_ACP_CLIENT_STATE=${acpState} OPENCODE_ACP_CLIENT_HELPER_CONFIG=${config} ` +
+      'oc-acp-client service status|stop\n',
+  );
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    OPENCODE_DESKTOP_TEST_ROOT: root,
+    // The user's real desktop is almost certainly on `latest` (49374); the sandbox takes `local`
+    // (49375), and an unpackaged build can randomise it. Setting the isolated flag is harmless in a
+    // packaged build (upstream only honours it when !app.isPackaged).
+    OPENCODE_DESKTOP_SERVER_CHANNEL: 'local',
+    OPENCODE_DESKTOP_ISOLATED_SERVER: '1',
+    // A sandbox must not register itself as the system's `opencode://` handler.
+    OPENCODE_DESKTOP_DISABLE_PROTOCOL_REGISTRATION: '1',
+  };
+  if (args.desktopNoOpen) {
+    process.stdout.write(
+      `  launch:  OPENCODE_DESKTOP_TEST_ROOT=${root} OPENCODE_DESKTOP_SERVER_CHANNEL=local ${binary}\n`,
+    );
+    return;
+  }
+  const child = spawn(binary, [], { detached: true, stdio: 'ignore', env });
+  child.unref();
+  process.stderr.write('  desktop launched in the isolated profile\n');
+}
+
 async function runServiceCommand(args: ParsedArgs): Promise<void> {
   const { findService } = await import('./service.js');
   const { ensureService, stopService } = await import('./service-server.js');
@@ -3068,6 +3198,10 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   }
   if (args.bridgeCommand === 'sessions') {
     runSessionsCommand(args);
+    return;
+  }
+  if (args.bridgeCommand === 'desktop') {
+    await runDesktopCommand(args);
     return;
   }
   if (args.bridgeCommand === 'service') {
