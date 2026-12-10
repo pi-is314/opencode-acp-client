@@ -1221,7 +1221,14 @@ export class AcpTranslator {
     // The tool NAME is fixed at first sighting ("shell", "websearch"): the TUI picks
     // the row component by it. A later title is the tool's argument ("echo hello"),
     // so letting it overwrite the name turned a shell card into an unknown tool.
-    const knownName = this.toolNames.get(callId);
+    //
+    // ★ `"tool"` is NOT a name — it is the inference's fallback for a frame that carried nothing
+    // identifying. Measured on the owner's metabase session: 20 background `job_output` results
+    // arrived (docker/uberjar logs) whose first frame had no `name`, no `title` and no `rawInput`;
+    // the fallback was frozen, so every one of them stayed a generic `✓ tool` card even though a
+    // later frame had the title. A fallback must stay upgradable; a real name must not.
+    const storedName = this.toolNames.get(callId);
+    const knownName = storedName === 'tool' ? undefined : storedName;
     // ACP's `name` is "the optional programmatic name of the invoked tool"
     // (`read_file`); `title` is prose ("Reading configuration file") and `kind` is the
     // category. The client picks the row component from this, so a bridge that sends

@@ -9,6 +9,14 @@ know what changed.
 ---
 ---
 
+## Unreleased
+
+- **A tool whose first frame carried no name is no longer stuck as `tool`.** The name was frozen at
+  first sighting (so a later title cannot rename a shell card); the fallback `"tool"` was frozen too,
+  which left 20 background `job_output` calls in one long metabase session drawn as generic
+  `✓ tool` rows even though their titles arrived later. The fallback now re-infers on later frames;
+  a real name stays fixed.
+
 ## v0.4.0-alpha.0 — 2026-12-09
 
 > **First published alpha of the resident bridge.** The change is large — one resident service, one

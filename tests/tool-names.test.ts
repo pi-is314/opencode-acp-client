@@ -1,5 +1,90 @@
 import { describe, expect, it } from 'vitest';
-import { inferToolName } from '../src/translate/events.js';
+
+import type { BridgeEvent, Location } from '../src/contract.js';
+import { BridgeState } from '../src/state.js';
+import { AcpTranslator, inferToolName } from '../src/translate/events.js';
+
+const LOCATION: Location = {
+  directory: '/tmp/work',
+  project: { id: 'p', directory: '/tmp/work', canonical: '/tmp/work' },
+};
+
+function harness() {
+  const state = new BridgeState();
+  const events: BridgeEvent[] = [];
+  const sink = {
+    emit(event: Omit<BridgeEvent, 'id'>) {
+      const framed = { ...event, id: `e${events.length}` } as BridgeEvent;
+      events.push(framed);
+      return framed;
+    },
+  };
+  const translator = new AcpTranslator(state, sink, LOCATION, () => {});
+  const record = state.createSession(LOCATION);
+  return { state, events, translator, record };
+}
+
+/** The name the row will render (the part's `tool`, which the projection sends as `name`). */
+function toolName(state: BridgeState, record: ReturnType<BridgeState['createSession']>, messageId: string) {
+  return state
+    .partsOf(record, messageId)
+    .filter((part) => part.type === 'tool')
+    .map((part) => part.tool);
+}
+
+/**
+ * A frame that carries nothing identifying gets the fallback `"tool"`. It must NOT be frozen: a
+ * later frame may still name the tool. Measured on the owner's metabase session — 20 background
+ * `job_output` results (docker/uberjar logs) arrived first with no `name`/`title`/`rawInput`, so the
+ * TUI drew them all as generic `✓ tool` rows even though the titles were available afterwards.
+ */
+describe('the tool-name fallback is upgradable', () => {
+  it('upgrades "tool" when a later frame names the call', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'tool_call', toolCallId: 'job-1', status: 'completed' });
+    expect(toolName(state, record, messageId)).toEqual(['tool']);
+
+    translator.apply(record, { sessionUpdate: 'tool_call_update', toolCallId: 'job-1', title: 'job_output' });
+    expect(toolName(state, record, messageId)).toEqual(['job_output']);
+  });
+
+  it('upgrades "tool" from a later frame\'s input shape', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'tool_call', toolCallId: 'call-2', status: 'completed' });
+    expect(toolName(state, record, messageId)).toEqual(['tool']);
+
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-2',
+      rawInput: { command: 'ls -la' },
+    });
+    // A `command` shape is a shell — the client's canonical name for it.
+    expect(toolName(state, record, messageId)).toEqual(['shell']);
+  });
+
+  it('still refuses to rename an identified tool from a later title', () => {
+    const { state, translator, record } = harness();
+    const messageId = translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-3',
+      title: 'bash',
+      kind: 'other',
+      rawInput: { command: 'ls' },
+    });
+    expect(toolName(state, record, messageId)).toEqual(['bash']);
+
+    // The shell's argument is prose; it must never become the row's name.
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-3',
+      title: 'ls -la /some/long/path',
+    });
+    expect(toolName(state, record, messageId)).toEqual(['bash']);
+  });
+});
 
 /**
  * What each agent in the matrix actually sends for a tool call, pasted from a live `session/prompt`
