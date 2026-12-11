@@ -742,7 +742,14 @@ export class BridgeServer {
     // deliberately NOT proxied — it would answer from opencode's own state instead of ours.
     if (BridgeServer.isLocalProxyRoute(path)) {
       const helper = await this.webProxyBase();
-      if (!helper) {
+      if (helper) {
+        await this.proxyLocal(req, res, helper);
+        return;
+      }
+      // ★ fs read/list/find have native implementations (the TUI's file picker used them before the
+      // helper existed, and `serve`/`--standalone` have no helper). When the helper is unavailable,
+      // fall through to those; pty/write/watch have no native answer, so they still say 503.
+      if (!path.startsWith('/api/fs/')) {
         res.writeHead(503, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -751,8 +758,6 @@ export class BridgeServer {
         );
         return;
       }
-      await this.proxyLocal(req, res, helper);
-      return;
     }
 
     // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
@@ -2207,7 +2212,13 @@ export class BridgeServer {
    */
   private async proxySandboxConfig(helper: string, res: http.ServerResponse): Promise<boolean> {
     try {
-      const upstream = await fetch(new URL('/api/config', helper));
+      const target = new URL('/api/config', helper);
+      const authorization = BridgeServer.helperAuthorization(target);
+      target.username = '';
+      target.password = '';
+      const upstream = await fetch(target, {
+        ...(authorization ? { headers: { authorization } } : {}),
+      });
       if (!upstream.ok) return false;
       const data = (await upstream.json()) as unknown;
       const models = this.modelCatalog().models.filter((model) => this.isRealModel(model));
@@ -2246,6 +2257,7 @@ export class BridgeServer {
     // would replace a working, session-aware implementation with opencode's — the regression the
     // unit tests caught immediately.
     return (
+      /^\/api\/fs\/(?:read\/|list$|find$)/.test(path) ||
       /^\/api\/experimental\/fs\/(write|watch)$/.test(path) ||
       /^\/api\/(?:pty|experimental\/persistent-pty)(?:\/[^/]+(?:\/(?:connect|connect-token|snapshot))?|\/(?:handoff|shutdown))?$/.test(
         path,
@@ -2266,6 +2278,14 @@ export class BridgeServer {
     return this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
   }
 
+  /** Basic auth for a helper URL that carries credentials (`http://opencode:…@host:port`). */
+  private static helperAuthorization(target: URL): string | undefined {
+    if (!target.username) return undefined;
+    const user = decodeURIComponent(target.username);
+    const password = decodeURIComponent(target.password);
+    return `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`;
+  }
+
   /**
    * Reverse-proxy one local-machine request to the helper, streaming both ways.
    *
@@ -2280,6 +2300,9 @@ export class BridgeServer {
   ): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
     const target = new URL(req.url ?? '/', helper);
+    const authorization = BridgeServer.helperAuthorization(target);
+    target.username = '';
+    target.password = '';
     const headers = new Headers();
     const drop = new Set([
       'host',
@@ -2297,6 +2320,7 @@ export class BridgeServer {
       if (Array.isArray(value)) for (const one of value) headers.append(name, one);
       else headers.set(name, value);
     }
+    if (authorization) headers.set('authorization', authorization);
     let upstream: Response;
     try {
       upstream = await fetch(target, {
@@ -2352,12 +2376,16 @@ export class BridgeServer {
       return;
     }
     const target = new URL(req.url ?? '/', helper);
+    const authorization = BridgeServer.helperAuthorization(target);
+    target.username = '';
+    target.password = '';
     const headers: http.OutgoingHttpHeaders = {};
     for (const [name, value] of Object.entries(req.headers)) {
       if (value === undefined) continue;
       if (['host', 'authorization', 'cookie', 'content-length'].includes(name)) continue;
       headers[name] = value;
     }
+    if (authorization) headers['authorization'] = authorization;
     const upstream = http.request({
       hostname: target.hostname,
       port: target.port,
@@ -2456,7 +2484,18 @@ export class BridgeServer {
         return;
       }
     }
-    const status = await forwardStatic(req, res, { base: proxy });
+    // Credentials in the helper URL are for `/api/*`; the page's static bytes are public, and a
+    // URL with userinfo would make `fetch` reject the request.
+    let staticBase = proxy;
+    try {
+      const stripped = new URL(proxy);
+      stripped.username = '';
+      stripped.password = '';
+      staticBase = stripped.toString().replace(/\/$/, '');
+    } catch {
+      /* leave it as given */
+    }
+    const status = await forwardStatic(req, res, { base: staticBase });
     // One line per asset is noise; the page itself and anything that failed is worth seeing.
     if (isPage || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
   }

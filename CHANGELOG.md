@@ -15,6 +15,10 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **File read/list/find now use the helper's implementation.** The service starts the helper eagerly
+  (in parallel with the TUI/agent, ~150 MB extra) and proxies `fs/read`, `fs/list` and `fs/find` to
+  it, so TUI/desktop/web share one reference filesystem implementation. `serve`/`--standalone`, or a
+  helper that fails to start, fall back to the native routes.
 - **Sandbox config/plugin management is proxied to the helper.** With
   `OPENCODE_ACP_CLIENT_HELPER_CONFIG` set (the desktop sandbox), `GET /api/config` returns the
   sandbox document with the ACP model (not opencode's), `PATCH /api/experimental/config` writes it,

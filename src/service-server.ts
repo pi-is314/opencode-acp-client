@@ -2,7 +2,7 @@ import * as http from 'node:http';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { BridgeServer } from './server.js';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -82,6 +82,8 @@ export interface ServiceOptions {
   readonly webPassword?: string;
   /** The opencode binary to borrow the web UI's static files from, when one is asked for. */
   readonly opencodeBinary?: string;
+  /** Start the helper as soon as the service listens (TUI/desktop fs is proxied to it). */
+  readonly warmHelper?: boolean;
   readonly onLog?: (line: string) => void;
 }
 
@@ -232,12 +234,13 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
     );
   }
   const port = await freePort();
+  const password = randomBytes(32).toString('base64url');
   const child = spawnHelper(binary, [
     'serve',
     '--hostname', '127.0.0.1',
     '--port', String(port),
     '--cors', 'oc-acp-client-helper://standalone',
-  ]);
+  ], { ...process.env, OPENCODE_PASSWORD: password });
   // ★ A missing or unrunnable binary emits `error` on the child, and an unhandled `error` event on a
   // ChildProcess is a throw — measured with `OPENCODE_BIN=/nonexistent/opencode`: the whole `serve`
   // died on `spawn … ENOENT`, taking `/api/*` with it, because the failure surfaced as an exception
@@ -264,7 +267,7 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
     });
     try {
       const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
-      if (response.ok) return `http://127.0.0.1:${port}`;
+      if (response.ok) return `http://opencode:${encodeURIComponent(password)}@127.0.0.1:${port}`;
     } catch {
       /* not up yet */
     }
@@ -295,6 +298,10 @@ export class Service {
   readonly #agents = new Map<string, ManagedAgent>();
   #server: http.Server | undefined;
   #helper: { child: ChildProcess; port: number } | undefined;
+  /** An in-flight helper start, so an eager start and the first request cannot spawn two. */
+  #helperStart: Promise<{ host: string; port: number }> | undefined;
+  /** One password for the helper's own HTTP API; bridges read it from `<state>/helper-secret`. */
+  #helperPassword = randomBytes(32).toString('base64url');
   #shuttingDown = false;
   #guardsInstalled = false;
   #agentForUncaught: string | undefined;
@@ -344,6 +351,15 @@ export class Service {
     };
     registerService(this.#record);
     this.log(`[service] listening on http://${this.options.host}:${port}`);
+    // ★ Start the helper NOW, in parallel with the TUI/agent, because file read/list/find are
+    // proxied to it: waiting for the first file picker would show a cold-start pause, and the
+    // user explicitly chose one extra local process for a single, reference fs implementation.
+    // Failure is logged, not fatal: the bridges fall back to their native fs routes.
+    if (this.options.warmHelper) {
+      void this.#ensureHelper().catch((error) => {
+        this.log(`[service] web-UI helper unavailable: ${String(error)}`);
+      });
+    }
     // ★ Restore the agents this machine had. The endpoint files survive a shutdown (they are a
     // desired-state record, not a liveness claim), so a `service restart` — ours or the automatic one
     // a version change triggers through upstream's `Service.ensure` — brings every bridge back on the
@@ -638,7 +654,17 @@ export class Service {
       //   helper itself) was fine, so only service users lost the web UI entirely.
       webProxyResolver: async (): Promise<string | undefined> => {
         const helper = await this.#ensureHelper();
-        return `http://${helper.host}:${helper.port}`;
+        // The helper requires Basic auth for `/api/*`; the password lives in a 0600 file so it is
+        // not exposed on the unauthenticated service-control endpoint.
+        let secret = '';
+        try {
+          secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
+        } catch {
+          /* helper not ready; proxy will fall back/retry */
+        }
+        return secret
+          ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
+          : `http://${helper.host}:${helper.port}`;
       },
       ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
       ...(this.options.cors && this.options.cors.length > 0 ? { corsOrigins: this.options.cors } : {}),
@@ -712,15 +738,30 @@ export class Service {
   #forgetHelperRecord(): void {
     try {
       rmSync(join(serviceDir(), 'helper.json'), { force: true });
+      rmSync(join(serviceDir(), 'helper-secret'), { force: true });
     } catch {
       /* nothing to forget */
     }
   }
 
   async #ensureHelper(): Promise<{ host: string; port: number }> {
+    // ★ Wait for an in-flight start BEFORE the `#helper` fast path: `#startHelper` publishes the
+    // child/port as soon as it spawns, before the helper answers. A concurrent call (the first file
+    // request racing the eager start) then saw a "live" pid and returned an address that refused
+    // connections — measured as `[local-proxy] fetch failed` right after the service started.
+    if (this.#helperStart) return await this.#helperStart;
     if (this.#helper && isAlive(this.#helper.child.pid ?? 0)) {
       return { host: this.options.host, port: this.#helper.port };
     }
+    this.#helperStart = this.#startHelper();
+    try {
+      return await this.#helperStart;
+    } finally {
+      this.#helperStart = undefined;
+    }
+  }
+
+  async #startHelper(): Promise<{ host: string; port: number }> {
     // ★ Resolve it here rather than requiring a flag: the service already lives in the same
     //   install, and `resolveOpenCodeBinary` is the single place that answers "which opencode is
     //   this". A user who starts the service by hand must not get a web UI that cannot find the
@@ -764,6 +805,9 @@ export class Service {
       ...(process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']
         ? { XDG_CONFIG_HOME: process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] }
         : {}),
+      // The helper requires Basic auth on its `/api/*` even on loopback. Bridges proxy file/MCP
+      // routes to it, so give it a known password and keep it in a 0600 file beside the state.
+      OPENCODE_PASSWORD: this.#helperPassword,
     };
     for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
       mkdirSync(dir!, { recursive: true });
@@ -786,6 +830,12 @@ export class Service {
     // plain `opencode serve` indistinguishable from their own). Same directory and lifetime as the
     // agent endpoint records.
     this.#writeHelperRecord({ host: this.options.host, port, pid: child.pid ?? 0, binary });
+    try {
+      mkdirSync(serviceDir(), { recursive: true });
+      writeFileSync(join(serviceDir(), 'helper-secret'), `${this.#helperPassword}\n`, { mode: 0o600 });
+    } catch (error) {
+      this.log(`[service] could not write the helper secret: ${String(error)}`);
+    }
     child.on('exit', () => {
       this.#helper = undefined;
       this.#forgetHelperRecord();

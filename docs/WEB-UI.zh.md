@@ -77,10 +77,10 @@ bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了�
 - **`--web-proxy` 仍然可读**，但只作为内部参数：service 用它告诉每个 bridge 页面从哪来。**help 里不再
   出现**，用户也不需要知道。
 
-★ **helper 不需要密码，也不会得到密码。** 它只听 loopback，只有本机能连；浏览器永远不直接和它说话。面向
-网络的是桥的端口，而它有自己的一套认证（见下）。
-
----
+★ **helper 需要一个只用于它自己 API 的密码。** 它只监听 loopback，但 `/api/*` 按上游规则要求
+Basic auth。service 为每个 helper 生成一个密码，通过 `OPENCODE_PASSWORD` 传入，并记录在 `0600` 的
+`<state>/helper-secret`；桥只在代理本地白名单（文件写/watch、PTY、config/plugin、MCP、reference、
+websearch）时读取它。页面静态字节仍然公开，浏览器从不直连 helper。对外的是桥自己的端口，认证也在桥上。
 
 ## 3.5 从别的机器访问
 
@@ -140,14 +140,15 @@ TUI 和 desktop **不带凭证** —— 它们走 loopback，而且是那么验�
 ### 4.4 页面自己的路由 vs 我们的
 
 对未知路径，helper 回 SPA 回退（`200 text/html`）。而桥对未知 `/api/*` 一直是回一个形状正确的空信封
-（TUI 期待的 200/204），这条规则不变：**`/api/*` 永远是我们的。** 在 `/api/*` 之外，SPA 回退是对的，
+（TUI 期待的 200/204），这条规则不变：**`/api/*` 的会话/agent 路由永远是我们的。** 只有机器本地白名单（文件写/watch、PTY、
+config/plugin、MCP、reference、websearch）会代理到 helper，它们都不是会话状态。在 `/api/*` 之外，SPA 回退是对的，
 直接透传；桥不认领那些路径。
 
 ### 4.5 流式
 
 页面会开一条事件流。它必须是**我们** origin 上的 `/api/event` —— 桥自己的 SSE，已经实现，也正是 TUI 和
-desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由永远到不了，这也是 helper 不需要密码的原因：
-它只发文件，别的什么都不问它。
+desktop 订阅的那一条。没什么要代理的。helper 自己的 SSE 路由永远到不了；helper 的 `/api/*` 需要 Basic auth，但那只用于
+桥代理的本地白名单，SSE 不走它。
 
 ★ 依赖它之前已实测：bundle 的 `EventSource` 和 `fetch` 打的是同一个 origin（`location.origin`），没有
 第二条隐藏连接需要重定向。
