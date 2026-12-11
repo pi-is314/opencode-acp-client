@@ -13,6 +13,8 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
+  `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
 - **文件 read/list/find 只走 helper。** native 实现和回退都删除了：`serve`/`--standalone` 按需启动
   本地 helper，service 用它自己的；helper 不可用时桥返回 503 并说明原因，不再切换实现。规范探针
   列表去掉两个由桥自己实现的 fs/read 探针（现在 57 个）。

@@ -230,7 +230,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   ⟹ Lesson: **skips hide bugs, and they look like "environment problems"**.
 - **Route shapes have unit tests too** (`tests/routes.test.ts`): `ServerInfo`'s required fields, the `location` envelope being only `{directory}`,
   a session's `active` keys and values, typed messages, the two health-probe spellings — exactly the places the real TUI once caught.
-  The exhaustive **per-schema** check lives in `scripts/check-openapi.py` (57 probes, needs python3+jsonschema+network) and is run by `pnpm verify`.
+  The exhaustive **per-schema** check lives in `scripts/check-openapi.py` (61 probes, needs python3+jsonschema+network) and is run by `pnpm verify`.
 - ⚠️ In `scripts/e2e-smoke.sh`, `[ -f dist/index.js ] || tsc …`: **if `dist` already exists it is not rebuilt**,
   and `dist/` may still hold stale artefacts from source files that have since been deleted → **run `pnpm build` before the e2e**
   (`pnpm e2e` does not do this).
@@ -286,7 +286,7 @@ pnpm e2e:dsh-acp # = bash scripts/e2e-dsh-acp.sh  ★ full acceptance against a 
   a permission. (A `v0.4.0` tag was once created and had to be deleted for exactly this reason.)
 - **If you changed the shape of the HTTP surface, run the spec conformance check**: `pnpm verify` runs it; to run it on its own use
   `python3 scripts/check-openapi.py --spec .cache/openapi.json`. Its `ALLOWED` table is the register of "we deliberately differ",
-  and every entry states why. Current baseline: **36 pass / 21 notes, each informed / 0 fail** (57 probes).
+  and every entry states why. Current baseline: **37 pass / 24 notes, each informed / 0 fail** (61 probes).
   Explicitly registered examples: the `location` envelope is only `{directory}`, `parts` coexists with the typed message fields,
   both the `/api/form` and `/api/form/request` spellings are served, and both `/api/health` and `/api/info` are served (the client's health-probe endpoint moved).
 - **Do not let a unit test depend on a real opencode v2 install**: the version-gate path just needs `OPENCODE_BIN=<path>` pointing at a fake binary

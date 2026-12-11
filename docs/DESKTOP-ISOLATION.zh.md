@@ -109,7 +109,6 @@ helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，
 | 路由 | 为什么不代理 |
 |---|---|
 | `/api/shell*` | TUI 的 `!command` |
-| `/api/vcs*` | 真实 git 数据，已是 native |
 | `/api/session*`、消息、prompt、permission、form、model、agent | 会话/agent 面是我们的；代理会答成 opencode 自己的会话状态 |
 | `/api/project*` | 由本桥的会话推导 |
 | `/api/credential`、`/api/integration*` | 空/声明式拒绝；它们是 opencode provider 的认证，不驱动 ACP 模型 |

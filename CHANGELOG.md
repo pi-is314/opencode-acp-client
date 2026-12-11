@@ -15,6 +15,9 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **VCS is proxied to the helper.** `/api/vcs*` (status/diff/branch/base/init) now
+  comes from the sandbox helper; `src/vcs.ts` and its tests are gone. TUI has no git panel, so this
+  is a desktop/web-only change.
 - **File read/list/find are helper-only.** The native implementations and the fallback are gone:
   `serve`/`--standalone` start a local helper on demand, the service uses its own, and if no helper
   is available the bridge answers 503 with the reason instead of switching implementations. The

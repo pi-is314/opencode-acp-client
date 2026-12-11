@@ -115,7 +115,6 @@ bridge's own `Authorization`/cookie headers are not forwarded. Path, query (incl
 | Route | Why not proxied |
 |---|---|
 | `/api/shell*` | the TUI's `!command` |
-| `/api/vcs*` | real git data, already native |
 | `/api/session*`, messages, prompt, permission, form, model, agent | the session/agent surface is ours; proxying would answer from opencode's own session store |
 | `/api/project*` | derived from this bridge's sessions |
 | `/api/credential`, `/api/integration*` | empty / declared refusals; these are opencode provider auth and do not drive the ACP models |

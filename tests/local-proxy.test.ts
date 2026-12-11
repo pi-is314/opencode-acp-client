@@ -53,6 +53,10 @@ async function helper(): Promise<string> {
       }, 30);
       return;
     }
+    if (url.pathname === '/api/vcs/status') {
+      reply({ location: { directory: '/work' }, data: [{ file: 'a.ts', status: 'modified' }], seen: req.url });
+      return;
+    }
     if (url.pathname === '/api/pty' || url.pathname === '/api/experimental/persistent-pty') {
       reply({ id: 'pty_1', title: 'shell', seen: req.url });
       return;
@@ -121,6 +125,15 @@ describe('local-machine routes proxy to the helper', () => {
     expect(await read.text()).toBe('sandbox-bytes');
     const found = await fetch(`${base}/api/fs/find?location%5Bdirectory%5D=%2Fwork&query=a`);
     expect(((await found.json()) as { seen: string }).seen).toContain('query=a');
+  });
+
+  it('proxies vcs to the helper', async () => {
+    const base = await bridge(await helper());
+    const response = await fetch(`${base}/api/vcs/status?location%5Bdirectory%5D=%2Fwork`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { data: unknown[]; seen: string };
+    expect(body.data).toHaveLength(1);
+    expect(body.seen).toContain('location%5Bdirectory%5D=%2Fwork');
   });
 
   it('forwards a non-JSON body byte for byte (a file write is not JSON)', async () => {

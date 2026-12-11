@@ -291,7 +291,7 @@ def main() -> int:
         for path in [
             "/api/info", "/api/health", "/api/location", "/api/agent", "/api/plugin", "/api/model",
             "/api/provider", "/api/config", "/api/mcp", "/api/mcp/resource", "/api/project",
-            "/api/project/current", "/api/vcs", "/api/worktree", "/api/session",
+            "/api/project/current", "/api/worktree", "/api/session",
             "/api/session/active", "/api/form", "/api/form/request", "/api/permission/request",
             # The /skills picker reads this; the schema is Skill.Info with
             # {id, name, description?, autoinvoke?, path, content} required fields.
@@ -309,13 +309,8 @@ def main() -> int:
         # The web/desktop file panel and the composer's file mentions read BYTES through this
         # route (`application/octet-stream`); a missing file answers the spec's JSON
         # `FileNotFoundError`. It is probed twice because both shapes are part of the contract.
-        # The git panel (web/desktop only; the TUI has no such surface). Whether this directory is a
-        # work tree decides the answer, and the gate runs from a `git archive` (no `.git`) while a
-        # developer's checkout is one — so BOTH statuses are accepted and validated against their own
-        # schema. `init` must refuse: this bridge does not create repositories in a user's directory.
-        for git_path in ["/api/vcs/status", "/api/vcs/diff", "/api/vcs/branch", "/api/vcs/base"]:
-            probe("GET", git_path, status_expect=(200, 404))
-        probe("POST", "/api/vcs/init", status_expect=(501,))
+        # `/api/vcs*` is served by the local opencode helper now, not by this bridge; the
+        # conformance harness starts no helper, so it is covered by the web/desktop e2e.
         # `/api/fs/*` is served by the local opencode helper now, not by this bridge; the
         # conformance harness starts no helper, so those routes are covered by the web/desktop e2e.
         if message_id:
