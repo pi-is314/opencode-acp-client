@@ -2394,6 +2394,9 @@ async function runServiceMode(args: ParsedArgs): Promise<void> {
         }
       : {}),
     webPassword: password,
+    // File read/list/find are proxied to the helper, so start it alongside the TUI rather than
+    // making the first file picker pay the cold start.
+    warmHelper: true,
     ...(args.opencodeBin ? { opencodeBinary: args.opencodeBin } : {}),
     onLog: (line) => process.stdout.write(`${line}\n`),
   });
@@ -3326,17 +3329,30 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
       ? {
           webProxyResolver: async (): Promise<string | undefined> => {
+            // ★ A named address from the caller (`--web-proxy`, internal/test) wins over a service
+            // that happens to be running. Asking the service first made `serve --web-proxy <own>`
+            // silently use the owner's helper instead — which broke the helper-auth on the proxied
+            // fs routes (measured: 401 UnauthorizedError from a helper the caller never named).
+            if (args.webProxy) return args.webProxy;
             const { findService, requestWebHelper } = await import('./service.js');
             const service = findService();
             if (service) {
               const helper = await requestWebHelper(service.record);
-              return `http://${helper.host}:${helper.port}`;
+              // The helper requires Basic auth for `/api/*`; the service keeps its password in a
+              // 0600 file rather than exposing it on the unauthenticated control endpoint.
+              let secret = '';
+              try {
+                secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
+              } catch {
+                /* helper not up yet; the URL without auth will be retried after start */
+              }
+              return secret
+                ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
+                : `http://${helper.host}:${helper.port}`;
             }
             // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
             // Its page still has to come from somewhere, and opencode is the only place it can:
             // start one here, borrow its bytes, and let this process's shutdown take it away.
-            // A named address from the caller (`--web-proxy`, internal) still wins.
-            if (args.webProxy) return args.webProxy;
             const { startLocalWebHelper } = await import('./service-server.js');
             return await startLocalWebHelper(args.opencodeBin);
           },

@@ -320,7 +320,7 @@ async function main() {
         ENTRY,
         'serve',
         '--port', String(bridgePort),
-        '--web-proxy', helperUrl,
+        '--web-proxy', `http://opencode:helper-pw-not-used@127.0.0.1:${helperPort}`,
         '--web-password', password,
         workDir,
         '--', process.execPath, FAKE_AGENT,

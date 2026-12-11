@@ -43,6 +43,12 @@ ACP agent (spawned by the service)
 The helper is a **second** opencode server. It is not the desktop's local service, and it is not the
 user's real `opencode serve`.
 
+The service starts the helper **eagerly** when it listens (in parallel with the TUI/agent), because
+file read/list/find are proxied to it. That is one extra local `opencode serve` (~150 MB measured)
+for the lifetime of the service; the owner chose that trade for a single reference implementation of
+the filesystem. If the helper cannot start, the bridges fall back to their native fs routes. Places
+without a helper (`serve`, `--standalone`) always use the native routes.
+
 ## 2. What is shared with the original desktop
 
 Only the **binary/version** and the OS user/machine. Nothing else:
@@ -81,6 +87,7 @@ Only routes that are machine-local and that the bridge does not implement itself
 
 | Route | Methods | Notes |
 |---|---|---|
+| `/api/fs/read/*`, `/api/fs/list`, `/api/fs/find` | GET | the reference opencode implementation (relative `path` resolved against the location). Native fallback when no helper is available |
 | `/api/experimental/fs/write` | POST | raw body forwarded byte for byte |
 | `/api/experimental/fs/watch` | POST/DELETE | SSE streamed |
 | `/api/pty` | GET/POST | list/create |
@@ -107,7 +114,6 @@ bridge's own `Authorization`/cookie headers are not forwarded. Path, query (incl
 
 | Route | Why not proxied |
 |---|---|
-| `/api/fs/read/*`, `/api/fs/list`, `/api/fs/find` | the TUI's file picker and @ autocomplete use them; they work in `serve`/`--standalone` without a helper; `fs/read` already returns exact bytes and is scoped to the location; `fs/list` resolves a relative `path` against `location[directory]` |
 | `/api/shell*` | the TUI's `!command` |
 | `/api/vcs*` | real git data, already native |
 | `/api/session*`, messages, prompt, permission, form, model, agent | the session/agent surface is ours; proxying would answer from opencode's own session store |

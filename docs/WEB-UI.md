@@ -63,7 +63,8 @@ browser ──GET /──────────▶ bridge ──plain GET─�
         ──GET /_assets/*─▶ bridge ──plain GET──────────▶ opencode serve
 ```
 
-- **`/api/*` is never proxied.** The page is the client; its API is the bridge's own — the same
+- **`/api/*` session/agent routes are never proxied.** The page is the client; its session API is the
+  bridge's own — the same
   routes the TUI and the desktop use. Proxying them would serve opencode's sessions, not the
   agent's, which is the whole point of this product inverted.
 - **Everything else is fetched from the helper**, with its body re-served from our origin. There is
@@ -104,9 +105,13 @@ to manage" was already its job, so:
 - **`--web-proxy` is still parsed**, but as an internal parameter the service uses to tell each
   bridge where the page comes from. **It no longer appears in the help**, and no user needs it.
 
-★ **The helper needs no password, and gets none.** It listens on loopback and is reachable only from
-this machine; the browser never talks to it. The bridge's own port is the one that faces the
-network, and it carries its own authentication (below).
+★ **The helper gets a password for its own API.** It listens on loopback, but its `/api/*` requires
+Basic auth (upstream's rule). The service generates one per helper, passes it as
+`OPENCODE_PASSWORD`, and records it in a `0600` file `<state>/helper-secret`; the bridges read that
+file only to proxy the local whitelist (file writes/watch, PTY, config/plugin, MCP, reference,
+websearch — see [DESKTOP-ISOLATION.md](DESKTOP-ISOLATION.md)). The page's static bytes stay public,
+and the browser never talks to the helper. The bridge's own port is the one that faces the network,
+and it carries its own authentication (below).
 
 ---
 
@@ -136,9 +141,11 @@ restart" and "reachable from the LAN" true at the same time.
 
 ### 4.1 Two servers, one origin
 
-The page is served by the bridge; its API calls land on the bridge. The helper's API is never
-reachable through the bridge's origin, so "which server answered `/api/session`" has exactly one
-answer. The only thing taken from the helper is static bytes.
+The page is served by the bridge; its API calls land on the bridge. Session/agent routes
+(`/api/session*`, model, permission, project, …) are always OURS, so "which server answered
+`/api/session`" has exactly one answer. A short, machine-local whitelist (fs writes/watch, PTY,
+config/plugin, MCP, reference, websearch) is proxied to the helper; none of it is session state. The
+full list and its sandbox rules are in [DESKTOP-ISOLATION.md](DESKTOP-ISOLATION.md).
 
 ### 4.2 Authentication
 

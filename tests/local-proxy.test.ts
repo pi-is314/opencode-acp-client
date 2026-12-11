@@ -26,6 +26,15 @@ async function helper(): Promise<string> {
       reply({ data: [{ name: 'a.txt' }], seen: req.url, method: req.method });
       return;
     }
+    if (url.pathname.startsWith('/api/fs/read/')) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end('sandbox-bytes');
+      return;
+    }
+    if (url.pathname === '/api/fs/find') {
+      reply({ data: [{ path: 'found.ts' }], seen: req.url });
+      return;
+    }
     if (url.pathname === '/api/experimental/fs/write') {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -98,13 +107,17 @@ describe('local-machine routes proxy to the helper', () => {
     expect(body.seen).toContain('path=src');
   });
 
-  it('keeps fs/list NATIVE even when a helper is configured (the TUI uses ours)', async () => {
+  it('proxies fs read/list/find when a helper is configured', async () => {
     const base = await bridge(await helper());
-    const response = await fetch(`${base}/api/fs/list?location%5Bdirectory%5D=%2Fwork`);
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as { data?: unknown[]; seen?: string };
-    expect(body.seen).toBeUndefined();
-    expect(Array.isArray(body.data)).toBe(true);
+    const list = await fetch(`${base}/api/fs/list?location%5Bdirectory%5D=%2Fwork&path=src`);
+    const listBody = (await list.json()) as { data: unknown[]; seen: string };
+    expect(listBody.data).toHaveLength(1);
+    expect(listBody.seen).toContain('path=src');
+    const read = await fetch(`${base}/api/fs/read/a.txt?location%5Bdirectory%5D=%2Fwork`);
+    expect(read.status).toBe(200);
+    expect(await read.text()).toBe('sandbox-bytes');
+    const found = await fetch(`${base}/api/fs/find?location%5Bdirectory%5D=%2Fwork&query=a`);
+    expect(((await found.json()) as { seen: string }).seen).toContain('query=a');
   });
 
   it('forwards a non-JSON body byte for byte (a file write is not JSON)', async () => {

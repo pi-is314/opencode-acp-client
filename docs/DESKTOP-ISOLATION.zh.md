@@ -41,6 +41,11 @@ ACP agent（service 启动）
 helper 是**第二个** opencode server；它既不是 desktop 自带的 local service，也不是用户真实的
 `opencode serve`。
 
+service 在 listen 时**主动预热** helper（与 TUI/agent 并行启动），因为文件 read/list/find 代理到它。
+代价是 service 生命周期内多一个本地 `opencode serve`（实测约 150MB）；owner 选择用这个换取单一参考
+实现。helper 起不来时，桥回退到 native fs 路由；没有 helper 的模式（`serve`、`--standalone`）始终用
+native。
+
 ## 2. 和原版 desktop 共享什么
 
 只有**二进制/版本**和 OS 用户/机器。其余都不共享：
@@ -77,6 +82,7 @@ sandbox 里的修改也不影响 TUI 或原版 desktop。
 
 | 路由 | 方法 | 说明 |
 |---|---|---|
+| `/api/fs/read/*`、`/api/fs/list`、`/api/fs/find` | GET | 使用 opencode 的参考实现（相对 `path` 按 location 解析）；没有 helper 时回退 native |
 | `/api/experimental/fs/write` | POST | 原始 body 逐字节转发 |
 | `/api/experimental/fs/watch` | POST/DELETE | SSE 流式 |
 | `/api/pty` | GET/POST | 列出/创建 |
@@ -102,7 +108,6 @@ helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，
 
 | 路由 | 为什么不代理 |
 |---|---|
-| `/api/fs/read/*`、`/api/fs/list`、`/api/fs/find` | TUI 的文件选择器和 @ 自动补全在用；`serve`/`--standalone` 没有 helper 也要能工作；`fs/read` 已按字节返回并限制在 location；`fs/list` 的相对 `path` 已按 `location[directory]` 解析 |
 | `/api/shell*` | TUI 的 `!command` |
 | `/api/vcs*` | 真实 git 数据，已是 native |
 | `/api/session*`、消息、prompt、permission、form、model、agent | 会话/agent 面是我们的；代理会答成 opencode 自己的会话状态 |
