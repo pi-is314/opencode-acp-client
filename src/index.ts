@@ -3312,7 +3312,12 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
   // fs routes (measured: 401 UnauthorizedError from a helper the caller never named).
   if (args.webProxy) return args.webProxy;
   const { findService, requestWebHelper } = await import('./service.js');
-  const service = findService();
+  // ★ A foreground `serve` / `--standalone` is ITS OWN server. Asking a background service for
+  // its helper made the helper belong to a different state/profile — measured in the `cd` TUI
+  // mode: the owner's long-running service answered fs/list with a stale-secret 401 and directory
+  // completion said "Could not search directories". Only a launcher that attaches to the service
+  // may ask it for the helper.
+  const service = args.serveCommand || args.standalone || args.noService ? undefined : findService();
   if (service) {
     const helper = await requestWebHelper(service.record);
     // The helper requires Basic auth for `/api/*`; the service keeps its password in a
@@ -3376,6 +3381,15 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     ? { host: new URL(attachedUrl).hostname, port: Number(new URL(attachedUrl).port) }
     : await server.listen();
   const url = attachedUrl ?? `http://${host}:${port}`;
+  // ★ A foreground `serve`/`--standalone` gets its local helper warm at startup, like the service
+  // does for its bridges. Otherwise the TUI's first directory completion can fire several
+  // requests while the 4-second helper cold start is still in flight; the client aborts all but a
+  // slow one and the `/cd` popup ends as "Could not search directories" (measured 3/3).
+  if (!attachedUrl && !args.serviceMode && (args.serveCommand || args.standalone || args.noService)) {
+    void resolveHelper().catch((error: unknown) => {
+      log(`[bridge] the local helper did not start: ${String(error)}`);
+    });
+  }
   // ★ A private bridge registers itself too, and removes the record when it goes.
   //
   // The registry is how anyone asks "who serves this agent" without parsing `ps` (see

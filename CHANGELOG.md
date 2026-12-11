@@ -15,6 +15,11 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **The local helper starts once and its responses are decoded once.** Concurrent first fs/list
+  requests share one helper start; a foreground `serve`/`--standalone` warms it at startup and
+  never borrows a background service's helper; the proxy drops the upstream `content-encoding`
+  after Node decoded the body. This fixes the TUI's `/cd` directory completion ("Could not search
+  directories") and the direct-client `incorrect header check` on gzip/br responses.
 - **File read/list/find are helper-only.** The native implementations and the fallback are gone:
   `serve`/`--standalone` start a local helper on demand, the service uses its own, and if no helper
   is available the bridge answers 503 with the reason instead of switching implementations. The

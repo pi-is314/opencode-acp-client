@@ -270,7 +270,25 @@ function waitForHelperUrl(child: ChildProcess, timeoutMs = 60_000): Promise<URL>
   });
 }
 
-export async function startLocalWebHelper(explicitBinary?: string): Promise<string> {
+/**
+ * Single-flight for the standalone helper. The TUI fires several `/api/fs/list` requests at once
+ * (absolute and `/private` spellings), and without this each request started its OWN
+ * `opencode serve` — a burst of helpers, some not ready, and the completion showed
+ * "Could not search directories". One promise, one helper.
+ */
+let localHelperStart: Promise<string> | undefined;
+
+export function startLocalWebHelper(explicitBinary?: string): Promise<string> {
+  if (!localHelperStart) {
+    localHelperStart = startLocalWebHelperOnce(explicitBinary).catch((error: unknown) => {
+      localHelperStart = undefined;
+      throw error;
+    });
+  }
+  return localHelperStart;
+}
+
+async function startLocalWebHelperOnce(explicitBinary?: string): Promise<string> {
   const binary = explicitBinary ?? resolveOpenCodeBinary().path;
   if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
   const helperVersion = await readHelperVersion(binary);

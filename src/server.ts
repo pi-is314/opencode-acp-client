@@ -2056,6 +2056,11 @@ export class BridgeServer {
       'content-length',
       'transfer-encoding',
       'keep-alive',
+      // ★ `fetch` decodes the upstream body but leaves `content-encoding` on the headers. Forwarding
+      // it makes the TUI/browser try to decode a second time — measured in the `cd` mode: the helper
+      // br-compressed `/api/fs/list` for the `/var` spelling, the TUI got plain JSON + `br`, and the
+      // popup said "Could not search directories" (a BrotliDecompressionError in the pane).
+      'content-encoding',
       'authorization',
       'cookie',
       'origin',
@@ -2082,9 +2087,14 @@ export class BridgeServer {
       res.end(JSON.stringify({ error: { type: 'BadGateway', message: 'the local server is not reachable' } }));
       return;
     }
+    this.log(`[local-proxy] ${method} ${new URL(req.url ?? '/', 'http://localhost').pathname} -> ${upstream.status}`);
+    if (upstream.status >= 400) {
+      const detail = await upstream.clone().text().catch(() => '');
+      this.log(`[local-proxy] ${method} ${req.url ?? '/'} answered ${upstream.status}: ${detail.slice(0, 300)}`);
+    }
     const out: Record<string, string> = {};
     upstream.headers.forEach((value, name) => {
-      if (['connection', 'transfer-encoding', 'content-length', 'keep-alive'].includes(name)) return;
+      if (['connection', 'transfer-encoding', 'content-length', 'keep-alive', 'content-encoding'].includes(name)) return;
       out[name] = value;
     });
     res.writeHead(upstream.status, out);
