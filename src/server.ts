@@ -83,6 +83,7 @@ import {
   passwordAccepted,
   passwordRequiredFor,
 } from './web-proxy.js';
+import { isAllowedCorsOrigin, isAllowedRequestOrigin } from './cors.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { discoverSkills, formatSkillBlock } from './skills.js';
 import { vcsBase, vcsBranches, vcsDiff, vcsInitNotSupported, vcsStatus } from './vcs.js';
@@ -117,7 +118,6 @@ import type { HistoryEntry } from './acp-replay.js';
 import { projectMessage, specMessageId } from './project.js';
 import type { Message, TextPart } from './contract.js';
 import { BridgeState, type SessionRecord } from './state.js';
-import { isAllowedCorsOrigin, isAllowedRequestOrigin } from './cors.js';
 import {
   agentBindingKey,
   agentBindingLabel,
