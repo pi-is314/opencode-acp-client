@@ -205,6 +205,16 @@ function upgrade(
   });
 }
 
+describe('fs without a helper', () => {
+  it('answers 503 with a reason instead of a native implementation', async () => {
+    const base = await bridge();
+    const response = await fetch(`${base}/api/fs/list?location%5Bdirectory%5D=%2Fwork`);
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error?: { message?: string } };
+    expect(body.error?.message).toContain('local opencode helper');
+  });
+});
+
 describe('the PTY terminal channel (a WebSocket) is proxied too', () => {
   it('proxies a persistent-pty create over HTTP', async () => {
     const base = await bridge(await helper());

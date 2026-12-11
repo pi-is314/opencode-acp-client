@@ -3304,6 +3304,36 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     }
   }
 
+  const resolveHelper = async (): Promise<string | undefined> => {
+
+  // ★ A named address from the caller (`--web-proxy`, internal/test) wins over a service
+  // that happens to be running. Asking the service first made `serve --web-proxy <own>`
+  // silently use the owner's helper instead — which broke the helper-auth on the proxied
+  // fs routes (measured: 401 UnauthorizedError from a helper the caller never named).
+  if (args.webProxy) return args.webProxy;
+  const { findService, requestWebHelper } = await import('./service.js');
+  const service = findService();
+  if (service) {
+    const helper = await requestWebHelper(service.record);
+    // The helper requires Basic auth for `/api/*`; the service keeps its password in a
+    // 0600 file rather than exposing it on the unauthenticated control endpoint.
+    let secret = '';
+    try {
+      secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
+    } catch {
+      /* helper not up yet; the URL without auth will be retried after start */
+    }
+    return secret
+      ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
+      : `http://${helper.host}:${helper.port}`;
+  }
+  // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
+  // Its page still has to come from somewhere, and opencode is the only place it can:
+  // start one here, borrow its bytes, and let this process's shutdown take it away.
+  const { startLocalWebHelper } = await import('./service-server.js');
+  return await startLocalWebHelper(args.opencodeBin);
+  };
+
   const server = new BridgeServer({
     command: args.agentCommand!,
     // The user's own spelling, kept beside the resolved path so the map and the "is this your
@@ -3324,39 +3354,13 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     }),
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
     webProxy: args.webProxy,
+    // ★ The LOCAL routes need the helper even when the page is off (a TUI run). This resolver is
+    // therefore unconditional; `webProxyResolver` below only adds the page.
+    fsProxyResolver: resolveHelper,
     // ★ A daemon does not run the helper — the service owns it — so it asks on first use. The
     //   flag turns the page ON; where its bytes come from is the service's answer.
     ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
-      ? {
-          webProxyResolver: async (): Promise<string | undefined> => {
-            // ★ A named address from the caller (`--web-proxy`, internal/test) wins over a service
-            // that happens to be running. Asking the service first made `serve --web-proxy <own>`
-            // silently use the owner's helper instead — which broke the helper-auth on the proxied
-            // fs routes (measured: 401 UnauthorizedError from a helper the caller never named).
-            if (args.webProxy) return args.webProxy;
-            const { findService, requestWebHelper } = await import('./service.js');
-            const service = findService();
-            if (service) {
-              const helper = await requestWebHelper(service.record);
-              // The helper requires Basic auth for `/api/*`; the service keeps its password in a
-              // 0600 file rather than exposing it on the unauthenticated control endpoint.
-              let secret = '';
-              try {
-                secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
-              } catch {
-                /* helper not up yet; the URL without auth will be retried after start */
-              }
-              return secret
-                ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
-                : `http://${helper.host}:${helper.port}`;
-            }
-            // ★ `serve` runs standalone in this case (it IS the server, so no service is asked).
-            // Its page still has to come from somewhere, and opencode is the only place it can:
-            // start one here, borrow its bytes, and let this process's shutdown take it away.
-            const { startLocalWebHelper } = await import('./service-server.js');
-            return await startLocalWebHelper(args.opencodeBin);
-          },
-        }
+      ? { webProxyResolver: resolveHelper }
       : {}),
     webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],
     ...(args.corsOrigins.length > 0 ? { corsOrigins: args.corsOrigins } : {}),

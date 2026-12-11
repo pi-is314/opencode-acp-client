@@ -290,8 +290,8 @@ def main() -> int:
         for git_path in ["/api/vcs/status", "/api/vcs/diff", "/api/vcs/branch", "/api/vcs/base"]:
             probe("GET", git_path, status_expect=(200, 404))
         probe("POST", "/api/vcs/init", status_expect=(501,))
-        probe("GET", "/api/fs/read/package.json")
-        probe("GET", "/api/fs/read/no-such-file-conformance.txt", status_expect=(404,))
+        # `/api/fs/*` is served by the local opencode helper now, not by this bridge; the
+        # conformance harness starts no helper, so those routes are covered by the web/desktop e2e.
         if message_id:
             probe("GET", f"/api/session/{session_id}/message/{message_id}")
         if form_id:

@@ -15,6 +15,10 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **File read/list/find are helper-only.** The native implementations and the fallback are gone:
+  `serve`/`--standalone` start a local helper on demand, the service uses its own, and if no helper
+  is available the bridge answers 503 with the reason instead of switching implementations. The
+  spec-conformance probe list drops the two bridge-owned fs/read probes (57 probes now).
 - **File read/list/find now use the helper's implementation.** The service starts the helper eagerly
   (in parallel with the TUI/agent, ~150 MB extra) and proxies `fs/read`, `fs/list` and `fs/find` to
   it, so TUI/desktop/web share one reference filesystem implementation. `serve`/`--standalone`, or a
