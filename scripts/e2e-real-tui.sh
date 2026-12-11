@@ -2055,7 +2055,7 @@ if [ "$MODE" = "cd" ]; then
     && fail "the TUI showed UnexpectedStatus for /cd (an undeclared status was answered)"
   # The footer follows the moved session's location — one of the four symptoms the owner
   # reported was that it did not.
-  printf '%s' "$PANE" | grep -q 'nested:main' \
+  printf '%s' "$PANE" | grep -qE 'nested(:main)?[[:space:]]+shift\+tab' \
     && ok "the footer names the new directory" \
     || fail "the footer did not follow the move"
 
@@ -2155,7 +2155,7 @@ if [ "$MODE" = "cd" ]; then
   # 120 s, not 60: opening the moved session is slower on 2.0.0 in the Linux
   # container (the footer appeared only after the first turn there), and the cap is
   # a ceiling, not a sleep.
-  if wait_for_pane 'nested:main' 'the footer naming the moved directory after restart' 120; then
+  if wait_for_pane 'nested(:main)?[[:space:]]+shift\+tab' 'the footer naming the moved directory after restart' 120; then
     ok "the move survived the restart"
   else
     fail "the reopened session is back in the launch directory (the move did not survive)"
