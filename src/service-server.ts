@@ -175,15 +175,19 @@ function spawnHelper(
   binary: string,
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
+  capture = false,
 ): ChildProcess {
   const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
-  if (!isBatch) return spawn(binary, args, { detached: false, stdio: 'ignore', env });
+  const stdio: 'ignore' | ['ignore', 'pipe', 'pipe'] = capture
+    ? ['ignore', 'pipe', 'pipe']
+    : 'ignore';
+  if (!isBatch) return spawn(binary, args, { detached: false, stdio, env });
   // `cmd.exe /d /s /c "<command line>"` with the whole line quoted is the documented form for
   // running a batch file from a non-shell spawn; `/s` makes the outer quotes be stripped once.
   const line = `""${binary}" ${args.map((a) => (/[\s"]/.test(a) ? `"${a}"` : a)).join(' ')}"`;
   return spawn('cmd.exe', ['/d', '/s', '/c', line], {
     detached: false,
-    stdio: 'ignore',
+    stdio,
     windowsVerbatimArguments: true,
     env,
   });
@@ -222,6 +226,50 @@ function killHelper(child: ChildProcess): void {
  * paints its chrome and leaves `<main>` empty while every request it makes succeeds. Measured on a
  * Windows VM whose `opencode` was 1.19.6.
  */
+/**
+ * The helper prints `server listening on <url>` on stdout. With `--port 0` the OS assigns the port
+ * atomically, which removes the free-port/spawn race entirely — no Unix socket is involved (opencode
+ * `serve` has no socket option).
+ */
+function waitForHelperUrl(child: ChildProcess, timeoutMs = 60_000): Promise<URL> {
+  return new Promise<URL>((resolve, reject) => {
+    let buffer = '';
+    let settled = false;
+    const finish = (error?: Error, url?: URL): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.stderr?.off('data', onData);
+      child.off('error', onError);
+      child.off('exit', onExit);
+      if (error) reject(error);
+      else resolve(url!);
+    };
+    const onData = (chunk: Buffer): void => {
+      buffer += String(chunk);
+      const match = /server listening on (http:\/\/[^\s]+)/.exec(buffer);
+      if (!match) return;
+      try {
+        finish(undefined, new URL(match[1]!));
+      } catch (error) {
+        finish(new Error(`the helper printed an unparseable URL (${String(error)}): ${buffer.slice(-200)}`));
+      }
+    };
+    const onError = (error: Error): void => finish(new Error(`the helper could not start: ${error.message}`));
+    const onExit = (code: number | null): void =>
+      finish(new Error(`the helper exited before listening (code ${String(code)}): ${buffer.slice(-300)}`));
+    const timer = setTimeout(
+      () => finish(new Error(`the helper never printed its listening URL: ${buffer.slice(-300)}`)),
+      timeoutMs,
+    );
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('error', onError);
+    child.on('exit', onExit);
+  });
+}
+
 export async function startLocalWebHelper(explicitBinary?: string): Promise<string> {
   const binary = explicitBinary ?? resolveOpenCodeBinary().path;
   if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
@@ -233,7 +281,6 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
         `Install opencode v2 and point OPENCODE_BIN at it.`,
     );
   }
-  const port = await freePort();
   const password = randomBytes(32).toString('base64url');
   // ★ A standalone `serve` borrows the page/fs from its own helper. Isolate the helper's
   // state/data/cache under our state root too: otherwise it would open the user's real
@@ -253,9 +300,11 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
   const child = spawnHelper(binary, [
     'serve',
     '--hostname', '127.0.0.1',
-    '--port', String(port),
+    '--port', '0',
     '--cors', 'oc-acp-client-helper://standalone',
-  ], helperEnv);
+  ], helperEnv, true);
+  const helperUrl = await waitForHelperUrl(child);
+  const port = Number(helperUrl.port);
   // ★ A missing or unrunnable binary emits `error` on the child, and an unhandled `error` event on a
   // ChildProcess is a throw — measured with `OPENCODE_BIN=/nonexistent/opencode`: the whole `serve`
   // died on `spawn … ENOENT`, taking `/api/*` with it, because the failure surfaced as an exception
@@ -800,8 +849,9 @@ export class Service {
       );
     }
 
-    const port = await freePort();
-    this.log(`[service] starting the web-UI helper (${binary} serve --port ${port})`);
+    // ★ `--port 0`: the OS assigns the port atomically, so there is no free-port/spawn race.
+    // The helper prints `server listening on <url>`; parse it instead of guessing a port.
+    this.log(`[service] starting the web-UI helper (${binary} serve --port 0)`);
     // ★ The helper is an `opencode serve` of OUR OWN. Without this env it writes its projects and
     // sessions into the user's real opencode state (`~/.local/state/opencode`, whose `opencode.db`
     // is the owner's native data) and its cache into `~/.cache`. State/data/cache are ours; CONFIG
@@ -830,12 +880,21 @@ export class Service {
     const child = spawnHelper(binary, [
       'serve',
       '--hostname', '127.0.0.1',
-      '--port', String(port),
+      '--port', '0',
       // ★ The marker `ps` and the cleaner look for. `serve` has no flag of its own for this and
       // rejects unknown ones (measured), so it rides on `--cors`, which takes a free-form origin
       // and shows up in the command line on all three platforms.
       '--cors', `oc-acp-client-helper://${process.pid}`,
-    ], helperEnv);
+    ], helperEnv, true);
+    let helperUrl: URL;
+    try {
+      helperUrl = await waitForHelperUrl(child);
+    } catch (error) {
+      killHelper(child);
+      throw error;
+    }
+    const port = Number(helperUrl.port);
+    this.log(`[service] web-UI helper listening on ${helperUrl.origin}`);
     this.#helper = { child, port };
     // ★ Publish it where a DIFFERENT process can see it.
     //
