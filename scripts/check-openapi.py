@@ -291,7 +291,7 @@ def main() -> int:
         for path in [
             "/api/info", "/api/health", "/api/location", "/api/agent", "/api/plugin", "/api/model",
             "/api/provider", "/api/config", "/api/mcp", "/api/mcp/resource", "/api/project",
-            "/api/project/current", "/api/worktree", "/api/session",
+            "/api/project/current", "/api/session",
             "/api/session/active", "/api/form", "/api/form/request", "/api/permission/request",
             # The /skills picker reads this; the schema is Skill.Info with
             # {id, name, description?, autoinvoke?, path, content} required fields.

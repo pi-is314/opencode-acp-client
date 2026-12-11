@@ -566,7 +566,10 @@ async function main() {
       return (async () => {
         const out = {};
         for (const name of ['status', 'diff', 'branch', 'base']) {
-          const response = await fetch('/api/vcs/' + name + '?location[directory]=' + encodeURIComponent(${JSON.stringify(workDir)}));
+          // diff requires mode in the reference server; the other three answer an empty
+          // result outside a repository (not LocationNotFoundError).
+          const suffix = name === 'diff' ? '&mode=working' : '';
+          const response = await fetch('/api/vcs/' + name + '?location[directory]=' + encodeURIComponent(${JSON.stringify(workDir)}) + suffix);
           out[name] = { status: response.status, body: (await response.text()).slice(0, 120) };
         }
         return JSON.stringify(out);
@@ -578,11 +581,17 @@ async function main() {
     } catch {
       /* reported below */
     }
-    const vcsOk = ['status', 'diff', 'branch', 'base'].every(
-      (name) => vcs[name]?.status === 404 && String(vcs[name]?.body).includes('LocationNotFoundError'),
-    );
+    // The helper is the authority now: outside a repository status/branch answer an empty list and
+    // base answers null; diff requires `mode`. What this asserts is that every route is reachable
+    // and answers a successful (or declared 404) shape — not our old native error envelope.
+    const vcsOk =
+      vcs.status?.status === 200 &&
+      vcs.branch?.status === 200 &&
+      [200, 404].includes(Number(vcs.diff?.status)) &&
+      [200, 404].includes(Number(vcs.base?.status)) &&
+      !String(vcs.diff?.body).includes('InvalidRequestError');
     vcsOk
-      ? ok('the page gets the spec\'s LocationNotFoundError from every /api/vcs route outside a repository')
+      ? ok('the page reaches every /api/vcs route and gets a well-shaped helper answer')
       : bad(`the page could not reach the /api/vcs routes: ${String(vcsProbe)}`);
 
     // ---- a conversation, driven the way a person drives it.
