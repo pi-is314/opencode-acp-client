@@ -8,6 +8,7 @@ import http from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -26,6 +27,12 @@ async function helper(): Promise<string> {
       res.end(JSON.stringify(body));
     };
     if (url.pathname === '/api/fs/list') {
+      if (url.searchParams.get('encoding') === '1') {
+        const body = gzipSync(JSON.stringify({ data: [{ name: 'a.txt' }], seen: req.url }));
+        res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+        res.end(body);
+        return;
+      }
       reply({ data: [{ name: 'a.txt' }], seen: req.url, method: req.method });
       return;
     }
@@ -147,6 +154,16 @@ describe('local-machine routes proxy to the helper', () => {
     const body = (await response.json()) as { data: unknown[]; seen: string };
     expect(body.data).toHaveLength(1);
     expect(body.seen).toContain('location%5Bdirectory%5D=%2Fwork');
+  });
+
+  it('drops the upstream content-encoding after fetch decoded the body', async () => {
+    const base = await bridge(await helper());
+    const response = await fetch(`${base}/api/fs/list?location%5Bdirectory%5D=%2Fwork&encoding=1`);
+    expect(response.status).toBe(200);
+    // Forwarding `content-encoding` after undici decoded the body makes the TUI's fetch try to
+    // gunzip plain JSON (measured: `/cd` said "Could not search directories").
+    expect(response.headers.get('content-encoding')).toBeNull();
+    expect(((await response.json()) as { data: unknown[] }).data).toHaveLength(1);
   });
 
   it('forwards a non-JSON body byte for byte (a file write is not JSON)', async () => {

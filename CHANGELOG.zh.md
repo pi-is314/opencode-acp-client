@@ -17,6 +17,10 @@
   managed worktree 提供，不再返回旧的空实现。
 - **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
   `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
+- **本地 helper 只启动一次，响应只解码一次。** 并发的首次 fs/list 共享同一个 helper 启动；
+  `serve`/`--standalone` 在启动时预热自己的 helper，不再借用后台 service 的 helper；代理在
+  Node 解码后丢弃上游 `content-encoding`。这修复了 TUI `/cd` 目录补全的
+  “Could not search directories” 和客户端直连 gzip/br 响应时的 `incorrect header check`。
 - **文件 read/list/find 只走 helper。** native 实现和回退都删除了：`serve`/`--standalone` 按需启动
   本地 helper，service 用它自己的；helper 不可用时桥返回 503 并说明原因，不再切换实现。规范探针
   列表去掉两个由桥自己实现的 fs/read 探针（现在 57 个）。
