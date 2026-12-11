@@ -83,6 +83,7 @@ import {
   passwordAccepted,
   passwordRequiredFor,
 } from './web-proxy.js';
+import { isAllowedCorsOrigin, isAllowedRequestOrigin } from './cors.js';
 import { filterPromptBlocks } from './acp/capabilities.js';
 import { discoverSkills, formatSkillBlock } from './skills.js';
 import { vcsBase, vcsBranches, vcsDiff, vcsInitNotSupported, vcsStatus } from './vcs.js';
@@ -636,6 +637,39 @@ export class BridgeServer {
       this.log(`[web] minted the session cookie for ${req.socket.remoteAddress ?? '?'} (${method} ${path})`);
     }
 
+    // ★ The origin is an ALLOWLIST (upstream's `server/src/cors.ts`): the desktop renderer,
+    // localhost/127.0.0.1, the tauri origins, opencode.ai, and whatever `--cors` names. NOT `*`:
+    // a wildcard would let any site the user visits read this API, and for a password-less loopback
+    // bridge act through it. A disallowed origin is a cross-site request and gets 403 — this also
+    // covers the PTY WebSocket upgrade, which never passes through the password gate.
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const corsOrigins = this.options.corsOrigins;
+    if (!isAllowedRequestOrigin(requestOrigin, req.headers.host, corsOrigins)) {
+      this.log(`[bridge] refused a cross-site request from ${requestOrigin} (${method} ${path})`);
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('cross-site request refused');
+      return;
+    }
+    if (requestOrigin && isAllowedCorsOrigin(requestOrigin, corsOrigins)) {
+      res.setHeader('access-control-allow-origin', requestOrigin);
+      res.setHeader('vary', 'origin');
+      res.setHeader('access-control-allow-credentials', 'true');
+      res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+      res.setHeader(
+        'access-control-allow-headers',
+        (req.headers['access-control-request-headers'] as string | undefined) ?? 'authorization, content-type',
+      );
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    } else if (method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
     // ★★ The password guards `/api/*`, not just the page.
     //
     // Measured: with `--hostname 0.0.0.0` and a password set, a request from ANOTHER machine got
@@ -762,34 +796,6 @@ export class BridgeServer {
     const envelopeDirectory = asked && asked.length > 0 ? asked : this.location.directory;
     const located = (data: unknown): void =>
       json({ location: { directory: envelopeDirectory }, data });
-
-    // The desktop renderer is a browser page (origin `oc://renderer`), so every request
-    // that is not a simple GET is preflighted; without these headers the browser blocks
-    // it before it reaches us. The exported debug log shows exactly that:
-    // "Access to fetch at '.../api/session/<id>/model' from origin 'oc://renderer' has
-    // been blocked by CORS policy". The TUI never hit it: it is an HTTP client, not a page.
-    // ★ `serve --cors a --cors b` narrows this; the default stays `*`, which is what the desktop's
-    // `oc://renderer` needs and what every existing caller sees.
-    const allowed = this.options.corsOrigins;
-    const requestOrigin = req.headers['origin'];
-    res.setHeader(
-      'access-control-allow-origin',
-      allowed && allowed.length > 0
-        ? allowed.includes(String(requestOrigin)) || allowed.includes('*')
-          ? String(requestOrigin)
-          : allowed[0]!
-        : '*',
-    );
-    res.setHeader('access-control-allow-methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
-    res.setHeader(
-      'access-control-allow-headers',
-      (req.headers['access-control-request-headers'] as string | undefined) ?? '*',
-    );
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
 
     // ── events ────────────────────────────────────────────────────────────
     if (path === '/api/event' && method === 'GET') {
