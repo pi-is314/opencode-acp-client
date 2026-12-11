@@ -143,7 +143,7 @@ data: {"id":"evt_connected","type":"server.connected","data":{}}\n\n
 | `POST /api/location/reload` | 204 —— `/reload`；桥的配置就是进程参数，没有可重载的东西 |
 | `GET /api/skill` | `{location, data:[Skill.Info]}` —— 从配置 `.config/opencode/skill(s)`、工作区 `.opencode/skill(s)` 及跨智能体 `.agents/skills` + `.claude/skills` 目录（遵循目录软链）扫描真实技能，`/skills` 选择器才有内容可列；被附加的技能会在提示词前内联为 `<skill_content>` |
 | `GET /api/fs/list` | `{location, data:[{path, type}]}` —— 真实条目；TUI 的 `/cd` 补全靠它列目录，答空会让 Enter 永远提交不了 |
-| `GET /api/fs/read/*` | 文件的原样字节（`application/octet-stream`、`cache-control: no-store`），作用域限定在 `location[directory]`；404 用规范里的 JSON `FileNotFoundError`（文件不存在与 `..` 越界同样回答它）—— web/桌面端的文件面板与输入框的文件引用靠它读取，TUI 从不调用 |
+| `GET /api/fs/read/*` | （代理给本地 opencode helper）文件的原样字节（`application/octet-stream`、`cache-control: no-store`），作用域限定在 `location[directory]`；404 用规范里的 JSON `FileNotFoundError`（文件不存在与 `..` 越界同样回答它）—— web/桌面端的文件面板与输入框的文件引用靠它读取，TUI 从不调用 |
 | `POST /api/session/:id/background` | **400** —— 后台化阻塞工具；无 ACP 对应面 |
 | `POST /api/session/:id/synthetic` | **409** —— 注入编辑器选区；无 ACP 对应面 |
 | `POST /api/session/:id/fork` | **400** —— `session/fork` 是 unstable 且实测 agent 均未宣告 |

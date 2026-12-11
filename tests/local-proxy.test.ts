@@ -208,26 +208,13 @@ function upgrade(
   });
 }
 
-describe('the native fs routes', () => {
-  it('resolves a relative fs/list path against the requested location', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'oac-fslist-'));
-    mkdirSync(join(dir, 'sub'));
-    writeFileSync(join(dir, 'sub', 'a.txt'), '');
-    try {
-      const base = await bridge();
-      const response = await fetch(
-        `${base}/api/fs/list?location%5Bdirectory%5D=${encodeURIComponent(dir)}&path=sub`,
-      );
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as {
-        location: { directory: string };
-        data: Array<{ path: string; type: string }>;
-      };
-      expect(body.location.directory).toBe(join(dir, 'sub'));
-      expect(body.data).toEqual([{ path: 'a.txt', type: 'file' }]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+describe('fs without a helper', () => {
+  it('answers 503 with a reason instead of a native implementation', async () => {
+    const base = await bridge();
+    const response = await fetch(`${base}/api/fs/list?location%5Bdirectory%5D=%2Fwork`);
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error?: { message?: string } };
+    expect(body.error?.message).toContain('local opencode helper');
   });
 });
 

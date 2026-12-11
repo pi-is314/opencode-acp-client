@@ -265,6 +265,12 @@ export interface BridgeServerOptions {
    */
   webProxyResolver?: () => Promise<string | undefined>;
   /**
+   * Resolve the helper for the LOCAL (fs/PTY/config) routes. Independent of the page: a TUI run
+   * does not serve a page but still needs the helper for files. `webProxyResolver` is tried first
+   * when both exist.
+   */
+  fsProxyResolver?: () => Promise<string | undefined>;
+  /**
    * Password the web UI must present. Required whenever `webProxy` is set: the page is a URL a
    * person bookmarks, and everything reachable through it can drive the agent.
    */
@@ -742,22 +748,22 @@ export class BridgeServer {
     // deliberately NOT proxied — it would answer from opencode's own state instead of ours.
     if (BridgeServer.isLocalProxyRoute(path)) {
       const helper = await this.webProxyBase();
-      if (helper) {
-        await this.proxyLocal(req, res, helper);
-        return;
-      }
-      // ★ fs read/list/find have native implementations (the TUI's file picker used them before the
-      // helper existed, and `serve`/`--standalone` have no helper). When the helper is unavailable,
-      // fall through to those; pty/write/watch have no native answer, so they still say 503.
-      if (!path.startsWith('/api/fs/')) {
+      if (!helper) {
+        // No native filesystem exists in this product any more: fs/PTY are the helper's. Say so
+        // plainly instead of silently falling back to a second implementation.
         res.writeHead(503, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify({
-            error: { type: 'ServiceUnavailable', message: 'the web-UI helper (opencode serve) is not running' },
+            error: {
+              type: 'ServiceUnavailable',
+              message: 'the local opencode helper (opencode serve) is not running; fs/PTY need it',
+            },
           }),
         );
         return;
       }
+      await this.proxyLocal(req, res, helper);
+      return;
     }
 
     // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
@@ -1705,130 +1711,6 @@ export class BridgeServer {
       located(provider);
       return;
     }
-    // `GET /api/fs/list` — the TUI's `/cd` argument completion lists directories through
-    // here (directory-completion.ts: `file.list({location, path})`), so an always-empty
-    // answer made every path the owner typed show "No matching directories", and Enter —
-    // bound to `prompt.autocomplete.select` while the popup is visible — never submitted
-    // the command at all. The official server lists the real filesystem; so does this.
-    // Entry shape from the spec: `{path: RelativePath, type}`, `additionalProperties: false`,
-    // and the client resolves each entry against the response's `location.directory`.
-    if (path === '/api/fs/list') {
-      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
-      // ★ The spec says `path` is "an absolute path or a path relative to the requested location".
-      // Passing a relative path straight to `readdirSync` resolved it against the bridge's cwd, so
-      // the desktop's file tree listed the wrong directory (the TUI's `/cd` often passes an
-      // absolute path, which is why this survived). Resolve against the location, as the spec and
-      // the official server do.
-      const rawPath = query.get('path') ?? envelopeDirectory;
-      const askedPath = isAbsolute(rawPath) ? rawPath : resolve(envelopeDirectory, rawPath);
-      let entries: Array<{ path: string; type: 'file' | 'directory' }> = [];
-      try {
-        entries = readdirSync(askedPath, { withFileTypes: true })
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .map((entry) => ({
-            path: entry.name,
-            type: entry.isDirectory() ? ('directory' as const) : ('file' as const),
-          }));
-      } catch {
-        this.log(`[bridge] fs/list: cannot read ${askedPath}`);
-      }
-      json({ location: { directory: askedPath }, data: entries });
-      return;
-    }
-    // `GET /api/fs/read/*` — the web/desktop file panel and the composer's file mentions read a
-    // file's BYTES through here (`packages/app/src/workspaces/files/model.tsx`: `file.read(...)`
-    // → `fileContentFromBytes`), and a media element's `src` comes from the same route when the
-    // server has a password (a credential never goes into a DOM URL). The TUI never calls it —
-    // which is why every route the sidebar needs answered except this one, and the pane stayed
-    // empty. Spec shape: `path` is a wildcard of percent-encoded segments (spaces, `#`, `?`),
-    // 200 is `application/octet-stream`, 404 is the JSON `FileNotFoundError` envelope.
-    if (path.startsWith('/api/fs/read/')) {
-      const root = envelopeDirectory;
-      let rel: string;
-      try {
-        rel = decodeURIComponent(path.slice('/api/fs/read/'.length));
-      } catch {
-        json({ _tag: 'InvalidRequestError', message: `malformed path: ${path}` }, 400);
-        return;
-      }
-      const target = resolve(root, rel);
-      // ★ Scoped to the location directory: `..` must not escape it. The spec's "no such file"
-      // answer is the honest one for an escape too — it does not confirm what exists outside.
-      const back = relative(resolve(root), target);
-      if (back.startsWith('..') || isAbsolute(back)) {
-        json({ _tag: 'FileNotFoundError', path: rel, message: `outside the session directory: ${rel}` }, 404);
-        return;
-      }
-      try {
-        const bytes = readFileSync(target);
-        res.writeHead(200, {
-          'content-type': 'application/octet-stream',
-          'content-length': String(bytes.length),
-          // A file the user is editing changes under the same URL; a cached copy would show stale
-          // bytes after a save.
-          'cache-control': 'no-store',
-        });
-        res.end(bytes);
-        this.log(`[bridge] fs/read ${rel} (${bytes.length} bytes)`);
-      } catch {
-        json({ _tag: 'FileNotFoundError', path: rel, message: `cannot read ${join(root, rel)}` }, 404);
-      }
-      return;
-    }
-    // `GET /api/fs/find?query=…[&type=file|directory][&limit=n]` — the TUI's `@`
-    // attachment autocomplete searches through here (an always-empty answer made
-    // every `@` show "No matching files, agents, or references", so an image could
-    // never be attached from the TUI — the entry point of the whole image path was
-    // dead). The official server does a real fuzzy search; this one walks the tree
-    // from the requested directory, breadth-first with a visit cap, matching the
-    // query case-insensitively as a substring of the relative path, type-filtered
-    // when asked, and answers the same `{location, data}` envelope as fs/list.
-    if (path === '/api/fs/find') {
-      const query = new URL(req.url ?? '/', 'http://localhost').searchParams;
-      const needle = (query.get('query') ?? '').toLowerCase();
-      const typeFilter = query.get('type');
-      const limit = Math.min(Number(query.get('limit') ?? 20) || 20, 100);
-      const root = envelopeDirectory;
-      const found: Array<{ path: string; type: 'file' | 'directory' }> = [];
-      if (needle.length > 0) {
-        const seen = new Set<string>([root]);
-        let queue: Array<{ dir: string; rel: string; depth: number }> = [{ dir: root, rel: '', depth: 0 }];
-        while (queue.length > 0 && found.length < limit) {
-          const next: Array<{ dir: string; rel: string; depth: number }> = [];
-          for (const item of queue) {
-            let dirents: Dirent[];
-            try {
-              dirents = readdirSync(item.dir, { withFileTypes: true });
-            } catch {
-              continue; // unreadable dir — skip, not fail
-            }
-            for (const dirent of dirents.sort((a, b) => a.name.localeCompare(b.name))) {
-              const rel = item.rel === '' ? dirent.name : `${item.rel}/${dirent.name}`;
-              const absolute = `${item.dir}/${dirent.name}`;
-              const type = dirent.isDirectory() ? ('directory' as const) : ('file' as const);
-              if (!typeFilter || type === typeFilter) {
-                if (rel.toLowerCase().includes(needle)) {
-                  found.push({ path: rel, type });
-                  if (found.length >= limit) break;
-                }
-              }
-              // Descend directories (bounded): the search is for a file the user
-              // half-remembers, not a full index — depth 4 and 2000 visited dirs
-              // cover a repo; node_modules-scale noise is cut by the cap alone.
-              if (dirent.isDirectory() && item.depth < 4 && !seen.has(absolute)) {
-                seen.add(absolute);
-                next.push({ dir: absolute, rel, depth: item.depth + 1 });
-              }
-            }
-            if (found.length >= limit) break;
-          }
-          queue = next;
-        }
-      }
-      this.log(`[bridge] fs/find '${needle}' in ${root}: ${found.length} match(es)`);
-      json({ location: { directory: root }, data: found });
-      return;
-    }
     // `GET /api/skill` — the TUI's /skills picker. An always-empty answer made the picker
     // forever empty, so no skill could ever be attached from the TUI (the owner's report:
     // "load a skill via the slash command"). Skills are a *client-filesystem* concept —
@@ -2267,13 +2149,25 @@ export class BridgeServer {
 
   /** The web-UI helper's base URL, resolved at most once (the page and the local routes share it). */
   private async webProxyBase(): Promise<string | undefined> {
-    if (this.resolvedWebProxy === undefined && this.options.webProxyResolver) {
-      try {
-        this.resolvedWebProxy = await this.options.webProxyResolver();
-      } catch (error) {
-        this.log(`[web] could not start the web-UI helper: ${String(error)}`);
-        this.resolvedWebProxy = null;
+    if (this.resolvedWebProxy === undefined) {
+      if (this.options.webProxy) {
+        this.resolvedWebProxy = this.options.webProxy;
+        return this.resolvedWebProxy;
       }
+      const resolvers = [this.options.webProxyResolver, this.options.fsProxyResolver].filter(
+        (resolver): resolver is () => Promise<string | undefined> => resolver !== undefined,
+      );
+      let resolved: string | undefined;
+      for (const resolver of resolvers) {
+        try {
+          resolved = await resolver();
+        } catch (error) {
+          this.log(`[web] could not start the local helper: ${String(error)}`);
+          continue;
+        }
+        if (resolved) break;
+      }
+      this.resolvedWebProxy = resolved ?? null;
     }
     return this.resolvedWebProxy === null ? undefined : (this.resolvedWebProxy ?? this.options.webProxy);
   }

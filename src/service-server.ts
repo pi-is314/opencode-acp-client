@@ -700,6 +700,22 @@ export class Service {
     // contain A's id until a request explicitly asked for it (the designed adoption path). So the
     // isolation the old daemon-per-process model got from the OS is preserved by the objects
     // themselves: `BridgeServer.state` is per instance and nothing reads `process.cwd()`.
+    const resolveHelper = async (): Promise<string | undefined> => {
+
+    const helper = await this.#ensureHelper();
+    // The helper requires Basic auth for `/api/*`; the password lives in a 0600 file so it is
+    // not exposed on the unauthenticated service-control endpoint.
+    let secret = '';
+    try {
+      secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
+    } catch {
+      /* helper not ready; proxy will fall back/retry */
+    }
+    return secret
+      ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
+      : `http://${helper.host}:${helper.port}`;
+    };
+
     const bridge = new BridgeServer({
       command: identity.command,
       // `identity.command` is the path to execute; `request.command` is what the launcher asked
@@ -716,20 +732,9 @@ export class Service {
       //   be able to ask for them. Without this the bridge answered every page route `404 not
       //   implemented` — measured: `/api/info` fine, `GET /` 404 — while `serve` (which resolves the
       //   helper itself) was fine, so only service users lost the web UI entirely.
-      webProxyResolver: async (): Promise<string | undefined> => {
-        const helper = await this.#ensureHelper();
-        // The helper requires Basic auth for `/api/*`; the password lives in a 0600 file so it is
-        // not exposed on the unauthenticated service-control endpoint.
-        let secret = '';
-        try {
-          secret = readFileSync(join(serviceDir(), 'helper-secret'), 'utf8').trim();
-        } catch {
-          /* helper not ready; proxy will fall back/retry */
-        }
-        return secret
-          ? `http://opencode:${encodeURIComponent(secret)}@${helper.host}:${helper.port}`
-          : `http://${helper.host}:${helper.port}`;
-      },
+      // The helper serves both the page and the local fs/PTY routes; one resolver for both.
+      webProxyResolver: resolveHelper,
+      fsProxyResolver: resolveHelper,
       ...(this.options.opencodeBinary ? { opencodeBin: this.options.opencodeBinary } : {}),
       ...(this.options.cors && this.options.cors.length > 0 ? { corsOrigins: this.options.cors } : {}),
       ...(request.resume?.agentSessionId

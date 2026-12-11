@@ -179,7 +179,7 @@ The `server.connected` frame is the handshake; the client treats its absence as
 | `POST /api/location/reload` | 204 — `/reload`; the bridge's configuration is its process arguments, nothing to reload |
 | `GET /api/skill` | `{location, data:[Skill.Info]}` — real skills scanned from config `.config/opencode/skill(s)`, workspace `.opencode/skill(s)`, and cross-agent `.agents/skills` + `.claude/skills` (following directory symlinks), so the `/skills` picker offers them; an attached skill is inlined ahead of the prompt as `<skill_content>` |
 | `GET /api/fs/list` | `{location, data:[{path, type}]}` — real entries; the TUI's `/cd` completion lists directories through this, and an empty answer made Enter never submit |
-| `GET /api/fs/read/*` | the file's exact bytes (`application/octet-stream`, `cache-control: no-store`), scoped to `location[directory]`; 404 is the spec's JSON `FileNotFoundError` (used for a missing file and for a `..` escape alike) — the web/desktop file panel and the composer's file mentions read through this, and the TUI never calls it |
+| `GET /api/fs/read/*` | (proxied to the local opencode helper) the file's exact bytes (`application/octet-stream`, `cache-control: no-store`), scoped to `location[directory]`; 404 is the spec's JSON `FileNotFoundError` (used for a missing file and for a `..` escape alike) — the web/desktop file panel and the composer's file mentions read through this, and the TUI never calls it |
 | `POST /api/session/:id/background` | **400** — backgrounding blocking tools; no ACP surface |
 | `POST /api/session/:id/synthetic` | **409** — injecting editor selection; no ACP surface |
 | `POST /api/session/:id/fork` | **400** — `session/fork` is unstable and not advertised by the measured agents |

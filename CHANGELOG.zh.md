@@ -13,6 +13,9 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **文件 read/list/find 只走 helper。** native 实现和回退都删除了：`serve`/`--standalone` 按需启动
+  本地 helper，service 用它自己的；helper 不可用时桥返回 503 并说明原因，不再切换实现。规范探针
+  列表去掉两个由桥自己实现的 fs/read 探针（现在 57 个）。
 - **文件 read/list/find 改用 helper 的实现。** service 会主动预热 helper（与 TUI/agent 并行，
   多约 150MB），把 `fs/read`、`fs/list`、`fs/find` 代理过去，让 TUI/desktop/web 共用同一份参考
   实现；`serve`/`--standalone` 或 helper 起不来时回退 native。
