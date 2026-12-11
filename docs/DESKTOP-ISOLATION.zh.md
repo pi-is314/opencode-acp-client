@@ -89,6 +89,10 @@ sandbox 里的修改也不影响 TUI 或原版 desktop。
 | `/api/experimental/config` | PATCH | 写 sandbox config |
 | `/api/plugin` | GET | sandbox 插件列表 |
 | `/api/plugin/check`、`/api/plugin/gui`、`/api/plugin/update` | POST/GET/POST | sandbox 插件检查/UI/更新 |
+| `/api/mcp`、`/api/mcp/resource` | GET | sandbox MCP 列表/资源 |
+| `/api/experimental/mcp/{server}`（含 `/connect`、`/disconnect`、`/app/call`、`/app/resource`） | PUT/DELETE/POST | sandbox MCP 操作 |
+| `/api/reference` | GET | sandbox reference 搜索 |
+| `/api/websearch`、`/api/websearch/provider` | POST/GET | sandbox 搜索 provider |
 | `GET /` 与静态资源 | GET | web 页面（不在 `/api/` 下） |
 
 helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，桥自己的
@@ -103,12 +107,10 @@ helper 只监听 loopback；桥的密码和 CORS allowlist 在代理前生效，
 | `/api/vcs*` | 真实 git 数据，已是 native |
 | `/api/session*`、消息、prompt、permission、form、model、agent | 会话/agent 面是我们的；代理会答成 opencode 自己的会话状态 |
 | `/api/project*` | 由本桥的会话推导 |
-| `/api/mcp` | 从 sandbox `opencode.json` native 读出的列表（仅状态） |
-| `/api/credential`、`/api/integration*` | 目前空/声明式拒绝，尚未代理 |
+| `/api/credential`、`/api/integration*` | 空/声明式拒绝；它们是 opencode provider 的认证，不驱动 ACP 模型 |
 
-不在 sandbox 时（TUI/正常 service）没有 `OPENCODE_ACP_CLIENT_HELPER_CONFIG`，`/api/config`、
-`/api/config/shell` 和插件路由保持 native/空——TUI 启动不能依赖 helper。config/plugin 代理是
-**仅 sandbox** 的规则。
+不在 sandbox 时（TUI/正常 service）没有 `OPENCODE_ACP_CLIENT_HELPER_CONFIG`，config/plugin/MCP/
+reference/websearch 保持 native/空——TUI 启动不能依赖 helper。这些都是**仅 sandbox** 的代理规则。
 
 ## 6. 隔离了什么、没隔离什么
 
