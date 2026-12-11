@@ -235,12 +235,27 @@ export async function startLocalWebHelper(explicitBinary?: string): Promise<stri
   }
   const port = await freePort();
   const password = randomBytes(32).toString('base64url');
+  // ★ A standalone `serve` borrows the page/fs from its own helper. Isolate the helper's
+  // state/data/cache under our state root too: otherwise it would open the user's real
+  // `~/.local/share/opencode/opencode.db` while a global opencode server may have it — two servers,
+  // one SQLite database. Config stays shared (the page and the TUI read the same config).
+  const helperRoot = join(serviceDir(), 'opencode');
+  const helperEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    OPENCODE_PASSWORD: password,
+    XDG_STATE_HOME: join(helperRoot, 'state'),
+    XDG_DATA_HOME: join(helperRoot, 'data'),
+    XDG_CACHE_HOME: join(helperRoot, 'cache'),
+  };
+  for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
+    mkdirSync(dir!, { recursive: true });
+  }
   const child = spawnHelper(binary, [
     'serve',
     '--hostname', '127.0.0.1',
     '--port', String(port),
     '--cors', 'oc-acp-client-helper://standalone',
-  ], { ...process.env, OPENCODE_PASSWORD: password });
+  ], helperEnv);
   // ★ A missing or unrunnable binary emits `error` on the child, and an unhandled `error` event on a
   // ChildProcess is a throw — measured with `OPENCODE_BIN=/nonexistent/opencode`: the whole `serve`
   // died on `spawn … ENOENT`, taking `/api/*` with it, because the failure surfaced as an exception
