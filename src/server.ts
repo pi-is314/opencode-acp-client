@@ -2176,7 +2176,11 @@ export class BridgeServer {
     '',
   ].join('\n');
 
-  /** Config/plugin routes that belong to the sandbox when one is active. */
+  /**
+   * Local opencode features that belong to the sandbox when one is active: config/plugins, MCP,
+   * reference search and websearch. They read/write the same sandbox profile the desktop and the
+   * helper use. Agent/session/model/project routes are deliberately absent — they are this bridge's.
+   */
   private isSandboxConfigRoute(path: string, method: string): boolean {
     if (!process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']) return false;
     return (
@@ -2186,7 +2190,13 @@ export class BridgeServer {
       (path === '/api/plugin' && method === 'GET') ||
       (path === '/api/plugin/check' && method === 'POST') ||
       (path === '/api/plugin/gui' && method === 'GET') ||
-      (path === '/api/plugin/update' && method === 'POST')
+      (path === '/api/plugin/update' && method === 'POST') ||
+      (path === '/api/mcp' && method === 'GET') ||
+      (path === '/api/mcp/resource' && method === 'GET') ||
+      /^\/api\/experimental\/mcp\/[^/]+(?:\/(?:connect|disconnect|app\/call|app\/resource))?$/.test(path) ||
+      (path === '/api/reference' && method === 'GET') ||
+      (path === '/api/websearch' && method === 'POST') ||
+      (path === '/api/websearch/provider' && method === 'GET')
     );
   }
 

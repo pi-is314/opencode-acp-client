@@ -15,7 +15,7 @@
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
 - **sandbox 的 config/plugin 管理代理到 helper。** 设置 `OPENCODE_ACP_CLIENT_HELPER_CONFIG`
   （desktop sandbox）时，`GET /api/config` 返回 sandbox document 并把 model 换成 ACP 的（不是
-  opencode 的），`PATCH /api/experimental/config` 写 sandbox config，插件 list/check/gui/update 走
+  opencode 的），`PATCH /api/experimental/config` 写 sandbox config，插件 list/check/gui/update、MCP（list/resource/connect/app）、reference 搜索和 websearch 走
   helper；正常 service/TUI 保持 native。
 - **`oc-acp-client desktop`**：启动**沙箱** desktop；原版 app 保留自己的 profile 和双击入口。
   沙箱用上游 `OPENCODE_DESKTOP_TEST_ROOT`（userData + XDG 根），web-UI helper 共用同一份 config、

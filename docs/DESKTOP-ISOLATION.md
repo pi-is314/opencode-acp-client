@@ -93,6 +93,10 @@ Only routes that are machine-local and that the bridge does not implement itself
 | `/api/experimental/config` | PATCH | writes the sandbox config |
 | `/api/plugin` | GET | sandbox plugin list |
 | `/api/plugin/check`, `/api/plugin/gui`, `/api/plugin/update` | POST/GET/POST | sandbox plugin checks/UI/updates |
+| `/api/mcp`, `/api/mcp/resource` | GET | sandbox MCP list/resources |
+| `/api/experimental/mcp/{server}` (+ `/connect`, `/disconnect`, `/app/call`, `/app/resource`) | PUT/DELETE/POST | sandbox MCP actions |
+| `/api/reference` | GET | sandbox reference search |
+| `/api/websearch`, `/api/websearch/provider` | POST/GET | sandbox search provider |
 | `GET /` and assets | GET | the web page (outside `/api/`) |
 
 The helper is loopback-only; the bridge's password and CORS allowlist run before the proxy, and the
@@ -108,12 +112,11 @@ bridge's own `Authorization`/cookie headers are not forwarded. Path, query (incl
 | `/api/vcs*` | real git data, already native |
 | `/api/session*`, messages, prompt, permission, form, model, agent | the session/agent surface is ours; proxying would answer from opencode's own session store |
 | `/api/project*` | derived from this bridge's sessions |
-| `/api/mcp` | native list from the sandbox `opencode.json` (status only) |
-| `/api/credential`, `/api/integration*` | currently empty / declared refusals; not proxied yet |
+| `/api/credential`, `/api/integration*` | empty / declared refusals; these are opencode provider auth and do not drive the ACP models |
 
 Outside a sandbox (TUI/normal service) there is no `OPENCODE_ACP_CLIENT_HELPER_CONFIG`, so
-`/api/config`, `/api/config/shell` and the plugin routes stay native/empty — the TUI must not need a
-helper to start. Config/plugin proxying is a **sandbox-only** rule.
+config/plugin/MCP/reference/websearch stay native/empty — the TUI must not need a helper to start.
+All of these proxies are a **sandbox-only** rule.
 
 ## 6. What is isolated — and what is not
 

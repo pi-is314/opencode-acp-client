@@ -18,7 +18,8 @@ know what changed.
 - **Sandbox config/plugin management is proxied to the helper.** With
   `OPENCODE_ACP_CLIENT_HELPER_CONFIG` set (the desktop sandbox), `GET /api/config` returns the
   sandbox document with the ACP model (not opencode's), `PATCH /api/experimental/config` writes it,
-  and plugin list/check/gui/update go to the helper. Normal service/TUI stay native.
+  plugin list/check/gui/update, MCP (list/resource/connect/app), reference search and websearch go to
+the helper. Normal service/TUI stay native.
 - **`oc-acp-client desktop`** launches a **sandbox** desktop; the upstream app keeps its own
   profile and double-click. The sandbox uses upstream's `OPENCODE_DESKTOP_TEST_ROOT` (userData + XDG
   roots), with the web-UI helper on the same config and its own state/data. Experimental; see
