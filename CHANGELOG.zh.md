@@ -13,6 +13,10 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **helper 状态按所有者分目录。** service helper 使用
+  `<state>/opencode/service/{state,data,cache}`；`serve`/`--standalone` helper 使用
+  `<state>/opencode/standalone-<pid>/{state,data,cache}`。两者不再共享 `opencode.db`、认证、锁或
+  缓存（config 仍共享，除非设置了 sandbox config root）。
 - **`--web-proxy` 从 CLI 移除。** `serve`/`--standalone` 自己启动 helper，service bridge 向 service
   要；内部的 `BridgeServer.webProxy` 选项保留给单测注入。`scripts/e2e-web.mjs` 改为走正常的自动 helper
   路径（16 项检查，仍覆盖页面/API/认证/fs）。`--web-password` 保留为内部/高级参数。

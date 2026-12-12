@@ -102,6 +102,10 @@ to manage" was already its job, so:
   `password`; loopback never presents it.
 - **The version**: `readHelperVersion` still gates it, and a v1 helper is refused with the version it
   found — that concern was not removed by starting it here, it is caught by the check.
+- **The state**: a service helper uses `<state>/opencode/service/{state,data,cache}`; a standalone
+  `serve`/`--standalone` helper uses `<state>/opencode/standalone-<pid>/{state,data,cache}`. They do
+  not share an `opencode.db`, auth or caches; config is still shared unless the sandbox config root
+  is set.
 - **`--web-proxy` is gone from the CLI.** `serve` and `--standalone` start their own local helper;
   a service bridge asks the service. The `BridgeServer` option remains for unit fixtures that inject
   a fake helper, but argv does not expose it.

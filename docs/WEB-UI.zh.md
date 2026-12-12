@@ -77,6 +77,9 @@ bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了�
 - **密码**：每次生成，和 opencode 自己那个一起记进 `service.json` 的 `password`；本机 loopback 从不带它。
 - **版本**：`readHelperVersion` 仍然把关，v1 的 helper 会被明确拒绝并说出装的是哪个版本 —— 那条顾虑
   没有被"代起"消掉，它被检查接住了。
+- **状态目录**：service helper 使用 `<state>/opencode/service/{state,data,cache}`；
+  `serve`/`--standalone` 的 helper 使用 `<state>/opencode/standalone-<pid>/{state,data,cache}`。
+  两者不共享 `opencode.db`、认证或缓存；config 仍共享，除非设置了 sandbox config root。
 - **`--web-proxy` 已从 CLI 移除**：`serve`/`--standalone` 自己启动 helper，service bridge 向 service 要。
   内部的 `BridgeServer.webProxy` 选项只留给单测注入 fake helper；`--web-password` 仍作为内部参数接受，
   但两者都不在 help 里。

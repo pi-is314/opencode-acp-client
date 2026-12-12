@@ -15,6 +15,10 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **Helper state is keyed by owner.** A service helper now lives in
+  `<state>/opencode/service/{state,data,cache}` and a standalone `serve`/`--standalone` helper in
+  `<state>/opencode/standalone-<pid>/{state,data,cache}`. They no longer share `opencode.db`, auth,
+  locks or caches with each other (config remains shared unless the sandbox config root is set).
 - **`--web-proxy` is removed from the CLI.** `serve`/`--standalone` start their own helper, and a
   service bridge asks the service; the internal `BridgeServer.webProxy` option stays for unit
   fixtures. `scripts/e2e-web.mjs` now exercises the normal automatic-helper path instead of injecting

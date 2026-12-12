@@ -32,7 +32,7 @@ oc-acp-client service（sandbox supervisor）
 
 web-UI helper（该 service 拉起的 `opencode serve`）
   config                    <root>/config          （与 sandbox desktop 相同）
-  state/data/cache          <root>/acp/opencode/{state,data,cache}
+  state/data/cache          <root>/acp/opencode/service/{state,data,cache}
 
 ACP agent（service 启动）
   继承 service 的环境；不会被重定向进 <root>

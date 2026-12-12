@@ -271,6 +271,18 @@ function waitForHelperUrl(child: ChildProcess, timeoutMs = 60_000): Promise<URL>
 }
 
 /**
+ * The helper's own opencode XDG root, keyed by its owner.
+ *
+ * A service helper persists across `service restart` and is shared by every agent bridge; a
+ * standalone `serve`/`--standalone` helper belongs to one launcher and must not share the service's
+ * `opencode.db`, locks, auth, model cache or plugin caches. The TUI's per-agent roots are siblings
+ * under `<state>/opencode/<agent>`, so `service` / `standalone-<pid>` cannot collide with them.
+ */
+function helperStateRoot(kind: 'service' | 'standalone'): string {
+  return join(serviceDir(), 'opencode', kind === 'service' ? 'service' : `standalone-${process.pid}`);
+}
+
+/**
  * Single-flight for the standalone helper. The TUI fires several `/api/fs/list` requests at once
  * (absolute and `/private` spellings), and without this each request started its OWN
  * `opencode serve` — a burst of helpers, some not ready, and the completion showed
@@ -304,7 +316,7 @@ async function startLocalWebHelperOnce(explicitBinary?: string): Promise<string>
   // state/data/cache under our state root too: otherwise it would open the user's real
   // `~/.local/share/opencode/opencode.db` while a global opencode server may have it — two servers,
   // one SQLite database. Config stays shared (the page and the TUI read the same config).
-  const helperRoot = join(serviceDir(), 'opencode');
+  const helperRoot = helperStateRoot('standalone');
   const helperEnv: NodeJS.ProcessEnv = {
     ...process.env,
     OPENCODE_PASSWORD: password,
@@ -880,7 +892,7 @@ export class Service {
     // is the owner's native data) and its cache into `~/.cache`. State/data/cache are ours; CONFIG
     // stays shared on purpose — the TUI reads the same `~/.config/opencode`, and settings/plugins
     // are meant to be the user's, not a private copy (see docs/WEB-UI.md).
-    const helperRoot = join(serviceDir(), 'opencode');
+    const helperRoot = helperStateRoot('service');
     const helperEnv: NodeJS.ProcessEnv = {
       ...process.env,
       XDG_STATE_HOME: join(helperRoot, 'state'),
