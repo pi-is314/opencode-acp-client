@@ -53,6 +53,11 @@
  *   FAKE_ACP_COMBO_IN_REPLY=1        include `[mode=<m> model=<id> effort=<e>]` in prompt replies
  *   FAKE_ACP_ECHO_CONFIG_UPDATE=1    emit `config_option_update` on `set_config_option` / `set_mode`,
  *                                    and reject mid-turn config switches while a prompt is active
+ *   FAKE_ACP_MID_TURN_CONFIG=allow|reject|mode-only-allow
+ *                                    override mid-turn config switch policy independently of
+ *                                    FAKE_ACP_ECHO_CONFIG_UPDATE
+ *   FAKE_ACP_PERMISSION_BY_MODE=1    skip permission prompts when active mode is `auto`/`yolo`
+ *   FAKE_ACP_PERMISSION_STEPS=<n>    run <n> permission-gated tool steps per prompt (default 1)
  *   FAKE_ACP_MODE_UPDATE=<mode>      emit a `config_option_update` moving mode during a prompt
  *   FAKE_ACP_CURRENT_MODE_UPDATE=<m> emit a `current_mode_update` moving mode during a prompt
  *   FAKE_ACP_ADVERSARIAL_TOOL_ID=1   a tool call whose id looks like a content part (`reasoning:0`)
@@ -69,7 +74,9 @@
  *                                    the answer back as `ELICIT <json>`
  *   FAKE_ACP_ELICIT=url              ask in the mode we do NOT advertise; the
  *                                    refusal (`-32602`) is streamed the same way
- *   FAKE_ACP_GATE=<path>             pause mid-turn until the test creates `<path>`.
+ *   FAKE_ACP_GATE=<path>             pause mid-turn until the test creates `<path>.<label>`
+ *                                    (`before-tool`, `before-complete`, or `before-step-<n>`
+ *                                    when `FAKE_ACP_PERMISSION_STEPS > 1`).
  *                                    This is the timing hook Zed's tests use channels for:
  *                                    send a frame, WAIT, let the test assert what the
  *                                    bridge did with it, then continue. Written as a file
@@ -209,8 +216,17 @@ function applyScenario() {
 
 const sessions = new Map()
 // Sessions currently executing `session/prompt`, used when `FAKE_ACP_ECHO_CONFIG_UPDATE=1`
-// simulates strict ACP agents that reject mid-turn config switches.
+// or `FAKE_ACP_MID_TURN_CONFIG` configures mid-turn switch handling.
 const activePrompts = new Set()
+
+function shouldRejectMidTurnConfig(sessionId, kind) {
+  if (!activePrompts.has(sessionId)) return false
+  const policy = process.env.FAKE_ACP_MID_TURN_CONFIG
+  if (policy === 'allow') return false
+  if (policy === 'mode-only-allow') return kind !== 'mode'
+  if (policy === 'reject') return true
+  return process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1'
+}
 // A hanging prompt is deliberately unresolved until the client sends session/cancel. Keeping
 // the responder lets cancellation tests prove terminal cleanup without turning the fixture into
 // a permanently leaked request.
@@ -772,78 +788,113 @@ async function runPrompt(sessionId, prompt) {
     }
   }
 
-  if (process.env.FAKE_ACP_PERMISSION) {
+  if (process.env.FAKE_ACP_PERMISSION || process.env.FAKE_ACP_PERMISSION_BY_MODE === '1') {
     if (process.env.FAKE_ACP_PRE_PERMISSION_TEXT) {
       for (const chunk of chunksOf(process.env.FAKE_ACP_PRE_PERMISSION_TEXT)) {
         update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
       }
     }
     const rich = process.env.FAKE_ACP_PERMISSION_RICH === '1'
+    const byMode = process.env.FAKE_ACP_PERMISSION_BY_MODE === '1'
+    const steps = Math.max(1, Number(process.env.FAKE_ACP_PERMISSION_STEPS ?? 1) || 1)
+    const stepDelayMs = Math.max(0, Number(process.env.FAKE_ACP_PERMISSION_STEP_DELAY_MS ?? 0) || 0)
     const cwd = sessions.get(sessionId)?.cwd ?? process.cwd()
-    let toolCallId = 'call-1'
-    let answer
-    if (rich && /\bedit\b/i.test(text)) {
-      toolCallId = 'call-edit-1'
-      const editPath = `${cwd}/demo.ts`
-      const toolCall = {
-        name: 'edit_file',
-        title: `Edit ${editPath}`,
-        kind: 'edit',
-        rawInput: { Path: editPath, Target: 'const x = 1;\n', Replacement: 'const x = 2;\n' },
-        content: [{ type: 'diff', path: editPath, oldText: 'const x = 1;\n', newText: 'const x = 2;\n' }],
-        locations: [{ path: editPath }],
+
+    for (let step = 1; step <= steps; step += 1) {
+      if (step > 1 && stepDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, stepDelayMs))
       }
-      update(sessionId, {
-        sessionUpdate: 'tool_call',
-        toolCallId,
-        status: 'pending',
-        ...toolCall,
-      })
-      answer = await askPermission(sessionId, toolCallId, toolCall)
-    } else if (rich && /\bshell\b/i.test(text)) {
-      toolCallId = 'call-shell-1'
-      const toolCall = {
-        name: 'run_command',
-        title: 'echo hello-perm',
-        kind: 'execute',
-        rawInput: { CommandLine: 'echo hello-perm' },
+      if (step > 1 && process.env.FAKE_ACP_GATE) {
+        await gate(`before-step-${step}`)
       }
-      update(sessionId, {
-        sessionUpdate: 'tool_call',
-        toolCallId,
-        status: 'pending',
-        ...toolCall,
-      })
-      answer = await askPermission(sessionId, toolCallId, toolCall)
-    } else {
-      answer = await askPermission(sessionId, toolCallId)
-      update(sessionId, {
-        sessionUpdate: 'tool_call',
-        toolCallId,
-        title: 'risky',
+      const currentMode = sessions.get(sessionId)?.mode
+      const skipPermission = byMode && (currentMode === 'auto' || currentMode === 'yolo')
+      let toolCallId = step === 1 ? 'call-1' : `call-${step}`
+      let toolCall = {
+        title: step === 1 ? 'risky' : `risky-${step}`,
         kind: 'other',
-        status: 'pending',
-        rawInput: { danger: true },
+        rawInput: step === 1 ? { danger: true } : { danger: true, step },
+      }
+      let isRichStep = false
+      if (rich && /\bedit\b/i.test(text)) {
+        isRichStep = true
+        toolCallId = step === 1 ? 'call-edit-1' : `call-edit-${step}`
+        const editPath = `${cwd}/demo.ts`
+        toolCall = {
+          name: 'edit_file',
+          title: `Edit ${editPath}`,
+          kind: 'edit',
+          rawInput: { Path: editPath, Target: 'const x = 1;\n', Replacement: 'const x = 2;\n' },
+          content: [{ type: 'diff', path: editPath, oldText: 'const x = 1;\n', newText: 'const x = 2;\n' }],
+          locations: [{ path: editPath }],
+        }
+      } else if (rich && /\bshell\b/i.test(text)) {
+        isRichStep = true
+        toolCallId = step === 1 ? 'call-shell-1' : `call-shell-${step}`
+        toolCall = {
+          name: 'run_command',
+          title: 'echo hello-perm',
+          kind: 'execute',
+          rawInput: { CommandLine: 'echo hello-perm' },
+        }
+      }
+
+      if (skipPermission) {
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          status: 'in_progress',
+          ...toolCall,
+        })
+        for (const chunk of chunksOf(`AUTO_STEP_${step} mode=${currentMode} `)) {
+          update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
+        }
+        update(sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: `auto-allowed:${currentMode}` } }],
+        })
+        continue
+      }
+
+      let answer
+      if (isRichStep) {
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          status: 'pending',
+          ...toolCall,
+        })
+        answer = await askPermission(sessionId, toolCallId, toolCall)
+      } else {
+        answer = await askPermission(sessionId, toolCallId)
+        update(sessionId, {
+          sessionUpdate: 'tool_call',
+          toolCallId,
+          status: 'pending',
+          ...toolCall,
+        })
+      }
+      const outcome = answer?.outcome
+      const rejected =
+        outcome?.outcome === 'cancelled' ||
+        outcome?.optionId === 'reject-once' ||
+        outcome?.optionId === 'reject-always'
+      // Report the outcome the client sent, so a test can prove the answer actually
+      // reached the agent — not merely that the bridge emitted its own events.
+      for (const chunk of chunksOf(`PERM ${JSON.stringify(answer?.outcome ?? null)}`)) {
+        update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
+      }
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: rejected ? 'failed' : 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: rejected ? 'rejected' : 'allowed' } }],
       })
-    }
-    const outcome = answer?.outcome
-    const rejected =
-      outcome?.outcome === 'cancelled' ||
-      outcome?.optionId === 'reject-once' ||
-      outcome?.optionId === 'reject-always'
-    // Report the outcome the client sent, so a test can prove the answer actually
-    // reached the agent — not merely that the bridge emitted its own events.
-    for (const chunk of chunksOf(`PERM ${JSON.stringify(answer?.outcome ?? null)}`)) {
-      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } })
-    }
-    update(sessionId, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId,
-      status: rejected ? 'failed' : 'completed',
-      content: [{ type: 'content', content: { type: 'text', text: rejected ? 'rejected' : 'allowed' } }],
-    })
-    if (rejected) {
-      return { stopReason: 'refusal' }
+      if (rejected) {
+        return { stopReason: 'refusal' }
+      }
     }
   }
 
@@ -1598,7 +1649,7 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, 'Invalid params: mode switch refused by the fixture')
         return
       }
-      if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && activePrompts.has(msg.params?.sessionId)) {
+      if (shouldRejectMidTurnConfig(msg.params?.sessionId, 'mode')) {
         respondError(msg.id, -32602, 'Invalid params: cannot switch modes while a prompt is running')
         return
       }
@@ -1668,7 +1719,7 @@ async function onMessage(msg) {
         respondError(msg.id, -32602, 'Invalid params: model switch refused by the fixture')
         return
       }
-      if (process.env.FAKE_ACP_ECHO_CONFIG_UPDATE === '1' && activePrompts.has(msg.params?.sessionId)) {
+      if (shouldRejectMidTurnConfig(msg.params?.sessionId, msg.params?.configId === 'mode' ? 'mode' : 'other')) {
         respondError(msg.id, -32602, 'Invalid params: cannot switch config while a prompt is running')
         return
       }
@@ -1787,7 +1838,9 @@ async function onMessage(msg) {
         model: process.env.FAKE_ACP_RESUME_MODEL ?? '["fake","model-1"]',
       })
       const resumeModes =
-        process.env.FAKE_ACP_LEGACY_MODES === '1' ? legacyModesState(defaultModeValue()) : undefined
+        process.env.FAKE_ACP_LEGACY_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both'
+          ? legacyModesState(defaultModeValue())
+          : undefined
       respond(msg.id, {
         ...(resumeOptions.length > 0 ? { configOptions: resumeOptions } : {}),
         ...(resumeModes ? { modes: resumeModes } : {}),
@@ -1992,7 +2045,9 @@ async function onMessage(msg) {
         })
       }
       const loadModes =
-        process.env.FAKE_ACP_LEGACY_MODES === '1' ? legacyModesState(defaultModeValue()) : undefined
+        process.env.FAKE_ACP_LEGACY_MODES === '1' || process.env.FAKE_ACP_LEGACY_MODES === 'both'
+          ? legacyModesState(defaultModeValue())
+          : undefined
       respond(msg.id, {
         ...(inResponse && loadOptions.length > 0 ? { configOptions: loadOptions } : {}),
         ...(loadModes ? { modes: loadModes } : {}),

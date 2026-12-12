@@ -170,6 +170,12 @@ export interface SessionRecord {
    */
   turnBaseline?: { mode?: string; model?: { providerID: string; modelID: string; variant?: string } };
   /**
+   * Timestamp (ms) of the most recent `POST /api/session/:id/agent` mode change on an
+   * existing session, used to distinguish paired `Shift+Tab` mode+model commits from
+   * later explicit `/models` picks.
+   */
+  lastAgentSwitchAt?: number;
+  /**
    * A resumed session's tape, read off disk on first use and then frozen. It is
    * kept beside `messages` rather than copied into it: `messages` is the bridge's
    * own append-ordered record of what it watched happen, this is what happened

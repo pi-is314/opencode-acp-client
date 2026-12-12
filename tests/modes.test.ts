@@ -147,6 +147,7 @@ async function start(
     resumeVisibleSessionId?: string;
     mapPath?: string;
     warmCatalog?: boolean;
+    pairSwitchWindowMs?: number;
   } = {},
 ): Promise<{ url: string; server: BridgeServer; mapPath: string; logs: string[] }> {
   const { env: mergedEnv, mapPath } = isolatedMapEnv(env, options.mapPath);
@@ -159,6 +160,7 @@ async function start(
     env: mergedEnv,
     ...(options.resumeSession ? { resumeSession: options.resumeSession } : {}),
     ...(options.resumeVisibleSessionId ? { resumeVisibleSessionId: options.resumeVisibleSessionId } : {}),
+    ...(options.pairSwitchWindowMs !== undefined ? { pairSwitchWindowMs: options.pairSwitchWindowMs } : {}),
     onLog: (line) => logs.push(line),
   });
   servers.push(server);
@@ -374,6 +376,46 @@ describe('an agent that advertises modes BOTH ways (qwen 0.26.7)', () => {
     const reply = await promptAndWaitReply(url, sessionId, 'did the mode take?');
     expect(reply).toContain('[mode=plan]');
   });
+
+  it(
+    'continues switching through session/set_mode after a config_option_update or model change',
+    async () => {
+      // Regression: `applyConfigOptions()` used to clear `state.standardModes = undefined` whenever
+      // `options` contained a `mode` entry — so as soon as `POST /api/session` reconciled `model`
+      // (or `POST /model` / an echoed `config_option_update` landed), subsequent mode switches
+      // silently fell back from `session/set_mode` to `session/set_config_option`, hanging agents
+      // like qwen that never answer `set_config_option` for `mode`.
+      const { url } = await start({
+        ...both,
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_MID_TURN_CONFIG: 'mode-only-allow',
+        FAKE_ACP_MODE_CONFIG_UNANSWERED: '1',
+        FAKE_ACP_MODE_IN_REPLY: '1',
+      });
+      const createResp = await fetch(`${url}/api/session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          agent: 'default',
+          model: { providerID: 'fake', id: 'model-2' },
+        }),
+      });
+      expect(createResp.status).toBe(200);
+      const created = (await createResp.json()) as { data: { id: string } };
+      const sessionId = created.data.id;
+
+      const switchResp = await fetch(`${url}/api/session/${sessionId}/agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'auto' }),
+      });
+      expect(switchResp.status).toBe(204);
+
+      const reply = await promptAndWaitReply(url, sessionId, 'did set_mode survive model config update?');
+      expect(reply).toContain('[mode=auto]');
+    },
+    4_000,
+  );
 });
 
 describe('agent-driven config_option_update for mode', () => {
@@ -1205,6 +1247,7 @@ describe('composer (agent, model, variant) invariant on <ENTER>', () => {
       expect(badVariant.status).toBe(400);
 
       // Valid mid-turn switches + queued prompt must succeed with 204/200 without hitting agent mid-turn.
+      const switchOffset = stream.events.length;
       const modeSwitch = await fetch(`${url}/api/session/${sessionId}/agent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1219,6 +1262,30 @@ describe('composer (agent, model, variant) invariant on <ENTER>', () => {
       });
       expect(modelSwitch.status).toBe(204);
 
+      // Held on default (honest active backend mode) + bare-1 until switch-time form and Turn 1 settle.
+      const heldSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(heldSession.data.agent).toBe('default');
+      expect(heldSession.data.model).toEqual({ providerID: 'acp', id: 'bare-1', variant: 'low' });
+
+      await stream.until((evts) => evts.slice(switchOffset).some((e) => e.type === 'form.created'));
+      const switchForm = (
+        stream.events.slice(switchOffset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string };
+        }
+      ).form;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${switchForm.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'switch' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(switchOffset).some((e) => e.type === 'session.model.selected'));
+
       const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1229,11 +1296,12 @@ describe('composer (agent, model, variant) invariant on <ENTER>', () => {
       const midSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
         data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
       };
-      expect(midSession.data.agent).toBe('auto');
+      expect(midSession.data.agent).toBe('default');
       expect(midSession.data.model).toEqual({ providerID: 'acp', id: 'bare-2', variant: 'medium' });
 
-      // Release Turn 1 and wait for both turns to complete.
+      // Release Turn 1 and wait for both turns to complete without a duplicate form.
       writeFileSync(`${gatePath}.before-complete`, '');
+
       let assistants: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }> = [];
       const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
@@ -1294,17 +1362,25 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
     };
     return body.data
       .filter((m) => m.type === 'assistant')
-      .map((m) => m.content?.find((c) => c.type === 'text')?.text ?? '')
+      .map((m) =>
+        (m.content ?? [])
+          .filter((c) => c.type === 'text')
+          .map((c) => c.text ?? '')
+          .join('\n'),
+      )
       .filter(Boolean);
   }
 
   it('pauses before agent.prompt() with Continue/Abort FormPrompt on Abort and Continue', async () => {
-    const { url, logs } = await start({
-      FAKE_ACP_MODELS: 'bare',
-      FAKE_ACP_MODES: '1',
-      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
-      FAKE_ACP_COMBO_IN_REPLY: '1',
-    });
+    const { url, logs } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 25 },
+    );
     const sessionResp = await fetch(`${url}/api/session`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1324,8 +1400,9 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
     await stream.ready;
 
     try {
-      // Switch BOTH mode (default -> auto) and model (bare-1 -> bare-2 high).
+      // Switch BOTH mode (default -> auto) and model (bare-1 -> bare-2 high) outside pairing window.
       await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2', 'high');
 
       const prompt2 = await fetch(`${url}/api/session/${sessionId}/prompt`, {
@@ -1429,6 +1506,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       // Turn 3: switch mode + model relative to Turn 1 baseline and pick Continue.
       const eventOffset = stream.events.length;
       await setAgent(url, sessionId, 'plan');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
 
       const prompt3 = await fetch(`${url}/api/session/${sessionId}/prompt`, {
@@ -1471,12 +1549,15 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
   });
 
   it('cancels cleanly on Esc (DELETE /form/:fid) and /interrupt without calling agent.prompt()', async () => {
-    const { url, logs } = await start({
-      FAKE_ACP_MODELS: 'bare',
-      FAKE_ACP_MODES: '1',
-      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
-      FAKE_ACP_COMBO_IN_REPLY: '1',
-    });
+    const { url, logs } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 25 },
+    );
     const sessionId = await createSession(url);
     await promptAndWaitReply(url, sessionId, 'turn 1');
 
@@ -1486,6 +1567,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
     try {
       // Case 1: Esc (DELETE /api/session/:id/form/:fid)
       await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
       expect(
         (
@@ -1519,6 +1601,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       // Case 2: POST /interrupt while form is open (still diverges from Turn 1 baseline)
       const offset = stream.events.length;
       await setAgent(url, sessionId, 'plan');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
       expect(
         (
@@ -1548,12 +1631,15 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
   });
 
   it('skips confirmation on Home /new first turns, single-axis switches, variant-only changes, and round-trips back to baseline', async () => {
-    const { url } = await start({
-      FAKE_ACP_MODELS: 'bare',
-      FAKE_ACP_MODES: '1',
-      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
-      FAKE_ACP_COMBO_IN_REPLY: '1',
-    });
+    const { url } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 25 },
+    );
 
     const stream = subscribe(url);
     await stream.ready;
@@ -1584,8 +1670,10 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
 
       // 5) Switch both mode+model, then switch both back before pressing <ENTER>
       await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
       await setAgent(url, sessionId, 'default');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-1', 'low');
       const turn5 = await promptAndWaitReply(url, sessionId, 'round-trip back');
       expect(turn5).toContain('[mode=default model=bare-1 effort=low]');
@@ -1597,12 +1685,15 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
   });
 
   it('preserves baseline across Abort, Esc, and /interrupt so switching back skips a 2nd form', async () => {
-    const { url } = await start({
-      FAKE_ACP_MODELS: 'bare',
-      FAKE_ACP_MODES: '1',
-      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
-      FAKE_ACP_COMBO_IN_REPLY: '1',
-    });
+    const { url } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 25 },
+    );
     const sessionResp = await fetch(`${url}/api/session`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1627,6 +1718,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       }): Promise<void> => {
         const offset = stream.events.length;
         await setAgent(url, sessionId, 'default');
+        await new Promise((resolve) => setTimeout(resolve, 40));
         await setModel(url, sessionId, 'bare-1');
         expect(
           (
@@ -1761,17 +1853,10 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       writeFileSync(`${gatePath}.before-complete`, '');
       await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
 
-      // Idle switch to (default, bare-2, high), then submit Turn 2.
+      // Idle switch to (default, bare-2, high), confirm switch-time form, then submit Turn 2.
       const offset = stream.events.length;
       await setAgent(url, sessionId, 'default');
       await setModel(url, sessionId, 'bare-2', 'high');
-
-      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'turn 2 after idle switch' }),
-      });
-      expect(turn2Resp.status).toBe(200);
 
       await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
       const form = (
@@ -1780,12 +1865,20 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
         }
       ).form;
 
-      const continueResp = await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+      const switchResp = await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ answer: { decision: 'continue' } }),
+        body: JSON.stringify({ answer: { decision: 'switch' } }),
       });
-      expect(continueResp.status).toBe(204);
+      expect(switchResp.status).toBe(204);
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.model.selected'));
+
+      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 after idle switch' }),
+      });
+      expect(turn2Resp.status).toBe(200);
 
       await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.idle'));
       const replies = await assistantReplies(url, sessionId);
@@ -1902,13 +1995,6 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       await setAgent(second.url, sessionId, 'default');
       await setModel(second.url, sessionId, 'bare-2');
 
-      const promptResp = await fetch(`${second.url}/api/session/${sessionId}/prompt`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'turn 2 after restart' }),
-      });
-      expect(promptResp.status).toBe(200);
-
       await stream.until((evts) => evts.some((e) => e.type === 'form.created'));
       const form = (
         stream.events.find((e) => e.type === 'form.created')!.data as {
@@ -1919,14 +2005,24 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
         'Switching mode Auto → Default also changed the model from Bare One to Bare Two.',
       );
 
-      const continueResp = await fetch(`${second.url}/api/session/${sessionId}/form/${form.id}/reply`, {
+      const switchResp = await fetch(`${second.url}/api/session/${sessionId}/form/${form.id}/reply`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ answer: { decision: 'continue' } }),
+        body: JSON.stringify({ answer: { decision: 'switch' } }),
       });
-      expect(continueResp.status).toBe(204);
+      expect(switchResp.status).toBe(204);
+      await stream.until((evts) => evts.some((e) => e.type === 'session.model.selected'));
 
-      await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
+      const afterOffset = stream.events.length;
+      const promptResp = await fetch(`${second.url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 after restart' }),
+      });
+      expect(promptResp.status).toBe(200);
+
+      await stream.until((evts) => evts.slice(afterOffset).some((e) => e.type === 'session.idle'));
+      expect(stream.events.slice(afterOffset).some((e) => e.type === 'form.created')).toBe(false);
       const replies = await assistantReplies(second.url, sessionId);
       expect(replies[0]).toContain('[mode=default model=bare-2');
     } finally {
@@ -1970,13 +2066,31 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       writeFileSync(`${gatePath}.before-tool`, '');
       await stream.until((evts) => evts.some((e) => e.type === 'session.tool.input.started'));
 
-      // Defer mode + model mid-turn without queuing a prompt; Turn 1 ends with empty inbox.
+      // Defer mode + model mid-turn without queuing a prompt; confirm switch-time form, then Turn 1 ends.
+      const switchOffset = stream.events.length;
       await setAgent(url, sessionId, 'auto');
       await setModel(url, sessionId, 'bare-2', 'high');
+      await stream.until((evts) => evts.slice(switchOffset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(switchOffset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string; fields: Array<{ description?: string }> };
+        }
+      ).form;
+      expect(form.fields[0]?.description).toBe(
+        'Switching mode Default → Auto also changed the model from Bare One (low) to Bare Two (high).',
+      );
+      const switchResp = await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answer: { decision: 'switch' } }),
+      });
+      expect(switchResp.status).toBe(204);
+      await stream.until((evts) => evts.slice(switchOffset).some((e) => e.type === 'session.model.selected'));
+
       writeFileSync(`${gatePath}.before-complete`, '');
       await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
 
-      // Without any idle switch, Turn 2 must reconcile the deferred (auto, bare-2, high) and prompt to confirm.
+      // Without any idle switch, Turn 2 must reconcile the deferred (auto, bare-2, high) without a duplicate form.
       const offset = stream.events.length;
       const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
         method: 'POST',
@@ -1985,24 +2099,8 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       });
       expect(turn2Resp.status).toBe(200);
 
-      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
-      const form = (
-        stream.events.slice(offset).find((e) => e.type === 'form.created')!.data as {
-          form: { id: string; fields: Array<{ description?: string }> };
-        }
-      ).form;
-      expect(form.fields[0]?.description).toBe(
-        'Switching mode Default → Auto also changed the model from Bare One (low) to Bare Two (high).',
-      );
-
-      const continueResp = await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ answer: { decision: 'continue' } }),
-      });
-      expect(continueResp.status).toBe(204);
-
       await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.idle'));
+      expect(stream.events.slice(offset).some((e) => e.type === 'form.created')).toBe(false);
       const replies = await assistantReplies(url, sessionId);
       expect(replies[0]).toContain('[mode=auto model=bare-2 effort=high]');
     } finally {
@@ -2013,12 +2111,15 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
   });
 
   it('triggers Confirm model change on POST /command for Abort and Continue', async () => {
-    const { url } = await start({
-      FAKE_ACP_MODELS: 'bare',
-      FAKE_ACP_MODES: '1',
-      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
-      FAKE_ACP_COMBO_IN_REPLY: '1',
-    });
+    const { url } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 25 },
+    );
     const sessionResp = await fetch(`${url}/api/session`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -2036,8 +2137,9 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
     const stream = subscribe(url);
     await stream.ready;
     try {
-      // Abort a slash command after switching mode + model.
+      // Abort a slash command after switching mode + model outside pairing window.
       await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
       const abortCmd = await fetch(`${url}/api/session/${sessionId}/command`, {
         method: 'POST',
@@ -2065,6 +2167,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       // Continue a slash command on (plan, bare-2).
       const offset = stream.events.length;
       await setAgent(url, sessionId, 'plan');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       await setModel(url, sessionId, 'bare-2');
       const contCmd = await fetch(`${url}/api/session/${sessionId}/command`, {
         method: 'POST',
@@ -2095,6 +2198,1010 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       expect(replies[0]).toContain('/review run me');
       expect(replies[0]).toContain('[mode=plan model=bare-2');
     } finally {
+      stream.close();
+    }
+  });
+
+  it('does not mutate ACP agent config when submit-time confirmation is Aborted after mid-turn deferral', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-abort-order-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url, logs } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1', variant: 'low' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 1 on default/bare-1' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.tool.input.started'));
+
+      // Explicit mode switch followed later (>1.5s) by model switch mid-turn so submit-time gate owns confirmation.
+      await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      await setModel(url, sessionId, 'bare-2', 'high');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
+
+      const offset = stream.events.length;
+      const logStart = logs.length;
+      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 aborted before reconcile' }),
+      });
+      expect(turn2Resp.status).toBe(200);
+
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(offset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string };
+        }
+      ).form;
+
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'abort' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.idle'));
+
+      const sliceLogs = logs.slice(logStart);
+      expect(sliceLogs.some((line) => line.includes('reconciled model -> acp/bare-2'))).toBe(false);
+      expect(sliceLogs.some((line) => line.includes('restored sticky mode -> auto'))).toBe(false);
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      stream.close();
+    }
+  });
+
+  it('enforces confirmation in deliverPending() before running a queued mid-turn prompt', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-deliver-confirm-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1', variant: 'low' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 1 running' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.tool.input.started'));
+
+      // Explicit mode then delayed (>1.5s) model switch + queued Turn 2 while Turn 1 is busy.
+      await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      await setModel(url, sessionId, 'bare-2', 'medium');
+
+      const queuedResp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'queued turn 2 must confirm', delivery: 'steer' }),
+      });
+      expect(queuedResp.status).toBe(200);
+
+      const offset = stream.events.length;
+      writeFileSync(`${gatePath}.before-complete`, '');
+
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(offset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string };
+        }
+      ).form;
+
+      // Queued prompt must NOT have run yet before form resolution.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(await assistantReplies(url, sessionId)).toHaveLength(1);
+
+      const afterReplyOffset = stream.events.length;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'continue' } }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until((evts) => evts.slice(afterReplyOffset).some((e) => e.type === 'session.idle'));
+      const replies = await assistantReplies(url, sessionId);
+      expect(replies).toHaveLength(2);
+      expect(replies[0]).toContain('[mode=auto model=bare-2 effort=medium]');
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      stream.close();
+    }
+  });
+
+  it('prompts at switch time on idle paired /agent + /model and handles Keep, Esc, /interrupt, and Switch without duplicate prompt form', async () => {
+    const { url, logs } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+    expect(await promptAndWaitReply(url, sessionId, 'turn 1 baseline')).toContain(
+      '[mode=default model=bare-1',
+    );
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      // 1) Paired idle switch (default -> auto, bare-1 -> bare-2 high): Keep Bare One
+      const offset1 = stream.events.length;
+      const logStart1 = logs.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'high');
+
+      await stream.until((evts) => evts.slice(offset1).some((e) => e.type === 'form.created'));
+      const form1 = (
+        stream.events.slice(offset1).find((e) => e.type === 'form.created')!.data as {
+          form: {
+            id: string;
+            title: string;
+            metadata?: { kind?: string };
+            fields: Array<{
+              key: string;
+              default?: unknown;
+              description?: string;
+              options?: Array<{ value: string; label: string }>;
+            }>;
+          };
+        }
+      ).form;
+
+      expect(form1.title).toBe('Confirm model change');
+      expect(form1.metadata?.kind).toBe('mcp-elicitation');
+      expect(form1.fields[0]?.default).toBeUndefined();
+      expect(form1.fields[0]?.description).toBe(
+        'Switching mode Default → Auto also changed the model from Bare One to Bare Two (high).',
+      );
+      expect(form1.fields[0]?.options?.map((o) => ({ value: o.value, label: o.label }))).toEqual([
+        { value: 'keep', label: 'Keep Bare One' },
+        { value: 'switch', label: 'Switch to Bare Two (high)' },
+      ]);
+      // Must NOT emit session.model.selected or mutate ACP agent while waiting.
+      expect(stream.events.slice(offset1).some((e) => e.type === 'session.model.selected')).toBe(false);
+      expect(logs.slice(logStart1).some((l) => l.includes('set_config_option model=bare-2'))).toBe(false);
+      expect(logs.slice(logStart1).some((l) => /set effort=default|effort -> default/.test(l))).toBe(false);
+
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form1.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'keep' } }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until(
+        (evts) =>
+          evts.slice(offset1).some((e) => e.type === 'form.replied') &&
+          evts
+            .slice(offset1)
+            .filter((e) => e.type === 'session.model.selected')
+            .length >= 2,
+      );
+      const modelEvents1 = stream.events
+        .slice(offset1)
+        .filter((e) => e.type === 'session.model.selected')
+        .map((e) => (e.data as { model?: { id?: string } }).model?.id);
+      expect(modelEvents1).toEqual(['bare-2', 'bare-1']);
+      expect(logs.slice(logStart1).some((l) => l.includes('set_config_option model=bare-2'))).toBe(false);
+      expect(logs.slice(logStart1).some((l) => /set effort=default|effort -> default/.test(l))).toBe(false);
+
+      const sessionAfterKeep = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { id?: string; variant?: string } };
+      };
+      expect(sessionAfterKeep.data.agent).toBe('auto');
+      expect(sessionAfterKeep.data.model?.id).toBe('bare-1');
+
+      const afterKeepOffset = stream.events.length;
+      expect(await promptAndWaitReply(url, sessionId, 'after keep')).toContain('[mode=auto model=bare-1');
+      expect(stream.events.slice(afterKeepOffset).some((e) => e.type === 'form.created')).toBe(false);
+
+      // 2) Esc (DELETE /form/:fid) keeps Bare One
+      const offset2 = stream.events.length;
+      await setAgent(url, sessionId, 'plan');
+      await setModel(url, sessionId, 'bare-2');
+      await stream.until((evts) => evts.slice(offset2).some((e) => e.type === 'form.created'));
+      const form2 = (
+        stream.events.slice(offset2).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      expect((await fetch(`${url}/api/session/${sessionId}/form/${form2.id}`, { method: 'DELETE' })).status).toBe(
+        204,
+      );
+      await stream.until(
+        (evts) =>
+          evts.slice(offset2).some((e) => e.type === 'form.cancelled') &&
+          evts
+            .slice(offset2)
+            .filter((e) => e.type === 'session.model.selected')
+            .length >= 2,
+      );
+      const afterEscOffset = stream.events.length;
+      expect(await promptAndWaitReply(url, sessionId, 'after esc')).toContain('[mode=plan model=bare-1');
+      expect(stream.events.slice(afterEscOffset).some((e) => e.type === 'form.created')).toBe(false);
+
+      // 3) /interrupt keeps Bare One
+      const offset3 = stream.events.length;
+      await setAgent(url, sessionId, 'default');
+      await setModel(url, sessionId, 'bare-2');
+      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'form.created'));
+      expect((await fetch(`${url}/api/session/${sessionId}/interrupt`, { method: 'POST' })).status).toBe(200);
+      await stream.until(
+        (evts) =>
+          evts.slice(offset3).some((e) => e.type === 'form.cancelled') &&
+          evts
+            .slice(offset3)
+            .filter((e) => e.type === 'session.model.selected')
+            .length >= 2,
+      );
+      const sessionAfterInt = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { id?: string } };
+      };
+      expect(sessionAfterInt.data.agent).toBe('default');
+      expect(sessionAfterInt.data.model?.id).toBe('bare-1');
+
+      // 4) Switch to Bare Two (high): applies on ACP agent and avoids duplicate form on POST /prompt
+      const offset4 = stream.events.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'high');
+      await stream.until((evts) => evts.slice(offset4).some((e) => e.type === 'form.created'));
+      const form4 = (
+        stream.events.slice(offset4).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      expect(stream.events.slice(offset4).some((e) => e.type === 'session.model.selected')).toBe(false);
+
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form4.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'switch' } }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until(
+        (evts) =>
+          evts.slice(offset4).some((e) => e.type === 'form.replied') &&
+          evts.slice(offset4).some((e) => e.type === 'session.model.selected'),
+      );
+      const sessionAfterSwitch = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { id?: string; variant?: string } };
+      };
+      expect(sessionAfterSwitch.data.agent).toBe('auto');
+      expect(sessionAfterSwitch.data.model).toMatchObject({ id: 'bare-2', variant: 'high' });
+
+      const afterSwitchOffset = stream.events.length;
+      expect(await promptAndWaitReply(url, sessionId, 'after switch')).toContain(
+        '[mode=auto model=bare-2 effort=high]',
+      );
+      expect(stream.events.slice(afterSwitchOffset).some((e) => e.type === 'form.created')).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('triggers switch-time form mid-turn alongside active permission prompt without mutating running turn', async () => {
+    const { url, logs } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_PERMISSION: 'allow',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 1 with permission' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+
+      await stream.until((evts) => evts.some((e) => e.type === 'permission.asked'));
+      const perm = (
+        stream.events.find((e) => e.type === 'permission.asked')!.data as { id: string }
+      );
+
+      // Switch mode + model while Turn 1 and permission are active.
+      const offset = stream.events.length;
+      const logStart = logs.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'high');
+
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(offset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string; fields: Array<{ options?: Array<{ value: string }> }> };
+        }
+      ).form;
+      expect(form.fields[0]?.options?.map((o) => o.value)).toEqual(['keep', 'switch']);
+      expect(logs.slice(logStart).some((l) => l.includes('set_config_option model=bare-2'))).toBe(false);
+
+      // Resolve switch-time form with 'switch' while Turn 1 is STILL busy -> must defer to pendingModel.
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'switch' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.replied'));
+      expect(logs.slice(logStart).some((l) => l.includes('set_config_option model=bare-2'))).toBe(false);
+
+      // Approve permission -> Turn 1 finishes on original (default, bare-1).
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.idle'));
+
+      const repliesAfterTurn1 = await assistantReplies(url, sessionId);
+      expect(repliesAfterTurn1[0]).toContain('[mode=default model=bare-1');
+
+      // Turn 2 runs on deferred (auto, bare-2, high) without a duplicate form.
+      const turn2Offset = stream.events.length;
+      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 after mid-turn switch' }),
+      });
+      expect(turn2Resp.status).toBe(200);
+      await stream.until((evts) => evts.slice(turn2Offset).some((e) => e.type === 'permission.asked'));
+      const perm2 = (
+        stream.events.slice(turn2Offset).find((e) => e.type === 'permission.asked')!.data as { id: string }
+      );
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm2.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(turn2Offset).some((e) => e.type === 'session.idle'));
+      const repliesAfterTurn2 = await assistantReplies(url, sessionId);
+      expect(repliesAfterTurn2[0]).toContain('[mode=auto model=bare-2 effort=high]');
+      expect(stream.events.slice(turn2Offset).some((e) => e.type === 'form.created')).toBe(false);
+
+      // Turn 3: mid-turn Keep when baseline omitted variant must NOT schedule effort=default on turn end.
+      await setModel(url, sessionId, 'bare-2');
+      const turn3Offset = stream.events.length;
+      const turn3LogStart = logs.length;
+      const turn3Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 3 mid-turn keep omitted variant' }),
+      });
+      expect(turn3Resp.status).toBe(200);
+      await stream.until((evts) => evts.slice(turn3Offset).some((e) => e.type === 'permission.asked'));
+      const perm3 = (
+        stream.events.slice(turn3Offset).find((e) => e.type === 'permission.asked')!.data as { id: string }
+      );
+      await setAgent(url, sessionId, 'default');
+      await setModel(url, sessionId, 'bare-1');
+      await stream.until((evts) => evts.slice(turn3Offset).some((e) => e.type === 'form.created'));
+      const form3 = (
+        stream.events.slice(turn3Offset).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form3.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'keep' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(turn3Offset).some((e) => e.type === 'form.replied'));
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm3.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(turn3Offset).some((e) => e.type === 'session.idle'));
+      expect(
+        logs.slice(turn3LogStart).some((l) => /set effort=default|effort -> default/.test(l)),
+      ).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('gates POST /prompt and deliverPending() while switch-time FormPrompt is open (Keep, Switch, Esc)', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-switch-prompt-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionId = await createSession(url);
+    writeFileSync(`${gatePath}.before-tool`, '');
+    writeFileSync(`${gatePath}.before-complete`, '');
+    expect(await promptAndWaitReply(url, sessionId, 'turn 1 baseline')).toContain(
+      '[mode=default model=bare-1',
+    );
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      // 1) Idle: POST /prompt arrives immediately after paired /agent + /model while form is open -> Keep runs on bare-1
+      const offset1 = stream.events.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2');
+      const p1 = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'prompt waiting on keep' }),
+      });
+      expect(p1.status).toBe(200);
+      await stream.until((evts) => evts.slice(offset1).some((e) => e.type === 'form.created'));
+      const f1 = (
+        stream.events.slice(offset1).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(await assistantReplies(url, sessionId)).toHaveLength(1);
+
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${f1.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'keep' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until((evts) => evts.slice(offset1).some((e) => e.type === 'session.idle'));
+      expect((await assistantReplies(url, sessionId))[0]).toContain('[mode=auto model=bare-1');
+
+      // 2b) Idle: POST /prompt waiting while form is open AND a follow-up prompt is queued in pendingInbox
+      //     -> Esc cancels waiting prompt cleanly without firing the queued follow-up.
+      const offset2 = stream.events.length;
+      await setAgent(url, sessionId, 'plan');
+      await setModel(url, sessionId, 'bare-2');
+      const p2 = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'prompt waiting on esc' }),
+      });
+      expect(p2.status).toBe(200);
+      await stream.until((evts) => evts.slice(offset2).some((e) => e.type === 'form.created'));
+      const queuedWhileWaiting = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'queued behind cancelled prompt', delivery: 'steer' }),
+      });
+      expect(queuedWhileWaiting.status).toBe(200);
+      await stream.until((evts) => evts.slice(offset2).some((e) => e.type === 'session.inbox.enqueued'));
+      const afterEnqueueOffset = stream.events.length;
+      const f2 = (
+        stream.events.slice(offset2).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      expect((await fetch(`${url}/api/session/${sessionId}/form/${f2.id}`, { method: 'DELETE' })).status).toBe(
+        204,
+      );
+      await stream.until((evts) => evts.slice(offset2).some((e) => e.type === 'session.idle'));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(stream.events.slice(offset2).some((e) => e.type === 'session.execution.interrupted')).toBe(true);
+      expect(stream.events.slice(afterEnqueueOffset).some((e) => e.type === 'session.inbox.delivered')).toBe(
+        false,
+      );
+      expect(await assistantReplies(url, sessionId)).toHaveLength(2);
+      const inboxBody = (await (await fetch(`${url}/api/session/${sessionId}/inbox`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(inboxBody.data).toHaveLength(1);
+      expect(
+        (await fetch(`${url}/api/session/${sessionId}/inbox/${inboxBody.data[0]!.id}`, { method: 'DELETE' }))
+          .status,
+      ).toBe(204);
+
+      // 3) Mid-turn: queued Turn 4 via deliverPending() awaits open switch-time form -> Switch runs on bare-2
+      rmSync(`${gatePath}.before-tool`, { force: true });
+      rmSync(`${gatePath}.before-complete`, { force: true });
+      const offset3 = stream.events.length;
+      const busyTurn = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'busy turn holding gate' }),
+      });
+      expect(busyTurn.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'session.tool.input.started'));
+
+      await setAgent(url, sessionId, 'default');
+      await setModel(url, sessionId, 'bare-2', 'high');
+      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'form.created'));
+      const f3 = (
+        stream.events.slice(offset3).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+
+      const queuedTurn = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'queued awaiting switch form', delivery: 'steer' }),
+      });
+      expect(queuedTurn.status).toBe(200);
+
+      writeFileSync(`${gatePath}.before-complete`, '');
+      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'session.inbox.delivered'));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(await assistantReplies(url, sessionId)).toHaveLength(3);
+
+      const afterSwitchOffset = stream.events.length;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${f3.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'switch' } }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until((evts) => evts.slice(afterSwitchOffset).some((e) => e.type === 'session.idle'));
+      const finalReplies = await assistantReplies(url, sessionId);
+      expect(finalReplies).toHaveLength(4);
+      expect(finalReplies[0]).toContain('[mode=default model=bare-2 effort=high]');
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      stream.close();
+    }
+  });
+
+  it('supersedes open switch-time form on rapid /agent or explicit /model, deduplicates re-posts, and skips switch-time form outside pairing window', async () => {
+    const { url } = await start(
+      {
+        FAKE_ACP_MODELS: 'bare',
+        FAKE_ACP_MODES: '1',
+        FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+        FAKE_ACP_COMBO_IN_REPLY: '1',
+      },
+      { pairSwitchWindowMs: 80 },
+    );
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+    expect(await promptAndWaitReply(url, sessionId, 'turn 1 baseline')).toContain(
+      '[mode=default model=bare-1',
+    );
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      // 1) Duplicate POST /model re-post keeps the same switch-time form open without creating a 2nd form.
+      const off1 = stream.events.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'medium');
+      await stream.until((evts) => evts.slice(off1).some((e) => e.type === 'form.created'));
+      const form1 = (
+        stream.events.slice(off1).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+
+      await setModel(url, sessionId, 'bare-2', 'medium');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(stream.events.slice(off1).filter((e) => e.type === 'form.created')).toHaveLength(1);
+      expect(stream.events.slice(off1).some((e) => e.type === 'form.cancelled')).toBe(false);
+
+      // 2) Invalid POST /agent (400) must NOT supersede open form1, whereas valid rapid POST /agent does.
+      const badAgentResp = await fetch(`${url}/api/session/${sessionId}/agent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'nonexistent-mode' }),
+      });
+      expect(badAgentResp.status).toBe(400);
+      expect(stream.events.slice(off1).some((e) => e.type === 'form.cancelled')).toBe(false);
+
+      // Rapid valid POST /agent supersedes form1 cleanly without emitting session.model.selected,
+      // and paired POST /model opens a fresh form for the new mode.
+      await setAgent(url, sessionId, 'plan');
+      await stream.until((evts) => evts.slice(off1).some((e) => e.type === 'form.cancelled'));
+      expect(stream.events.slice(off1).some((e) => e.type === 'session.model.selected')).toBe(false);
+
+      const off2 = stream.events.length;
+      await setModel(url, sessionId, 'bare-2');
+      await stream.until((evts) => evts.slice(off2).some((e) => e.type === 'form.created'));
+      const form2 = (
+        stream.events.slice(off2).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string; fields: Array<{ description?: string }> };
+        }
+      ).form;
+      expect(form2.id).not.toBe(form1.id);
+      expect(form2.fields[0]?.description).toBe(
+        'Switching mode Default → Plan also changed the model from Bare One to Bare Two.',
+      );
+
+      // 3) Superseding an open switch-time form while POST /prompt is awaiting it continues onto the new selection cleanly.
+      const offPromptSup = stream.events.length;
+      const waitingPromptResp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'waiting across supersede' }),
+      });
+      expect(waitingPromptResp.status).toBe(200);
+      await setModel(url, sessionId, 'bare-2', 'low');
+      await stream.until(
+        (evts) =>
+          evts.slice(offPromptSup).some((e) => e.type === 'form.cancelled') &&
+          evts.slice(offPromptSup).some((e) => e.type === 'session.idle'),
+      );
+      expect((await assistantReplies(url, sessionId))[0]).toContain('[mode=plan model=bare-2 effort=low]');
+      const pendingAfterExplicit = (await (await fetch(`${url}/api/session/${sessionId}/form`)).json()) as {
+        data: unknown[];
+      };
+      expect(pendingAfterExplicit.data).toHaveLength(0);
+
+      // 4) Explicit /models pick > pairSwitchWindowMs after POST /agent does NOT pop a switch-time form.
+      await setAgent(url, sessionId, 'default');
+      await setModel(url, sessionId, 'bare-1');
+      await setAgent(url, sessionId, 'auto');
+      await new Promise((resolve) => setTimeout(resolve, 110));
+      const offLate = stream.events.length;
+      await setModel(url, sessionId, 'bare-2');
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(stream.events.slice(offLate).some((e) => e.type === 'form.created')).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('applies mid-turn POST /agent live on mid-turn-capable agents and suppresses subsequent permissions in the same turn', async () => {
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_MID_TURN_CONFIG: 'mode-only-allow',
+      FAKE_ACP_PERMISSION_BY_MODE: '1',
+      FAKE_ACP_PERMISSION_STEPS: '2',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'two-step turn' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+
+      await stream.until((evts) => evts.some((e) => e.type === 'permission.asked'));
+      const perm1 = stream.events.find((e) => e.type === 'permission.asked')!.data as { id: string };
+
+      // Switch to auto mid-turn while paused on step 1 permission -> must apply immediately.
+      await setAgent(url, sessionId, 'auto');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.agent.selected'));
+
+      const midSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string };
+      };
+      expect(midSession.data.agent).toBe('auto');
+
+      // Approve step 1 -> step 2 in the SAME turn must skip permission.asked.
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm1.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
+      expect(stream.events.filter((e) => e.type === 'permission.asked')).toHaveLength(1);
+
+      const replies = await assistantReplies(url, sessionId);
+      expect(replies[0]).toContain('AUTO_STEP_2 mode=auto');
+      expect(replies[0]).toContain('[mode=auto model=bare-1');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('keeps UI honest on mid-turn mode rejection and flushes pendingMode on empty-inbox turn end', async () => {
+    const { url, mapPath, logs } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_MID_TURN_CONFIG: 'reject',
+      FAKE_ACP_PERMISSION_BY_MODE: '1',
+      FAKE_ACP_PERMISSION_STEPS: '2',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'two-step turn on rejecting agent' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+
+      await stream.until((evts) => evts.some((e) => e.type === 'permission.asked'));
+      const perm1 = stream.events.find((e) => e.type === 'permission.asked')!.data as { id: string };
+
+      // Switch to auto mid-turn -> agent rejects, so UI/session.agent stays honest ('default') until turn end.
+      await setAgent(url, sessionId, 'auto');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.synthetic'));
+      expect(stream.events.some((e) => e.type === 'session.agent.selected')).toBe(false);
+
+      const midSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string };
+      };
+      expect(midSession.data.agent).toBe('default');
+
+      // Approve step 1 -> step 2 MUST still ask permission because backend mode is still default.
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm1.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+
+      await stream.until((evts) => evts.filter((e) => e.type === 'permission.asked').length >= 2);
+      const perm2 = stream.events.filter((e) => e.type === 'permission.asked')[1]!.data as { id: string };
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/permission/${perm2.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ decision: 'once' }),
+          })
+        ).status,
+      ).toBe(204);
+
+      // Turn 1 settles with EMPTY inbox -> pendingMode must flush automatically right after turn end!
+      await stream.until(
+        (evts) =>
+          evts.some((e) => e.type === 'session.idle') &&
+          evts.some((e) => e.type === 'session.agent.selected'),
+      );
+
+      const afterTurn1Session = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string };
+      };
+      expect(afterTurn1Session.data.agent).toBe('auto');
+      expect(logs.some((l) => l.includes('set mode=auto'))).toBe(true);
+
+      const persisted = JSON.parse(readFileSync(mapPath, 'utf8')) as Record<string, { mode?: string }>;
+      expect(persisted[sessionId]?.mode).toBe('auto');
+
+      // Turn 2 must skip permissions immediately without needing an idle POST /agent.
+      const turn2Offset = stream.events.length;
+      const turn2Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 auto' }),
+      });
+      expect(turn2Resp.status).toBe(200);
+      await stream.until((evts) => evts.slice(turn2Offset).some((e) => e.type === 'session.idle'));
+      expect(stream.events.slice(turn2Offset).some((e) => e.type === 'permission.asked')).toBe(false);
+      expect((await assistantReplies(url, sessionId))[0]).toContain('[mode=auto model=bare-1');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('defers empty-inbox turn-end flush while pendingSwitchConfirms is open and flushes once resolved', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-empty-confirm-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url, logs } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_MID_TURN_CONFIG: 'reject',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionResp = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent: 'default',
+        model: { providerID: 'acp', id: 'bare-1' },
+      }),
+    });
+    expect(sessionResp.status).toBe(200);
+    const sessionId = ((await sessionResp.json()) as { data: { id: string } }).data.id;
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      const turn1Resp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 1 with open confirm' }),
+      });
+      expect(turn1Resp.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.tool.input.started'));
+
+      // Paired mid-turn switch opens switch-time FormPrompt while Turn 1 is running.
+      const switchOffset = stream.events.length;
+      const logStart = logs.length;
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'high');
+      await stream.until((evts) => evts.slice(switchOffset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(switchOffset).find((e) => e.type === 'form.created')!.data as {
+          form: { id: string };
+        }
+      ).form;
+
+      // Turn 1 ends with empty inbox WHILE FormPrompt is still open -> must NOT mutate ACP config yet.
+      writeFileSync(`${gatePath}.before-complete`, '');
+      await stream.until((evts) => evts.some((e) => e.type === 'session.idle'));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(logs.slice(logStart).some((l) => l.includes('set mode=auto'))).toBe(false);
+      expect(logs.slice(logStart).some((l) => l.includes('set_config_option model=bare-2'))).toBe(false);
+
+      // Now answer 'switch' after Turn 1 went idle -> must apply both bare-2 and pending auto immediately.
+      expect(stream.events.slice(switchOffset).some((e) => e.type === 'session.synthetic')).toBe(true);
+      expect(stream.events.slice(switchOffset).some((e) => e.type === 'session.agent.selected')).toBe(false);
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ answer: { decision: 'switch' } }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until(
+        (evts) =>
+          evts.slice(switchOffset).some((e) => e.type === 'form.replied') &&
+          evts.slice(switchOffset).some((e) => e.type === 'session.agent.selected'),
+      );
+      expect(logs.slice(logStart).some((l) => l.includes('set mode=auto'))).toBe(true);
+      expect(logs.slice(logStart).some((l) => l.includes('set_config_option model=bare-2'))).toBe(true);
+
+      const settledSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { providerID?: string; id?: string; variant?: string } };
+      };
+      expect(settledSession.data.agent).toBe('auto');
+      expect(settledSession.data.model).toEqual({ providerID: 'acp', id: 'bare-2', variant: 'high' });
+
+      const turn2Offset = stream.events.length;
+      expect(await promptAndWaitReply(url, sessionId, 'turn 2 after confirm')).toContain(
+        '[mode=auto model=bare-2 effort=high]',
+      );
+      expect(stream.events.slice(turn2Offset).some((e) => e.type === 'form.created')).toBe(false);
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
       stream.close();
     }
   });

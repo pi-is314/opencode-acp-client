@@ -290,7 +290,10 @@ export interface BridgeServerOptions {
   focusGapMs?: number;
   /** Override the out-of-turn wakeup quiescence settle delay (default `300` ms) for tests. */
   outOfTurnIdleMs?: number;
-  onLog?: (line: string) => void;}
+  /** Override the paired `/agent` -> `/model` switch-time confirm window (default `1_500` ms) for tests. */
+  pairSwitchWindowMs?: number;
+  onLog?: (line: string) => void;
+}
 
 interface PendingPermission {
   sessionId: string;
@@ -309,6 +312,13 @@ interface PendingForm {
 interface ReadLoadWaiter {
   sessionId: string;
   wake: () => void;
+}
+
+interface ModeModelTransition {
+  prevMode: string;
+  nextMode: string;
+  prevModel: SessionMapModel;
+  nextModel: SessionMapModel;
 }
 
 export class BridgeServer {
@@ -416,6 +426,18 @@ export class BridgeServer {
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** Forms the TUI is showing and the agent is still waiting on, by form id. */
   private readonly pendingForms = new Map<string, PendingForm>();
+  /** Active switch-time "Confirm model change" FormPrompt per session id. */
+  private readonly pendingSwitchConfirms = new Map<
+    string,
+    {
+      formId: string;
+      nextModel: SessionMapModel;
+      superseded: boolean;
+      promise: Promise<'keep' | 'switch' | 'cancel' | 'superseded'>;
+    }
+  >();
+  /** Serialized empty-inbox turn-end config reconciliation promises per session id. */
+  private readonly pendingTurnEndFlush = new Map<string, Promise<void>>();
   /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
@@ -3092,8 +3114,9 @@ export class BridgeServer {
       // Line 3171 already consults both for the same reason.
       const interrupted = record.busy || this.promptsInFlight.has(record.session.id);
       // Remember the intent: the turn settles later, and by then the agent's stop
-      // reason is the only other evidence of what happened.
-      record.interruptRequested = true;
+      // reason is the only other evidence of what happened. Only flag when a turn is
+      // actually in flight; idle /interrupt still cancels pending forms cleanly.
+      if (interrupted) record.interruptRequested = true;
       agent?.cancel(record.acpSessionId ?? sessionId);
       // ACP's cancellation contract, in the order the spec states it: mark the
       // turn's unfinished tool calls cancelled, then answer everything the agent
@@ -3152,6 +3175,8 @@ export class BridgeServer {
       const wanted = typeof (body as { agent?: unknown } | undefined)?.agent === 'string'
         ? (body as { agent: string }).agent
         : undefined;
+      await this.waitForTurnEndFlush(record.session.id);
+      const prevMode = this.effectiveModeFor(record);
       if (wanted) this.captureTurnBaseline(record);
       const result = await this.applyRequestedMode(record, wanted, {
         emitSelected: true,
@@ -3160,6 +3185,10 @@ export class BridgeServer {
       if (result.status === 400) {
         json({ _tag: 'InvalidRequestError', message: result.message }, 400);
         return;
+      }
+      const nextMode = this.effectiveModeFor(record);
+      if (nextMode && nextMode !== prevMode && this.hasPriorConversation(record)) {
+        record.lastAgentSwitchAt = Date.now();
       }
       noContent();
       return;
@@ -3356,6 +3385,7 @@ export class BridgeServer {
         return;
       }
       const { providerID, modelID, variant: nextVariant } = requested;
+      await this.waitForTurnEndFlush(record.session.id);
       this.captureTurnBaseline(record);
       try {
         const { agent, sessionId: acpSessionId } = await this.ensureAgent(record);
@@ -3408,12 +3438,9 @@ export class BridgeServer {
           modelID,
           ...(nextVariant ? { variant: nextVariant } : {}),
         };
-        const selectionChanged =
-          previousSessionModel?.providerID !== providerID ||
-          previousSessionModel?.id !== modelID ||
-          normalizeVariant(previousSessionModel?.variant) !== nextVariant;
-        const current = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
-        if (this.isSessionBusy(record)) {
+        await this.waitForTurnEndFlush(record.session.id);
+        const busy = this.isSessionBusy(record);
+        if (busy) {
           const sessionOptions = agent.configOptionsFor(record.acpSessionId);
           const effortOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
           const effortOpt = effortOptions.find(isEffortOption);
@@ -3427,50 +3454,54 @@ export class BridgeServer {
             );
             return;
           }
-          this.log(
-            `[bridge] /model: deferring ${providerID}/${modelID} mid-turn until current turn finishes`,
-          );
-          record.pendingModel = { providerID, modelID };
-          if (nextVariant) {
-            record.pendingVariant = nextVariant;
-          } else if (previousVariant !== undefined || record.pendingVariant !== undefined) {
-            record.pendingVariant = 'default';
+        }
+        let supersededConfirm = false;
+        const existingConfirm = this.pendingSwitchConfirms.get(record.session.id);
+        if (existingConfirm) {
+          const samePending =
+            existingConfirm.nextModel.providerID === providerID &&
+            existingConfirm.nextModel.modelID === modelID &&
+            normalizeVariant(existingConfirm.nextModel.variant) === nextVariant;
+          if (samePending) {
+            this.log(
+              `[bridge] /model: switch-time confirmation ${existingConfirm.formId} already open for ${providerID}/${modelID}`,
+            );
+            noContent();
+            return;
           }
-          this.setSessionModel(record, nextModel);
-          if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
+          this.supersedeSwitchConfirm(record.session.id);
+          record.lastAgentSwitchAt = undefined;
+          supersededConfirm = true;
+        }
+        const baseline = record.turnBaseline;
+        const prevMode = baseline?.mode;
+        const nextMode = this.effectiveModeFor(record);
+        const prevModel = baseline?.model;
+        const isPairedSwitch =
+          this.hasPriorConversation(record) &&
+          Boolean(prevMode && nextMode && prevMode !== nextMode) &&
+          Boolean(prevModel && (prevModel.providerID !== providerID || prevModel.modelID !== modelID)) &&
+          record.lastAgentSwitchAt !== undefined &&
+          Date.now() - record.lastAgentSwitchAt <=
+            (this.options.pairSwitchWindowMs ?? BridgeServer.PAIR_SWITCH_WINDOW_MS);
+        if (isPairedSwitch && prevMode && nextMode && prevModel) {
+          this.startSwitchConfirm(record, agent, acpSessionId, {
+            prevMode,
+            nextMode,
+            prevModel,
+            nextModel,
+          });
           noContent();
           return;
         }
-        if (current && current.providerID === providerID && current.modelID === modelID) {
-          this.log(`[bridge] /model: ${providerID}/${modelID} is already selected; not calling the agent`);
-          await this.withMutedConfigUpdates(record.session.id, () =>
-            this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant),
-          );
-        } else {
-          // Send back the value the agent itself advertises, rather than a format we
-          // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
-          // publishes `provider/model`, and writing the wrong one is an error from the
-          // agent — "Invalid params: model value must be a \"provider/model\" string" —
-          // which the desktop shows as "request failed / unknown error" and leaves the
-          // session on the old model (with the picker claiming the new one).
-          const sessionOptions = agent.configOptionsFor(record.acpSessionId);
-          const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
-          const wanted = resolveAdvertisedModelValue(switchOptions, providerID, modelID);
-          await this.withMutedConfigUpdates(record.session.id, async () => {
-            await agent.setConfig(acpSessionId, 'model', wanted ?? `${providerID}/${modelID}`);
-            await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
-          });
-          this.log(`[bridge] model -> ${providerID}/${modelID}`);
+        if (busy) {
+          this.applyBusyModelSwitch(record, nextModel);
+          if (supersededConfirm) this.updateTurnBaseline(record, nextModel);
+          noContent();
+          return;
         }
-        const afterSwitch = record.session.model;
-        const switchChanged =
-          afterSwitch?.providerID !== providerID ||
-          afterSwitch?.id !== modelID ||
-          normalizeVariant(afterSwitch?.variant) !== nextVariant;
-        this.setSessionModel(record, nextModel);
-        record.pendingModel = undefined;
-        record.pendingVariant = undefined;
-        if (switchChanged) this.emitModelSelected(record, nextModel, afterSwitch ?? previousSessionModel);
+        await this.applyIdleModelSwitch(record, agent, acpSessionId, nextModel);
+        if (supersededConfirm) this.updateTurnBaseline(record, nextModel);
       } catch (err) {
         // ★ Do not answer 204 when the agent refused the switch. It used to: the TUI then
         // showed the picked model while the session stayed on the old one — measured with
@@ -4569,7 +4600,6 @@ export class BridgeServer {
     // adopt the real default now, and tell the client, so the composer/footer stop
     // showing `default acp` before the first token.
     this.adoptCatalogModels();
-    await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
     const translator = this.translators.get(record.session.id) ?? this.attachTranslator(record, agent);
 
     const caps = agent.capabilities;
@@ -4594,7 +4624,6 @@ export class BridgeServer {
     }
 
     const hadPriorConversation = this.hasPriorConversation(record);
-    const baseline = record.turnBaseline;
     const assistant = translator.beginTurn(record);
     const message = this.state.getMessage(record, assistant);
     answer({ info: message, parts: [] });
@@ -4602,14 +4631,13 @@ export class BridgeServer {
     // Run the turn in the background: the HTTP response is the placeholder, the
     // rest arrives on /api/event. Awaiting here would block the request for the
     // whole turn and the client would time out.
+    let cancelled = false;
     void (async () => {
       try {
-        if (hadPriorConversation && !(await this.confirmModeModelSwitch(record, baseline))) {
-          translator.endTurn(record, { interrupted: true });
+        if (!(await this.gateAndPrepareTurn(record, agent, acpSessionId, translator, hadPriorConversation))) {
+          cancelled = true;
           return;
         }
-        record.turnBaseline = undefined;
-        this.bindAgentSessionId(record, acpSessionId);
         const result = await this.runPrompt(agent, acpSessionId, kept);
         translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
@@ -4626,7 +4654,7 @@ export class BridgeServer {
       }
     })().finally(() => {
       this.promptsInFlight.delete(record.session.id);
-      void this.deliverPending(record, agent);
+      if (!cancelled) void this.deliverPending(record, agent);
     });
   }
 
@@ -4667,7 +4695,10 @@ export class BridgeServer {
   private async deliverPending(record: SessionRecord, agent: AcpClient): Promise<void> {
     if (record.readOnlyTap) return;
     const next = [...this.pendingInbox.values()].find((entry) => entry.sessionID === record.session.id);
-    if (!next) return;
+    if (!next) {
+      await this.flushPendingConfigOnTurnEnd(record, agent);
+      return;
+    }
     this.pendingInbox.delete(next.inboxID);
     this.log(`[bridge] delivering queued prompt ${next.inboxID} (${this.pendingInbox.size} left)`);
     this.hub.emit({
@@ -4680,11 +4711,14 @@ export class BridgeServer {
     this.clearOutOfTurnTimer(record.session.id);
     this.promptsInFlight.add(record.session.id);
     const acpSessionId = record.acpSessionId ?? record.session.id;
-    record.turnBaseline = undefined;
-    await this.reconcileSessionConfig(record, agent, acpSessionId, { pendingOnly: true });
-    this.bindAgentSessionId(record, acpSessionId);
+    const hadPriorConversation = this.hasPriorConversation(record);
     translator.beginTurn(record);
+    let cancelled = false;
     try {
+      if (!(await this.gateAndPrepareTurn(record, agent, acpSessionId, translator, hadPriorConversation))) {
+        cancelled = true;
+        return;
+      }
       const result = await this.runPrompt(agent, acpSessionId, [
         { type: 'text', text: next.text },
       ]);
@@ -4695,7 +4729,7 @@ export class BridgeServer {
     } finally {
       this.promptsInFlight.delete(record.session.id);
     }
-    await this.deliverPending(record, agent);
+    if (!cancelled) await this.deliverPending(record, agent);
   }
 
   /**
@@ -5599,6 +5633,7 @@ export class BridgeServer {
     this.clearOutOfTurnTimer(id);
     this.activeChildTurns.delete(id);
     this.clearLoadingNotice(id);
+    this.supersedeSwitchConfirm(id);
     this.cancelPendingPermissions(id);
     this.cancelPendingForms(id);
     for (const [inboxId, entry] of [...this.pendingInbox]) {
@@ -6042,18 +6077,87 @@ export class BridgeServer {
     return record.busy || this.promptsInFlight.has(record.session.id);
   }
 
+  private effectiveModeFor(record: SessionRecord): string | undefined {
+    return record.pendingMode ? readableModeId(record.pendingMode) : record.session.agent;
+  }
+
+  private needsModeModelConfirm(
+    record: SessionRecord,
+    baseline: SessionRecord['turnBaseline'] = record.turnBaseline,
+  ): boolean {
+    const prevMode = baseline?.mode;
+    const nextMode = this.effectiveModeFor(record);
+    const prevModel = baseline?.model;
+    const nextModel = record.model;
+    if (!prevMode || !nextMode || prevMode === nextMode) return false;
+    if (!prevModel || !nextModel) return false;
+    return prevModel.providerID !== nextModel.providerID || prevModel.modelID !== nextModel.modelID;
+  }
+
+  private async waitForTurnEndFlush(sessionId: string): Promise<void> {
+    while (true) {
+      const inflight = this.pendingTurnEndFlush.get(sessionId);
+      if (!inflight) return;
+      await inflight.catch(() => undefined);
+    }
+  }
+
+  private async flushPendingConfigOnTurnEnd(record: SessionRecord, agent: AcpClient): Promise<void> {
+    const sessionId = record.session.id;
+    if (this.closing || record.readOnlyTap) return;
+    const existing = this.pendingTurnEndFlush.get(sessionId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    if (
+      this.isSessionBusy(record) ||
+      !record.acpSessionId ||
+      this.pendingSwitchConfirms.has(sessionId) ||
+      (this.hasPriorConversation(record) && this.needsModeModelConfirm(record))
+    ) {
+      return;
+    }
+    record.turnBaseline = undefined;
+    record.lastAgentSwitchAt = undefined;
+    if (
+      record.pendingMode === undefined &&
+      record.pendingModel === undefined &&
+      record.pendingVariant === undefined
+    ) {
+      return;
+    }
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        await this.reconcileSessionConfig(record, agent, record.acpSessionId!, {
+          pendingOnly: true,
+          emitSelected: true,
+        });
+      } finally {
+        if (this.pendingTurnEndFlush.get(sessionId) === run) {
+          this.pendingTurnEndFlush.delete(sessionId);
+        }
+      }
+    })();
+    this.pendingTurnEndFlush.set(sessionId, run);
+    await run;
+  }
+
   private async reconcileSessionConfig(
     record: SessionRecord,
     agent: AcpClient,
     acpSessionId: string,
-    options?: { pendingOnly?: boolean },
+    options?: { pendingOnly?: boolean; emitSelected?: boolean },
   ): Promise<void> {
     const pendingOnly = options?.pendingOnly === true;
     if (!pendingOnly || record.pendingModel !== undefined) {
       await this.reconcileSessionModel(record, agent, acpSessionId);
     }
     if (!pendingOnly || record.pendingMode !== undefined) {
-      await this.reconcileSessionMode(record, agent, acpSessionId);
+      await this.reconcileSessionMode(record, agent, acpSessionId, undefined, {
+        emitSelected: options?.emitSelected,
+      });
     }
     if (!pendingOnly || record.pendingVariant !== undefined) {
       await this.reconcileSessionVariant(record, agent, acpSessionId);
@@ -6070,7 +6174,9 @@ export class BridgeServer {
         ? { status: 400, message: 'agent is required' }
         : { status: 204 };
     }
-    const prevBeforeEnsure = record.session.agent;
+    await this.waitForTurnEndFlush(record.session.id);
+    const prevActualBeforeEnsure = record.session.agent;
+    const prevTargetBeforeEnsure = this.effectiveModeFor(record);
     let setStartupPending = false;
     if (!this.isSessionBusy(record)) {
       record.pendingMode = wanted;
@@ -6106,17 +6212,35 @@ export class BridgeServer {
         return { status: 400, message: `this session's agent does not offer mode '${wanted}'` };
       }
       const current = modeFromConfigOptions(switchOptions);
-      const previous = prevBeforeEnsure ?? current;
-      if (this.isSessionBusy(record)) {
-        record.pendingMode = wantedValue;
-        deferred = true;
-        this.log(`[bridge] /agent: deferring mode '${wantedValue}' mid-turn until current turn finishes`);
-      } else if (current !== wantedValue) {
-        await this.withMutedConfigUpdates(record.session.id, () =>
-          agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), wantedValue),
-        );
-        this.log(`[bridge] mode -> ${wantedValue}`);
+      const previous = prevActualBeforeEnsure ?? (current ? readableModeId(current) : undefined);
+      if (readableModeId(String(wantedValue)) !== prevTargetBeforeEnsure) {
+        this.supersedeSwitchConfirm(record.session.id);
+      }
+      if (current !== wantedValue) {
+        try {
+          await this.withMutedConfigUpdates(record.session.id, () =>
+            agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), wantedValue),
+          );
+          record.pendingMode = undefined;
+          this.log(`[bridge] mode -> ${wantedValue}`);
+        } catch (err) {
+          if (!this.isSessionBusy(record)) throw err;
+          const text = err instanceof Error ? err.message : String(err);
+          record.pendingMode = wantedValue;
+          deferred = true;
+          this.log(
+            `[bridge] /agent: agent rejected mid-turn mode '${wantedValue}' (${text}); deferring until current turn finishes`,
+          );
+          const actualMode = current ? readableModeId(String(current)) : prevActualBeforeEnsure;
+          if (actualMode) record.session.agent = actualMode;
+          this.emitSessionNotice(
+            record.session.id,
+            `Mode switch to ${readableModeId(String(wantedValue))} queued until current turn finishes`,
+          );
+          return { status: 204 };
+        }
       } else {
+        record.pendingMode = undefined;
         this.log(`[bridge] /agent: ${wantedValue} is already selected; not calling the agent`);
       }
       // The session keeps the SHORT form, so the footer never renders a URL.
@@ -6167,34 +6291,60 @@ export class BridgeServer {
     agent: AcpClient,
     acpSessionId: string,
     overrideMode?: string,
+    options?: { emitSelected?: boolean },
   ): Promise<void> {
     const option = agent.configOptionsFor(acpSessionId).find(isModeOption);
     if (!option) return;
     const choices = selectChoicesOf(option);
     if (choices.length === 0) return;
+    const prevMode = record.session.agent;
+    const hadPendingMode = record.pendingMode !== undefined;
     const desired =
       record.pendingMode ??
       overrideMode ??
       this.sessionMap.modeFor(record.session.id);
-    record.pendingMode = undefined;
-    if (
-      desired &&
-      choices.some((choice) => choice.value === desired) &&
-      option.currentValue !== desired
-    ) {
+    const desiredValue = desired
+      ? (choices.find((choice) => choice.value === desired)?.value ??
+         choices.find((choice) => readableModeId(choice.value) === desired)?.value)
+      : undefined;
+    let appliedMode = false;
+    if (desiredValue && option.currentValue !== desiredValue) {
       await this.withMutedConfigUpdates(record.session.id, async () => {
         try {
-          await agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), desired);
-          this.log(`[bridge] restored sticky mode -> ${desired}`);
+          await agent.setConfig(acpSessionId, String(option.id ?? option.configId ?? 'mode'), desiredValue);
+          appliedMode = true;
+          this.log(`[bridge] restored sticky mode -> ${desiredValue}`);
         } catch (err) {
           this.log(
-            `[bridge] could not restore sticky mode '${desired}': ${err instanceof Error ? err.message : String(err)}`,
+            `[bridge] could not restore sticky mode '${desiredValue}': ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       });
     }
-    const finalMode = modeFromConfigOptions(agent.configOptionsFor(acpSessionId)) ?? option.currentValue;
+    record.pendingMode = undefined;
+    const rawFinalMode = modeFromConfigOptions(agent.configOptionsFor(acpSessionId)) ?? option.currentValue;
+    const finalMode = rawFinalMode ? readableModeId(String(rawFinalMode)) : undefined;
     if (finalMode) record.session.agent = finalMode;
+    if (
+      (appliedMode || (hadPendingMode && desiredValue && finalMode === readableModeId(desiredValue))) &&
+      finalMode &&
+      !record.session.parentID &&
+      (record.acpSessionId || this.sessionMap.acpIdFor(record.session.id))
+    ) {
+      this.sessionMap.rememberMode(record.session.id, finalMode);
+      this.sessionMap.flush();
+    }
+    if (options?.emitSelected && hadPendingMode && finalMode && finalMode !== prevMode) {
+      this.hub.emit({
+        type: EVENT.agentSelected,
+        data: {
+          sessionID: record.session.id,
+          agent: finalMode,
+          ...(prevMode ? { previous: prevMode } : {}),
+        },
+        location: this.location,
+      });
+    }
     this.emitAgentUpdated(record);
   }
 
@@ -6538,6 +6688,8 @@ export class BridgeServer {
 
   /** Must match the client's mount sync: a tab switch is a mount, a prefetch is a burst. */
   private static readonly FOCUS_GAP_MS = 1000;
+  /** Maximum gap between `POST /agent` and paired `POST /model` for switch-time confirmation. */
+  private static readonly PAIR_SWITCH_WINDOW_MS = 1_500;
   private static readonly LOAD_RETRY_DELAY_MS = 2_000;
   private static readonly STALE_PROMPT_RETRY_DELAY_MS = 1_500;
   /** SessionTabsProvider background prefetches request ?limit=20; active tab mounts request ?limit=200. */
@@ -6565,19 +6717,19 @@ export class BridgeServer {
     }
   }
 
+  private emitSessionNotice(sessionId: string, text: string): void {
+    this.hub.emit({
+      type: EVENT.sessionSynthetic,
+      data: { sessionID: sessionId, text, description: text },
+      location: this.location,
+    });
+  }
+
   private emitLoadingNotice(sessionId: string): void {
     this.cancelLoadingNoticeTimer(sessionId);
     if (this.closing || this.loadingNoticesEmitted.has(sessionId)) return;
     this.loadingNoticesEmitted.add(sessionId);
-    this.hub.emit({
-      type: EVENT.sessionSynthetic,
-      data: {
-        sessionID: sessionId,
-        text: BridgeServer.LOADING_NOTICE_TEXT,
-        description: BridgeServer.LOADING_NOTICE_TEXT,
-      },
-      location: this.location,
-    });
+    this.emitSessionNotice(sessionId, BridgeServer.LOADING_NOTICE_TEXT);
   }
 
   private scheduleLoadingNotice(sessionId: string): void {
@@ -7438,29 +7590,129 @@ export class BridgeServer {
   private captureTurnBaseline(record: SessionRecord): void {
     if (record.turnBaseline || !this.hasPriorConversation(record)) return;
     record.turnBaseline = {
-      mode: record.session.agent,
+      mode: this.effectiveModeFor(record),
       model: record.model ? { ...record.model } : undefined,
     };
   }
 
-  /**
-   * Pause before `agent.prompt()` with a single-step Continue/Abort `FormPrompt` when an
-   * existing session changes both mode and model (not variant-only) prior to submitting.
-   */
-  private async confirmModeModelSwitch(
-    record: SessionRecord,
-    baseline: SessionRecord['turnBaseline'],
-  ): Promise<boolean> {
-    const prevMode = baseline?.mode;
-    const nextMode = record.session.agent;
-    const prevModel = baseline?.model;
-    const nextModel = record.model;
-    if (!prevMode || !nextMode || prevMode === nextMode) return true;
-    if (!prevModel || !nextModel) return true;
-    if (prevModel.providerID === nextModel.providerID && prevModel.modelID === nextModel.modelID) {
-      return true;
-    }
+  private updateTurnBaseline(record: SessionRecord, model: SessionMapModel): void {
+    record.turnBaseline = { mode: this.effectiveModeFor(record), model: { ...model } };
+  }
 
+  private applyBusyModelSwitch(record: SessionRecord, nextModel: SessionMapModel): void {
+    const previousSessionModel = record.session.model ? { ...record.session.model } : undefined;
+    const nextVariant = normalizeVariant(nextModel.variant);
+    const selectionChanged =
+      previousSessionModel?.providerID !== nextModel.providerID ||
+      previousSessionModel?.id !== nextModel.modelID ||
+      normalizeVariant(previousSessionModel?.variant) !== nextVariant;
+    this.log(
+      `[bridge] /model: deferring ${nextModel.providerID}/${nextModel.modelID} mid-turn until current turn finishes`,
+    );
+    record.pendingModel = { providerID: nextModel.providerID, modelID: nextModel.modelID };
+    // An omitted variant mid-turn is "no opinion", not "reset to default" (clients re-post
+    // `{ providerID, id }` without `variant` before/during turns). Only an explicit variant
+    // is queued for post-turn reconciliation.
+    if (nextVariant !== undefined) {
+      record.pendingVariant = nextVariant;
+    } else if (record.pendingVariant !== undefined) {
+      record.pendingVariant = undefined;
+    }
+    this.setSessionModel(record, nextModel);
+    if (selectionChanged) this.emitModelSelected(record, nextModel, previousSessionModel);
+  }
+
+  private async applyIdleModelSwitch(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+    nextModel: SessionMapModel,
+  ): Promise<void> {
+    const previousSessionModel = record.session.model ? { ...record.session.model } : undefined;
+    const previousVariant = normalizeVariant(record.model?.variant);
+    const nextVariant = normalizeVariant(nextModel.variant);
+    const current = modelFromConfigOptions(agent.configOptionsFor(record.acpSessionId));
+    if (current && current.providerID === nextModel.providerID && current.modelID === nextModel.modelID) {
+      this.log(
+        `[bridge] /model: ${nextModel.providerID}/${nextModel.modelID} is already selected; not calling the agent`,
+      );
+      await this.withMutedConfigUpdates(record.session.id, () =>
+        this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant),
+      );
+    } else {
+      // Send back the value the agent itself advertises, rather than a format we
+      // assume. opencode publishes JSON arrays (`["provider","model"]`) while dsh
+      // publishes `provider/model`, and writing the wrong one is an error from the
+      // agent — "Invalid params: model value must be a \"provider/model\" string" —
+      // which the desktop shows as "request failed / unknown error" and leaves the
+      // session on the old model (with the picker claiming the new one).
+      const sessionOptions = agent.configOptionsFor(record.acpSessionId);
+      const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
+      const wanted = resolveAdvertisedModelValue(switchOptions, nextModel.providerID, nextModel.modelID);
+      await this.withMutedConfigUpdates(record.session.id, async () => {
+        await agent.setConfig(
+          acpSessionId,
+          'model',
+          wanted ?? `${nextModel.providerID}/${nextModel.modelID}`,
+        );
+        await this.applyVariant(record, agent, acpSessionId, nextVariant, previousVariant);
+      });
+      this.log(`[bridge] model -> ${nextModel.providerID}/${nextModel.modelID}`);
+    }
+    const afterSwitch = record.session.model;
+    const switchChanged =
+      afterSwitch?.providerID !== nextModel.providerID ||
+      afterSwitch?.id !== nextModel.modelID ||
+      normalizeVariant(afterSwitch?.variant) !== nextVariant;
+    this.setSessionModel(record, nextModel);
+    record.pendingModel = undefined;
+    record.pendingVariant = undefined;
+    if (switchChanged) this.emitModelSelected(record, nextModel, afterSwitch ?? previousSessionModel);
+  }
+
+  private async gateAndPrepareTurn(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+    translator: AcpTranslator,
+    hadPriorConversation: boolean,
+  ): Promise<boolean> {
+    await this.waitForTurnEndFlush(record.session.id);
+    while (true) {
+      const pendingSwitch = this.pendingSwitchConfirms.get(record.session.id);
+      if (!pendingSwitch) break;
+      const resolution = await pendingSwitch.promise;
+      if (resolution === 'cancel') {
+        translator.endTurn(record, { interrupted: true });
+        return false;
+      }
+      if (resolution === 'superseded') continue;
+      break;
+    }
+    const baseline = record.turnBaseline;
+    if (hadPriorConversation && !(await this.confirmModeModelSwitch(record, baseline))) {
+      translator.endTurn(record, { interrupted: true });
+      return false;
+    }
+    record.turnBaseline = undefined;
+    record.lastAgentSwitchAt = undefined;
+    await this.reconcileSessionConfig(record, agent, acpSessionId, {
+      pendingOnly: true,
+      emitSelected: true,
+    });
+    this.bindAgentSessionId(record, acpSessionId);
+    return true;
+  }
+
+  private modeModelLabels(
+    record: SessionRecord,
+    transition: ModeModelTransition,
+  ): {
+    prevModeLabel: string;
+    nextModeLabel: string;
+    prevModelLabel: string;
+    nextModelLabel: string;
+  } {
     const agents = this.agentCatalog(record);
     const modeLabel = (id: string): string => {
       const match = agents.find((a) => String(a['id']) === id);
@@ -7478,15 +7730,27 @@ export class BridgeServer {
       const variant = normalizeVariant(model.variant);
       return variant ? `${base} (${variant})` : base;
     };
+    return {
+      prevModeLabel: modeLabel(transition.prevMode),
+      nextModeLabel: modeLabel(transition.nextMode),
+      prevModelLabel: modelLabel(transition.prevModel),
+      nextModelLabel: modelLabel(transition.nextModel),
+    };
+  }
 
-    const prevModeLabel = modeLabel(prevMode);
-    const nextModeLabel = modeLabel(nextMode);
-    const prevModelLabel = modelLabel(prevModel);
-    const nextModelLabel = modelLabel(nextModel);
-
-    const formId = this.state.newId('frm');
+  private buildModeModelConfirmForm(
+    record: SessionRecord,
+    transition: ModeModelTransition,
+    optionsBuilder: (labels: {
+      prevModeLabel: string;
+      nextModeLabel: string;
+      prevModelLabel: string;
+      nextModelLabel: string;
+    }) => FormFieldOption[],
+  ): { form: FormInfo; transitionTag: string } {
+    const labels = this.modeModelLabels(record, transition);
     const form: FormInfo = {
-      id: formId,
+      id: this.state.newId('frm'),
       sessionID: record.session.id,
       title: 'Confirm model change',
       // ★ Without this the web UI receives `form.created` and never mounts a dock, so the turn waits
@@ -7497,39 +7761,175 @@ export class BridgeServer {
           key: 'decision',
           type: 'string',
           title: 'Confirm model change',
-          description: `Switching mode ${prevModeLabel} → ${nextModeLabel} also changed the model from ${prevModelLabel} to ${nextModelLabel}.`,
-          // Omit `default`: OpenCode's FormPrompt still focuses row 0 (`continue`) when
-          // `default` is undefined, while setting `default` pins a static `✓` on row 1
-          // even if mouse hover or arrow keys move active focus to row 2 (`Abort`).
+          description: `Switching mode ${labels.prevModeLabel} → ${labels.nextModeLabel} also changed the model from ${labels.prevModelLabel} to ${labels.nextModelLabel}.`,
+          // Omit `default`: OpenCode's FormPrompt still focuses row 0 when `default` is
+          // undefined, while setting `default` pins a static `✓` on row 0 even if mouse
+          // hover or arrow keys move active focus to row 1.
           required: true,
           custom: false,
-          options: [
-            {
-              value: 'continue',
-              label: `Continue with ${nextModelLabel}`,
-              description: `Send this message using ${nextModelLabel}`,
-            },
-            {
-              value: 'abort',
-              label: 'Abort',
-              description: 'Cancel without sending so you can switch models (/models)',
-            },
-          ],
+          options: optionsBuilder(labels),
         },
       ],
     };
+    const transitionTag = `${transition.prevMode}/${transition.prevModel.modelID} -> ${transition.nextMode}/${transition.nextModel.modelID}`;
+    return { form, transitionTag };
+  }
 
-    const outcome = await this.enqueueFormPrompt(
-      form,
-      `[bridge] confirm mode+model switch -> form ${form.id} (${prevMode}/${prevModel.modelID} -> ${nextMode}/${nextModel.modelID})`,
-    );
+  private logModeModelConfirmResolution(prefix: string, formId: string, outcome: ElicitationResponse): void {
     const decision = outcome.content?.['decision'];
     this.log(
       decision !== undefined
-        ? `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action}, decision=${String(decision)})`
-        : `[bridge] confirm mode+model switch -> form ${form.id} resolved (action=${outcome.action})`,
+        ? `[bridge] ${prefix} -> form ${formId} resolved (action=${outcome.action}, decision=${String(decision)})`
+        : `[bridge] ${prefix} -> form ${formId} resolved (action=${outcome.action})`,
+    );
+  }
+
+  private revertToKeptModel(
+    record: SessionRecord,
+    prevModel: SessionMapModel,
+    nextModel: SessionMapModel,
+  ): void {
+    this.updateTurnBaseline(record, prevModel);
+    this.setSessionModel(record, prevModel);
+    const reported = this.reportedModelFor(record);
+    const prevVariant = normalizeVariant(prevModel.variant);
+    if (
+      reported &&
+      reported.providerID === prevModel.providerID &&
+      reported.modelID === prevModel.modelID
+    ) {
+      record.pendingModel = undefined;
+      // An omitted variant is "no opinion", not "reset to default".
+      record.pendingVariant = this.isSessionBusy(record) ? prevVariant : undefined;
+    } else {
+      record.pendingModel = { providerID: prevModel.providerID, modelID: prevModel.modelID };
+      record.pendingVariant = prevVariant;
+    }
+    // Reconcile TUI/Web pendingSelectionCommits (which expect <NewModel>) before snapping back to <PrevModel>.
+    const prevRef = this.modelEventPayload(record, prevModel);
+    const nextRef = this.modelEventPayload(record, nextModel);
+    this.emitModelSelected(record, nextModel, prevRef);
+    this.emitModelSelected(record, prevModel, nextRef);
+  }
+
+  private supersedeSwitchConfirm(sessionId: string): void {
+    const existing = this.pendingSwitchConfirms.get(sessionId);
+    if (!existing) return;
+    existing.superseded = true;
+    this.pendingSwitchConfirms.delete(sessionId);
+    this.settleForm(existing.formId, { status: 'cancelled' });
+    this.log(`[bridge] switch-time confirm -> superseded form ${existing.formId}`);
+  }
+
+  private startSwitchConfirm(
+    record: SessionRecord,
+    agent: AcpClient,
+    acpSessionId: string,
+    transition: ModeModelTransition,
+  ): void {
+    const { form, transitionTag } = this.buildModeModelConfirmForm(record, transition, (labels) => [
+      {
+        value: 'keep',
+        label: `Keep ${labels.prevModelLabel}`,
+        description: `Keep ${labels.prevModelLabel} in ${labels.nextModeLabel} mode`,
+      },
+      {
+        value: 'switch',
+        label: `Switch to ${labels.nextModelLabel}`,
+        description: `Switch to ${labels.nextModelLabel} in ${labels.nextModeLabel} mode`,
+      },
+    ]);
+
+    const entry = {
+      formId: form.id,
+      nextModel: transition.nextModel,
+      superseded: false,
+      promise: Promise.resolve<'keep' | 'switch' | 'cancel' | 'superseded'>('cancel'),
+    };
+    const outcomePromise = this.enqueueFormPrompt(
+      form,
+      `[bridge] switch-time confirm mode+model -> form ${form.id} (${transitionTag})`,
+    );
+    entry.promise = outcomePromise.then(
+      async (outcome): Promise<'keep' | 'switch' | 'cancel' | 'superseded'> => {
+        if (entry.superseded) return 'superseded';
+        if (this.pendingSwitchConfirms.get(record.session.id) === entry) {
+          this.pendingSwitchConfirms.delete(record.session.id);
+        }
+        record.lastAgentSwitchAt = undefined;
+        this.logModeModelConfirmResolution('switch-time confirm', form.id, outcome);
+        const decision = outcome.content?.['decision'];
+        if (outcome.action === 'accept' && decision === 'switch') {
+          if (this.isSessionBusy(record)) {
+            this.updateTurnBaseline(record, transition.nextModel);
+            this.applyBusyModelSwitch(record, transition.nextModel);
+            return 'switch';
+          }
+          try {
+            await this.applyIdleModelSwitch(record, agent, acpSessionId, transition.nextModel);
+            this.updateTurnBaseline(record, transition.nextModel);
+            await this.flushPendingConfigOnTurnEnd(record, agent);
+            return 'switch';
+          } catch (err) {
+            const text = err instanceof Error ? err.message : String(err);
+            this.log(`[bridge] switch-time confirm /model failed: ${text}`);
+            this.appendNotice(
+              record,
+              `Could not switch to ${transition.nextModel.providerID}/${transition.nextModel.modelID}: ${text}`,
+            );
+            this.revertToKeptModel(record, transition.prevModel, transition.nextModel);
+            await this.flushPendingConfigOnTurnEnd(record, agent);
+            return 'keep';
+          }
+        }
+
+        // Keep <PrevModel> or Cancel (Esc / DELETE /form / /interrupt): always keep <PrevModel>,
+        // while returning 'cancel' on Esc/interrupt so a waiting POST /prompt does not fire silently.
+        this.revertToKeptModel(record, transition.prevModel, transition.nextModel);
+        await this.flushPendingConfigOnTurnEnd(record, agent);
+        return outcome.action === 'accept' && decision === 'keep' ? 'keep' : 'cancel';
+      },
+    );
+    this.pendingSwitchConfirms.set(record.session.id, entry);
+  }
+
+  /**
+   * Pause before `agent.prompt()` with a single-step Continue/Abort `FormPrompt` when an
+   * existing session changes both mode and model (not variant-only) prior to submitting.
+   */
+  private async confirmModeModelSwitch(
+    record: SessionRecord,
+    baseline: SessionRecord['turnBaseline'],
+  ): Promise<boolean> {
+    if (!this.needsModeModelConfirm(record, baseline)) return true;
+    const prevMode = baseline!.mode!;
+    const nextMode = this.effectiveModeFor(record)!;
+    const prevModel = baseline!.model!;
+    const nextModel = record.model!;
+
+    const { form, transitionTag } = this.buildModeModelConfirmForm(
+      record,
+      { prevMode, nextMode, prevModel, nextModel },
+      (labels) => [
+        {
+          value: 'continue',
+          label: `Continue with ${labels.nextModelLabel}`,
+          description: `Send this message using ${labels.nextModelLabel}`,
+        },
+        {
+          value: 'abort',
+          label: 'Abort',
+          description: 'Cancel without sending so you can switch models (/models)',
+        },
+      ],
     );
 
+    const outcome = await this.enqueueFormPrompt(
+      form,
+      `[bridge] confirm mode+model switch -> form ${form.id} (${transitionTag})`,
+    );
+    this.logModeModelConfirmResolution('confirm mode+model switch', form.id, outcome);
+    const decision = outcome.content?.['decision'];
     return outcome.action === 'accept' && decision === 'continue';
   }
 
