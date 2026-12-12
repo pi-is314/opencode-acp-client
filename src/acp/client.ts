@@ -969,8 +969,18 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     const state = this.catalog(sessionId);
     const prevOptions = state.configOptions;
     if (modelOptionValues(options).length > 0) state.standardModels = undefined;
-    if (options.some(isClientModeOption)) {
-      state.standardModes = undefined;
+    const modeOption = options.find(isClientModeOption);
+    if (modeOption) {
+      // ★ Keep `standardModes` when the agent advertised both `modes` and a `mode` configOption
+      // (qwen, agy): wiping it here undid `noteStandardModes` on the first model/effort update and
+      // made subsequent mode switches fall back to `session/set_config_option`.
+      if (
+        state.standardModes &&
+        typeof modeOption.currentValue === 'string' &&
+        modeOption.currentValue.length > 0
+      ) {
+        state.standardModes = { ...state.standardModes, currentModeId: modeOption.currentValue };
+      }
       state.configOptions = options;
     } else if (state.standardModes) {
       const synthesized = this.synthesizeModeOption(state.standardModes);

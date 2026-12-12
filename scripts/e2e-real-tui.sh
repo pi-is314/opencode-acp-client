@@ -197,6 +197,12 @@ elif [ "$MODE" = "mode" ]; then
 elif [ "$MODE" = "mode-confirm" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=CONFIRM_OK}"
   REPLY_TEXT="${REPLY_TEXT:-CONFIRM_OK}"
+elif [ "$MODE" = "mid-turn-mode" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_MID_TURN_CONFIG=mode-only-allow FAKE_ACP_PERMISSION_BY_MODE=1 FAKE_ACP_PERMISSION_STEPS=2 FAKE_ACP_GATE=/tmp/oac-mid-turn-gate-$$ FAKE_ACP_GATE_TIMEOUT_MS=20000 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=MID_TURN_MODE_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-MID_TURN_MODE_OK}"
+elif [ "$MODE" = "mid-turn-mode-reject" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_MID_TURN_CONFIG=reject FAKE_ACP_PERMISSION_BY_MODE=1 FAKE_ACP_PERMISSION_STEPS=2 FAKE_ACP_GATE=/tmp/oac-mid-turn-reject-gate-$$ FAKE_ACP_GATE_TIMEOUT_MS=20000 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=MID_TURN_REJECT_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-MID_TURN_REJECT_OK}"
 elif [ "$MODE" = "variant" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
@@ -512,7 +518,7 @@ save_pane() {
 cleanup() {
   tmux kill-session -t "$CLIENT" 2>/dev/null || true
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
-  rm -f "/tmp/oac-queue-release-$$"
+  rm -f "/tmp/oac-queue-release-$$" "/tmp/oac-mid-turn-gate-$$"* "/tmp/oac-mid-turn-reject-gate-$$"*
   # ★ NOT `tmux kill-server`. The two `kill-session` lines above already clean up everything this
   # run created, and `kill-server` takes down EVERY session on the machine — the operator's own
   # work, and the tmux server the next script in the gate was about to use. That last part is
@@ -2549,13 +2555,36 @@ pick_bare_model() {  # $1 = 'Bare One' | 'Bare Two'
   local other
   [ "$target" = "Bare Two" ] && other="Bare One" || other="Bare Two"
   tmux send-keys -t "$CLIENT" C-x
+  # (2) KEYSTROKE PACING: let TUI process Ctrl+X leader before 'm'.
   sleep 0.2
   tmux send-keys -t "$CLIENT" m
   wait_for_pane "$target" "model picker showing $target" 15 || return 1
   tmux send-keys -t "$CLIENT" "$target"
   wait_for_pane_absent "$other" 5 || true
   tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Select model' 15 || return 1
+  if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -q 'Select variant'; then
+    tmux send-keys -t "$CLIENT" Escape
+    wait_for_pane_absent 'Select variant' 10 || return 1
+  fi
   wait_for_pane "$target" "footer showing $target" 15
+}
+
+commit_composer_switch() {  # $1 = bridge log regex, $2 = description
+  local pattern="$1" desc="${2:-composer switch}" before after attempt _poll
+  before="$(grep -cE "$pattern" "$LOG" 2>/dev/null)"; before="${before:-0}"
+  for attempt in 1 2 3; do
+    tmux send-keys -t "$CLIENT" Enter
+    # (1) POLL INTERVAL: confirm the bridge observed the switch before retrying Enter so a
+    # slow response never gets a duplicate Enter sent into the newly opened FormPrompt.
+    for _poll in $(seq 1 40); do
+      after="$(grep -cE "$pattern" "$LOG" 2>/dev/null)"; after="${after:-0}"
+      [ "$after" -gt "$before" ] && return 0
+      sleep 0.25
+    done
+  done
+  fail "timed out waiting for $desc after Enter"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -2576,105 +2605,266 @@ if [ "$MODE" = "mode-confirm" ]; then
     && ok "Turn 1 ran cleanly on Default + Bare One without confirmation" \
     || fail "Turn 1 did not complete on Default + Bare One"
 
-  # Switch to Auto and Bare Two, then submit Turn 2 -> FormPrompt must appear.
+  # Step 2: Switch to Auto + Bare Two and press Enter on empty composer -> switch-time FormPrompt must appear.
   pick_bare_mode '\bauto\b' || fail "never switched to Auto mode"
   pick_bare_model 'Bare Two' || fail "never selected Bare Two"
-  send_prompt "turn 2 confirm abort"
+  commit_composer_switch 'switch-time confirm' 'switch-time Confirm model change' || true
 
-  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt' 30 \
-    && ok "Confirm model change popup appeared" \
-    || fail "Confirm model change popup never appeared"
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt' 15 \
+    && ok "Switch-time Confirm model change popup appeared" \
+    || fail "Switch-time Confirm model change popup never appeared"
   PANE_CONFIRM1="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane mode-confirm-prompt "$PANE_CONFIRM1"
 
-  printf '%s' "$PANE_CONFIRM1" | grep -q '1\. Continue with Bare Two' \
-    && ok "option 1 renders Continue with Bare Two" \
-    || fail "missing option 1 Continue with Bare Two"
-  printf '%s' "$PANE_CONFIRM1" | grep -q '2\. Abort' \
-    && ok "option 2 renders Abort" \
-    || fail "missing option 2 Abort"
+  printf '%s' "$PANE_CONFIRM1" | grep -q '1\. Keep Bare One' \
+    && ok "option 1 renders Keep Bare One" \
+    || fail "missing option 1 Keep Bare One"
+  printf '%s' "$PANE_CONFIRM1" | grep -q '2\. Switch to Bare Two' \
+    && ok "option 2 renders Switch to Bare Two" \
+    || fail "missing option 2 Switch to Bare Two"
   if printf '%s' "$PANE_CONFIRM1" | grep -q '3\. Other'; then
     fail "FormPrompt rendered custom Other row despite custom:false"
   else
     ok "single-step custom:false FormPrompt rendered cleanly"
   fi
 
-  # Pick 2. Abort via Down + Enter, then wait for form settlement in the log.
-  tmux send-keys -t "$CLIENT" Down
-  sleep 0.3
+  # Single Enter accepts default option 1 (Keep Bare One); footer must snap back to Bare One.
   tmux send-keys -t "$CLIENT" Enter
   wait_for_pane_absent 'Confirm model change' 15 \
-    && ok "FormPrompt closed after Abort" \
-    || fail "FormPrompt did not close after Abort"
-  wait_for_log 'form .* answered' 'form reply settled after Abort' 15 \
-    || fail "form reply never logged after Abort"
-  PANE_ABORT="$(tmux capture-pane -p -t "$CLIENT")"
-  save_pane mode-confirm-abort "$PANE_ABORT"
-  if printf '%s' "$PANE_ABORT" | grep -q 'CONFIRM_OK \[mode=auto model=bare-2'; then
-    fail "agent ran despite Abort"
+    && ok "FormPrompt closed after Keep Bare One" \
+    || fail "FormPrompt did not close after Keep Bare One"
+  wait_for_log 'form .* answered' 'form reply settled after Keep Bare One' 15 \
+    || fail "form reply never logged after Keep Bare One"
+  wait_for_pane 'Auto .*Bare One' 'footer snapped back to Bare One after Keep' 15 \
+    && ok "TUI footer snapped back to Bare One after Keep Bare One" \
+    || fail "TUI footer stayed stuck on Bare Two after Keep Bare One"
+  PANE_KEEP="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-keep "$PANE_KEEP"
+  if printf '%s' "$PANE_KEEP" | grep -q 'UnexpectedStatus'; then
+    fail "UnexpectedStatus appeared after Keep Bare One"
+  fi
+
+  # Turn 2 after Keep Bare One must run on [mode=auto model=bare-1] with NO 2nd form.
+  send_prompt "turn 2 after keep"
+  wait_for_pane 'CONFIRM_OK \[mode=auto model=bare-1' 'Turn 2 reply on Auto + Bare One' 30 \
+    && ok "Turn 2 ran on [mode=auto model=bare-1] without a 2nd FormPrompt" \
+    || fail "Turn 2 did not run on [mode=auto model=bare-1]"
+
+  # Step 3: Switch to Default + Bare Two with prompt text and press Esc on FormPrompt.
+  pick_bare_mode '\bdefault\b' || fail "never switched to Default mode"
+  pick_bare_model 'Bare Two' || fail "never selected Bare Two for Esc check"
+  send_prompt "turn 3 esc cancel"
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt before Esc' 30 \
+    && ok "Switch-time popup appeared before Esc" \
+    || fail "Switch-time popup never appeared before Esc"
+  tmux send-keys -t "$CLIENT" Escape
+  wait_for_pane_absent 'Confirm model change' 15 \
+    && ok "FormPrompt closed after Esc" \
+    || fail "FormPrompt did not close after Esc"
+  wait_for_pane 'Default .*Bare One' 'footer snapped back to Bare One after Esc' 15 \
+    && ok "TUI footer snapped back to Bare One after Esc" \
+    || fail "TUI footer did not snap back to Bare One after Esc"
+  PANE_ESC="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mode-confirm-esc "$PANE_ESC"
+  if printf '%s' "$PANE_ESC" | grep -q 'CONFIRM_OK \[mode=default model=bare-2'; then
+    fail "agent ran despite Esc"
   else
-    ok "Abort skipped agent.prompt() cleanly"
-  fi
-  if printf '%s' "$PANE_ABORT" | grep -q 'UnexpectedStatus'; then
-    fail "UnexpectedStatus appeared after Abort"
+    ok "Esc kept Bare One and skipped agent.prompt() cleanly"
   fi
 
-  ensure_bare_model() {  # $1 = 'Bare One' | 'Bare Two', $2 = mode label
-    if ! tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -q "$1"; then
-      pick_bare_model "$1" || fail "never selected $1"
-    else
-      ok "Shift+Tab to $2 restored $1 slot"
-    fi
-  }
-
-  # Switch back to Default (which restores Bare One from OpenCode's per-agent slot).
-  # Since Turn 1 ran on (Default, Bare One) and Turn 2 was Aborted, beginning and end match -> NO 2nd form.
-  pick_bare_mode '\bdefault\b' || fail "never switched back to Default"
-  ensure_bare_model 'Bare One' 'Default'
-  send_prompt "turn 3 return to baseline"
-  for _ in $(seq 1 60); do
-    PANE_ROUNDTRIP="$(tmux capture-pane -p -t "$CLIENT" 2>/dev/null || true)"
-    [ "$(printf '%s' "$PANE_ROUNDTRIP" | grep -c 'CONFIRM_OK \[mode=default model=bare-1' || true)" -ge 2 ] && break
-    dismiss_announcements >/dev/null 2>&1 || true
-    sleep 0.5
-  done
-  PANE_ROUNDTRIP="$(tmux capture-pane -p -t "$CLIENT")"
-  save_pane mode-confirm-roundtrip "$PANE_ROUNDTRIP"
-  if printf '%s' "$PANE_ROUNDTRIP" | grep -q 'Confirm model change'; then
-    fail "Round-trip back to Default + Bare One unexpectedly triggered a 2nd FormPrompt"
-  fi
-  if [ "$(printf '%s' "$PANE_ROUNDTRIP" | grep -c 'CONFIRM_OK \[mode=default model=bare-1' || true)" -ge 2 ]; then
-    ok "Round-trip back to Default + Bare One ran Turn 3 without a 2nd FormPrompt"
-  else
-    echo "  ! timed out waiting for Turn 3 reply after round-trip back to Default:" >&2
-    printf '%s\n' "$PANE_ROUNDTRIP" | sed 's/^/  │ /' >&2
-    fail "Turn 3 did not run after round-trip back to Default"
-  fi
-
-  # Switch to Auto + Bare Two again and pick Continue.
+  # Step 4: Switch to Auto + Bare Two again and pick 2. Switch to Bare Two.
   pick_bare_mode '\bauto\b' || fail "never switched to Auto mode for Turn 4"
-  ensure_bare_model 'Bare Two' 'Auto'
-  send_prompt "turn 4 confirm continue"
+  pick_bare_model 'Bare Two' || fail "never selected Bare Two for Switch"
+  send_prompt "turn 4 confirm switch"
 
   wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt on Turn 4' 30 \
     && ok "Confirm model change popup appeared on Turn 4" \
     || fail "Confirm model change popup never appeared on Turn 4"
-  wait_for_pane '1\. Continue with Bare Two' 'Continue with Bare Two option' 15 \
-    || fail "missing option 1 Continue with Bare Two"
+  wait_for_pane '2\. Switch to Bare Two' 'Switch to Bare Two option' 15 \
+    || fail "missing option 2 Switch to Bare Two"
 
-  # Single Enter accepts default option 1 (Continue with Bare Two).
+  tmux send-keys -t "$CLIENT" Down
+  # (2) KEYSTROKE PACING: let FormPrompt move highlight before Enter.
+  sleep 0.3
   tmux send-keys -t "$CLIENT" Enter
   wait_for_pane_absent 'Confirm model change' 15 \
-    && ok "FormPrompt closed after Continue" \
-    || fail "FormPrompt did not close after Continue"
-  wait_for_pane 'CONFIRM_OK \[mode=auto model=bare-2' 'Turn 4 reply after Continue' 30 \
-    && ok "Continue ran Turn 4 on [mode=auto model=bare-2]" \
-    || fail "Turn 4 did not run after Continue"
+    && ok "FormPrompt closed after Switch to Bare Two" \
+    || fail "FormPrompt did not close after Switch to Bare Two"
+  wait_for_pane 'CONFIRM_OK \[mode=auto model=bare-2' 'Turn 4 reply after Switch to Bare Two' 30 \
+    && ok "Switch to Bare Two ran Turn 4 on [mode=auto model=bare-2] with no duplicate form" \
+    || fail "Turn 4 did not run after Switch to Bare Two"
   PANE_CONT="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane mode-confirm-continue "$PANE_CONT"
   if printf '%s' "$PANE_CONT" | grep -q 'UnexpectedStatus'; then
-    fail "UnexpectedStatus appeared after Continue"
+    fail "UnexpectedStatus appeared after Switch to Bare Two"
   fi
+
+  # Step 5: Pure Shift+Tab (no /models pick) back to Default + Bare One, then Shift+Tab to Auto (slot Bare Two) + <Enter>.
+  pick_bare_mode '\bdefault\b' || fail "never Shift+Tabbed back to Default"
+  wait_for_pane 'Default .*Bare One' 'Shift+Tab restored Default Bare One slot' 15 \
+    && ok "Shift+Tab to Default restored Bare One slot" \
+    || fail "Shift+Tab to Default did not restore Bare One slot"
+  send_prompt "turn 5 default slot"
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt on Turn 5 return to Default' 30 \
+    || fail "Turn 5 did not prompt Confirm model change when switching Auto/Bare Two -> Default/Bare One"
+  tmux send-keys -t "$CLIENT" Down
+  # (2) KEYSTROKE PACING: let FormPrompt move highlight before Enter.
+  sleep 0.3
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Confirm model change' 15 || fail "FormPrompt did not close on Turn 5"
+  wait_for_pane 'CONFIRM_OK \[mode=default model=bare-1' 'Turn 5 reply on Default + Bare One' 30 \
+    && ok "Turn 5 ran on [mode=default model=bare-1]" \
+    || fail "Turn 5 did not run on [mode=default model=bare-1]"
+
+  pick_bare_mode '\bauto\b' || fail "never Shift+Tabbed to Auto"
+  wait_for_pane 'Auto .*Bare Two' 'Shift+Tab restored Auto Bare Two slot' 15 \
+    && ok "Shift+Tab to Auto restored Bare Two slot" \
+    || fail "Shift+Tab to Auto did not restore Bare Two slot"
+  commit_composer_switch 'switch-time confirm' 'switch-time Confirm model change after pure Shift+Tab' || true
+  wait_for_pane 'Confirm model change' 'Confirm model change FormPrompt after pure Shift+Tab + Enter' 15 \
+    && ok "Pure Shift+Tab -> Auto -> <Enter> popped switch-time Confirm model change" \
+    || fail "Pure Shift+Tab -> Auto -> <Enter> did not pop Confirm model change"
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Confirm model change' 15 \
+    && ok "FormPrompt closed after Keep Bare One on pure Shift+Tab flow" \
+    || fail "FormPrompt did not close after Keep Bare One on pure Shift+Tab flow"
+  wait_for_pane 'Auto .*Bare One' 'footer snapped back to Bare One after pure Shift+Tab Keep' 15 \
+    && ok "Footer snapped back to Bare One after pure Shift+Tab + Enter + Keep" \
+    || fail "Footer did not snap back to Bare One after pure Shift+Tab + Enter + Keep"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=mid-turn-mode` — Shift+Tab mid-turn applies Auto live and suppresses
+# subsequent permission prompts in the same turn.
+# ---------------------------------------------------------------------------
+# Shared setup/helpers for `MODE=mid-turn-mode` and `MODE=mid-turn-mode-reject`.
+start_mid_turn_mode_session() {  # $1 = optional pane save name after step 1 permission dialog
+  tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
+  wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
+  wait_for_pane 'Bare (One|Two)' 'the initial model footer' 30 || fail "the composer never showed a Bare model"
+  if ! tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -q 'Bare One'; then
+    pick_bare_model 'Bare One' || fail "never selected initial Bare One"
+  fi
+  pick_bare_mode '\bdefault\b' || fail "never selected initial Default mode"
+
+  send_prompt "run two risky steps"
+  wait_for_pane 'Permission required' 'step 1 permission dialog' 45 \
+    || fail "step 1 permission dialog never appeared"
+  if [ -n "${1:-}" ]; then
+    save_pane "$1" "$(tmux capture-pane -p -t "$CLIENT")"
+  fi
+
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Permission required' 15 \
+    && ok "step 1 permission dialog closed" \
+    || fail "step 1 permission dialog did not close"
+
+  pick_bare_mode '\bauto\b' || fail "never Shift+Tabbed to Auto mid-turn"
+}
+
+assert_no_unexpected_status() {  # $1 = pane text, $2 = failure message
+  if printf '%s' "$1" | grep -q 'UnexpectedStatus'; then
+    fail "$2"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# `MODE=mid-turn-mode` — Shift+Tab mid-turn applies Auto live and suppresses
+# subsequent permission prompts in the same turn.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "mid-turn-mode" ]; then
+  start_mid_turn_mode_session mid-turn-mode-perm1
+  # In opencode v2.4.4+, Shift+Tab inside a session cycles the local composer footer without
+  # sending POST /agent until <ENTER> on the empty composer commits it (same as MODE=mode-confirm).
+  commit_composer_switch 'set mode=auto' 'live mid-turn set mode=auto' || true
+  save_pane mid-turn-mode-after-btab "$(tmux capture-pane -p -t "$CLIENT")"
+  wait_for_log 'set mode=auto' 'live mid-turn set mode=auto' 15 \
+    && ok "mid-turn Shift+Tab applied mode=auto live to the agent" \
+    || fail "mid-turn Shift+Tab did not apply mode=auto live"
+  : > "/tmp/oac-mid-turn-gate-$$.before-step-2"
+  : > "/tmp/oac-mid-turn-gate-$$.before-complete"
+
+  wait_for_pane 'AUTO_STEP_2 mode=auto' 'step 2 auto-allowed output on screen' 30 \
+    && ok "step 2 executed without a second permission prompt" \
+    || fail "step 2 did not render AUTO_STEP_2 mode=auto"
+  wait_for_pane 'MID_TURN_MODE_OK \[mode=auto model=bare-1' 'Turn 1 reply in Auto mode' 30 \
+    && ok "Turn 1 completed in [mode=auto model=bare-1]" \
+    || fail "Turn 1 did not finish in [mode=auto model=bare-1]"
+
+  PERM_REPLIES="$(grep -cE '^\[http\] POST .*/permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; PERM_REPLIES="${PERM_REPLIES:-0}"
+  [ "$PERM_REPLIES" = "1" ] \
+    && ok "only step 1 asked for permission (replies=$PERM_REPLIES)" \
+    || fail "expected 1 permission reply, got $PERM_REPLIES"
+
+  PANE_DONE="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mid-turn-mode-done "$PANE_DONE"
+  assert_no_unexpected_status "$PANE_DONE" "UnexpectedStatus appeared during mid-turn mode switch"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=mid-turn-mode-reject` — Shift+Tab mid-turn on a rejecting agent snaps
+# the TUI footer back to Default until turn end, then flushes Auto on idle.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "mid-turn-mode-reject" ]; then
+  wait_for_footer_mode() {  # $1 = mode label regex (e.g. 'Default' | 'Auto'), $2 = description, $3 = seconds
+    local deadline=$(( $(date +%s) + ${3:-15} ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -qE "$1"; then
+        return 0
+      fi
+      dismiss_announcements >/dev/null 2>&1 || true
+      # (1) POLL INTERVAL: poll TUI footer until mode label reconciles or deadline expires.
+      sleep 0.25
+    done
+    echo "  ! timed out waiting for footer mode $2" >&2
+    echo "  ! screen at timeout ($(tmux display-message -p -t "$CLIENT" '#{session_name}:#{window_index}.#{pane_index} #{pane_width}x#{pane_height} dead=#{pane_dead}' 2>&1)):" >&2
+    tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
+    return 1
+  }
+
+  start_mid_turn_mode_session
+  commit_composer_switch 'agent rejected mid-turn mode' 'mid-turn mode rejection' || true
+  wait_for_pane 'Mode switch to auto queued until current turn finishes' 'mid-turn rejection notice' 15 \
+    && ok "TUI rendered mid-turn mode queued notice" \
+    || fail "TUI never rendered mid-turn mode queued notice"
+  wait_for_footer_mode 'Default' 'Default after mid-turn rejection' 15 \
+    && ok "TUI footer snapped back to Default after mid-turn rejection" \
+    || fail "TUI footer did not snap back to Default after mid-turn rejection"
+  save_pane mid-turn-mode-reject-snapped "$(tmux capture-pane -p -t "$CLIENT")"
+
+  : > "/tmp/oac-mid-turn-reject-gate-$$.before-step-2"
+  : > "/tmp/oac-mid-turn-reject-gate-$$.before-complete"
+  wait_for_pane 'Permission required' 'step 2 permission dialog in Default mode' 30 \
+    && ok "step 2 still prompted for permission in Default mode" \
+    || fail "step 2 did not prompt for permission in Default mode"
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Permission required' 15 || fail "step 2 permission dialog did not close"
+
+  wait_for_pane 'MID_TURN_REJECT_OK \[mode=default model=bare-1' 'Turn 1 reply in Default mode' 30 \
+    && ok "Turn 1 completed in [mode=default model=bare-1]" \
+    || fail "Turn 1 did not finish in [mode=default model=bare-1]"
+  wait_for_log 'set mode=auto' 'post-turn pendingMode flush to auto' 15 \
+    && ok "pendingMode flushed to auto after Turn 1 settled" \
+    || fail "pendingMode did not flush to auto after Turn 1 settled"
+  wait_for_footer_mode 'Auto' 'Auto after turn end flush' 15 \
+    && ok "TUI footer updated to Auto after Turn 1 settled" \
+    || fail "TUI footer did not update to Auto after Turn 1 settled"
+
+  send_prompt "turn 2 auto"
+  wait_for_pane 'MID_TURN_REJECT_OK \[mode=auto model=bare-1' 'Turn 2 reply in Auto mode' 30 \
+    && ok "Turn 2 completed in [mode=auto model=bare-1]" \
+    || fail "Turn 2 did not finish in [mode=auto model=bare-1]"
+
+  PERM_REPLIES="$(grep -cE '^\[http\] POST .*/permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; PERM_REPLIES="${PERM_REPLIES:-0}"
+  [ "$PERM_REPLIES" = "2" ] \
+    && ok "Turn 1 prompted twice and Turn 2 skipped permissions (replies=$PERM_REPLIES)" \
+    || fail "expected 2 permission replies total, got $PERM_REPLIES"
+
+  PANE_DONE="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mid-turn-mode-reject-done "$PANE_DONE"
+  assert_no_unexpected_status "$PANE_DONE" "UnexpectedStatus appeared during mid-turn mode rejection flow"
   exit "$FAILED"
 fi
 
