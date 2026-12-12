@@ -4,6 +4,7 @@
  *
  * Configuration comes from env so a test can describe the agent it wants:
  *
+ *   FAKE_ACP_DELAY_INIT_MS=300       hold the initialize response open (a slow pooled agent)
  *   FAKE_ACP_CAPS_LOAD_SESSION=0     do not advertise session/load
  *   FAKE_ACP_LOAD_FAILS=1            advertise session/load, then reject it (`-32000`)
  *   FAKE_ACP_LOAD_FAILS_DETAILS="…"  …with this sentence in `error.data.details`, the way
@@ -1491,6 +1492,13 @@ async function onMessage(msg) {
   }
   switch (msg.method) {
     case 'initialize':
+      // Hold the handshake open so a second tab can race the first one through the shared
+      // connection pool (the `/api/session` restore reads capabilities immediately).
+      if (process.env.FAKE_ACP_DELAY_INIT_MS) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, Number(process.env.FAKE_ACP_DELAY_INIT_MS) || 0),
+        )
+      }
       // `FAKE_ACP_AGENT_NAME` lets a scenario report a different identity: the bridge
       // gates one shape (codex-acp's verb-prefixed subagent titles) on this name, so a
       // test of that gate has to be able to wear it.

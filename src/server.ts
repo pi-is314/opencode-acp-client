@@ -352,6 +352,15 @@ export class BridgeServer {
    */
   private readonly pools = new Map<string, AcpClient>();
   /**
+   * Initialization promise per pooled agent program. The pool is shared by every session of the
+   * same agent, and it is inserted BEFORE `initialize()` resolves so two tabs cannot spawn two
+   * agents. A second tab must therefore wait for this promise before reading capabilities:
+   * otherwise it sees the default `loadSession: false` and concludes "this agent cannot reopen an
+   * existing session" while the first tab is still initializing (measured after a service
+   * restart: the selected tab got that notice, the other tab loaded 974 replay updates).
+   */
+  private readonly poolReady = new Map<string, Promise<unknown>>();
+  /**
    * The transcript load a *read* is currently waiting on. See the `/message` route:
    * single-flight (one at a time) so workspace-locking backends (e.g. dsh) never see
    * concurrent `session/load` calls. A concurrent `/message` read for another unloaded
@@ -562,6 +571,7 @@ export class BridgeServer {
       }),
     );
     this.pools.clear();
+    this.poolReady.clear();
     this.agents.clear();
     this.wiredTranslators.clear();
     this.acpRecords.clear();
@@ -5531,7 +5541,10 @@ export class BridgeServer {
   /** Remove `agent` from `this.pools` by identity so a disposed/exited client is never reused. */
   private evictFromPool(agent: AcpClient): void {
     for (const [key, pooled] of this.pools) {
-      if (pooled === agent) this.pools.delete(key);
+      if (pooled === agent) {
+        this.pools.delete(key);
+        this.poolReady.delete(key);
+      }
     }
   }
 
@@ -6908,6 +6921,11 @@ export class BridgeServer {
         const key = `${executable}\u0000${binding.args.join('\u0000')}`;
         const pooled = this.pools.get(key);
         if (pooled) {
+          const ready = this.poolReady.get(key);
+          if (ready) {
+            this.log(`[bridge] waiting for the '${agentBindingLabel(binding)}' connection to initialize for ${record.session.id}`);
+            await ready;
+          }
           this.log(`[bridge] reusing the '${agentBindingLabel(binding)}' connection for ${record.session.id}`);
           existing = pooled;
         } else {
@@ -6919,7 +6937,6 @@ export class BridgeServer {
             onLog: (line) => this.log(this.formatAcpLog(line)),
           });
           this.wireAgentLogging(created);
-          this.pools.set(key, created);
           // One handler for the whole connection: route by the ACP session the request
           // names, because the handler is installed once and serves every session.
           created.onPermission((req) => {
@@ -6938,8 +6955,13 @@ export class BridgeServer {
             }
             return this.awaitElicitation(bridgeId, req);
           });
+          // ★ Register the client and its readiness promise together, before awaiting:
+          // a concurrent tab finds the client in `pools` and waits on the same promise.
+          const ready = created.initialize();
+          this.poolReady.set(key, ready);
+          this.pools.set(key, created);
           try {
-            await created.initialize();
+            await ready;
           } catch (err) {
             this.evictFromPool(created);
             await created.dispose().catch(() => undefined);
