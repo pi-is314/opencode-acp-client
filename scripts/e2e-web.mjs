@@ -178,29 +178,7 @@ function opencodeBinary() {
  * A `.cmd`/`.bat` is a script for cmd.exe, not an executable image; `spawn` without `shell` answers
  * ENOENT on it even though the file is right there. npm/pnpm installs on Windows are exactly that.
  */
-function needsShell(binary) {
-  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
-}
 
-function killPids(pattern) {
-  let listing = '';
-  try {
-    listing = execFileSync('ps', ['-axo', 'pid,command'], { encoding: 'utf8' });
-  } catch {
-    return;
-  }
-  for (const line of listing.split('\n')) {
-    if (!pattern.test(line)) continue;
-    const pid = Number(line.trim().split(/\s+/)[0]);
-    if (Number.isInteger(pid) && pid > 0) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        /* gone */
-      }
-    }
-  }
-}
 
 /** A CDP session over one page. Every `evaluate` is IIFE-wrapped and reports exceptions. */
 async function attach(port) {
@@ -286,31 +264,11 @@ async function main() {
   // normalises it before anything is spawned.
   const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'oac-web-e2e-')));
   const profile = mkdtempSync(join(tmpdir(), 'oac-web-chrome-'));
-  let helper;
   let bridge;
   let chrome;
   let cdp;
 
   try {
-    // ---- the helper: a real `opencode serve`, which is where the page comes from.
-    const helperPort = await freePort();
-    helper = spawn(binary, ['serve', '--hostname', '127.0.0.1', '--port', String(helperPort)], {
-      cwd: workDir,
-      stdio: 'ignore',
-      // A `.cmd` launcher needs cmd.exe to run it (see `needsShell`).
-      ...(needsShell(binary) ? { shell: true } : {}),
-      env: { ...process.env, OPENCODE_PASSWORD: 'helper-pw-not-used' },
-    });
-    const helperUrl = `http://127.0.0.1:${helperPort}`;
-    const helperReady = await waitFor(async () => {
-      const answer = await fetch(`${helperUrl}/`, {
-        headers: { authorization: `Basic ${Buffer.from('opencode:helper-pw-not-used').toString('base64')}` },
-      }).catch(() => undefined);
-      return answer?.ok ? true : undefined;
-    }, 90_000);
-    if (!helperReady) throw new Error(`the helper never answered on ${helperUrl}`);
-    ok('a real opencode server is serving the page');
-
     // ---- the bridge, in front of it.
     const bridgePort = await freePort();
     const password = 'bridge-pw-e2e';
@@ -320,14 +278,23 @@ async function main() {
         ENTRY,
         'serve',
         '--port', String(bridgePort),
-        '--web-proxy', `http://opencode:helper-pw-not-used@127.0.0.1:${helperPort}`,
         '--web-password', password,
         workDir,
         '--', process.execPath, FAKE_AGENT,
       ],
       {
         cwd: workDir,
-        env: { ...process.env, FAKE_ACP_MODELS: '1', FAKE_ACP_REPLY: REPLY },
+        env: {
+        ...process.env,
+        OPENCODE_BIN: binary,
+        // A private state root: this bridge must never collide with a service/agent endpoint the
+        // owner already has (measured: a stale fake-agent endpoint from an earlier gate made this
+        // test die before its ready line; the old external helper hid that).
+        OPENCODE_ACP_CLIENT_STATE: join(workDir, 'state'),
+        OPENCODE_ACP_CLIENT_SESSION_MAP: join(workDir, 'sessions.json'),
+        FAKE_ACP_MODELS: '1',
+        FAKE_ACP_REPLY: REPLY,
+      },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -336,7 +303,7 @@ async function main() {
     bridge.stderr.on('data', (chunk) => (bridgeLog += chunk));
     const bridgeUrl = await waitFor(async () => /"url":"(http:\/\/[^"]+)"/.exec(bridgeLog)?.[1], 90_000);
     if (!bridgeUrl) throw new Error(`the bridge never reported a ready line:\n${bridgeLog.slice(-800)}`);
-    console.log(`  … bridge on ${bridgeUrl}, page borrowed from ${helperUrl}`);
+    console.log(`  … bridge on ${bridgeUrl}, page served by its own helper`);
 
     // ---- the two rules that matter before a browser is involved.
     const page = await fetch(`${bridgeUrl}/`);
@@ -729,12 +696,7 @@ async function main() {
   } finally {
     cdp?.close();
     try {
-      bridge?.kill('SIGKILL');
-    } catch {
-      /* gone */
-    }
-    try {
-      helper?.kill('SIGKILL');
+      bridge?.kill('SIGTERM');
     } catch {
       /* gone */
     }
@@ -751,8 +713,7 @@ async function main() {
         /* gone */
       }
     }
-    // The helper's children (the server it forks) outlive a plain kill.
-    killPids(new RegExp(`opencode serve .*--port ${String(helper?.spawnargs?.[4] ?? 'none')}`));
+    // SIGTERM lets the bridge run its shutdown and take its local helper with it.
     await sleep(1500);
     for (const directory of [workDir, profile]) {
       try {

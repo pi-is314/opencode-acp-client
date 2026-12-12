@@ -63,6 +63,9 @@ oc-acp-client serve --port 8765 . -- qwen --acp
 **就这样。** 没有地址、没有密码、没有第二个终端 —— `serve` 在第一次有人要页面时自己起一个
 `opencode serve` 去取页面字节，并在自己的地址上转发。
 
+★ **`--web-proxy` 已从 CLI 移除。** `serve`/`--standalone` 自己启动本地 helper；service bridge 向
+service 要 helper。`BridgeServer` 的内部选项仍保留给注入 fake helper 的单测，但 argv 不再暴露它。
+
 ★ **它曾经需要用户自己起。** 原来的设计把 helper 交给用户（`--web-proxy <url>` + `--web-password`），
 理由是：代起就得多管一个进程的生命周期、端口和密码，而且桥解析到的 `opencode` 二进制未必是用户想用的那个
 bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了解我们的管道，还把两个 opencode 根本没有的 flag
@@ -74,8 +77,9 @@ bundle。**这两个顾虑是真的，但代价选错了**：它让用户去了�
 - **密码**：每次生成，和 opencode 自己那个一起记进 `service.json` 的 `password`；本机 loopback 从不带它。
 - **版本**：`readHelperVersion` 仍然把关，v1 的 helper 会被明确拒绝并说出装的是哪个版本 —— 那条顾虑
   没有被"代起"消掉，它被检查接住了。
-- **`--web-proxy` 仍然可读**，但只作为内部参数：service 用它告诉每个 bridge 页面从哪来。**help 里不再
-  出现**，用户也不需要知道。
+- **`--web-proxy` 已从 CLI 移除**：`serve`/`--standalone` 自己启动 helper，service bridge 向 service 要。
+  内部的 `BridgeServer.webProxy` 选项只留给单测注入 fake helper；`--web-password` 仍作为内部参数接受，
+  但两者都不在 help 里。
 
 ★ **helper 需要一个只用于它自己 API 的密码。** 它只监听 loopback，但 `/api/*` 按上游规则要求
 Basic auth。service 为每个 helper 生成一个密码，通过 `OPENCODE_PASSWORD` 传入，并记录在 `0600` 的

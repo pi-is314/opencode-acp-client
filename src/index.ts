@@ -185,8 +185,6 @@ interface ParsedArgs {
    * alongside `-- <agent>`, which a daemon always has.
    */
   resumeAgentSession?: string;
-  /** `--web-proxy <url>`: serve the opencode web UI, borrowed from that server. */
-  webProxy?: string;
   /** `--web-password <pass>`: what the web UI must present. */
   webPassword?: string;
   sessionsJson: boolean;
@@ -434,8 +432,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let portSpecified = false;
   /** `--bridge-host` was given (it is only meaningful with a server). */
   let hostSpecified = false;
-  /** `--web-proxy <url>`: serve the opencode web UI from this bridge, borrowed from that server. */
-  let webProxy: string | undefined;
   /** `--web-password <pass>` (or OPENCODE_WEB_PASSWORD): what that page must present. */
   let webPassword: string | undefined;
   /** `--agent-name`: the identity a daemon answers to, and what a client attaches by. */
@@ -886,16 +882,14 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       opencodeBin = arg === '--opencode-bin' ? String(argv[++index]) : arg.slice('--opencode-bin='.length);
       continue;
     }
-    // ★ `--web-proxy` / `--web-password` are INTERNAL now, not flags a user types.
-    //
-    // opencode's `serve` sits at the address its own page is served from; this bridge does not own
-    // that page, so it borrows one from an `opencode serve` the SERVICE starts. The address and the
-    // password are therefore the service's to supply, not the user's — asking for them was asking
-    // a user to know our plumbing, and it put two flags in the help that opencode does not have.
-    // They stay readable on argv because the service passes them to the bridges it spawns.
+    // ★ `--web-proxy` is not a user flag any more. `serve` and `--standalone` start their own
+    // helper automatically; a service bridge asks the service. The BridgeServer option remains
+    // for unit fixtures that inject a fake helper, but argv does not expose it.
     if (arg === '--web-proxy' || arg.startsWith('--web-proxy=')) {
-      webProxy = arg === '--web-proxy' ? String(argv[++index]) : arg.slice('--web-proxy='.length);
-      continue;
+      throw new Error(
+        '`--web-proxy` is no longer a CLI flag: `serve`/`--standalone` start their own local helper ' +
+          'automatically, and an attached TUI uses the service helper. Remove the flag.',
+      );
     }
     if (arg === '--web-password' || arg.startsWith('--web-password=')) {
       webPassword = arg === '--web-password' ? String(argv[++index]) : arg.slice('--web-password='.length);
@@ -1110,7 +1104,6 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(upgradeTarget ? { upgradeTarget } : {}),
     unknownUpgrade,
     ...(sessionsWidth ? { sessionsWidth } : {}),
-    webProxy,
     webPassword,
     agentName,
     noService,
@@ -3333,11 +3326,6 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
 
   const resolveHelper = async (): Promise<string | undefined> => {
 
-  // ★ A named address from the caller (`--web-proxy`, internal/test) wins over a service
-  // that happens to be running. Asking the service first made `serve --web-proxy <own>`
-  // silently use the owner's helper instead — which broke the helper-auth on the proxied
-  // fs routes (measured: 401 UnauthorizedError from a helper the caller never named).
-  if (args.webProxy) return args.webProxy;
   const { findService, requestWebHelper } = await import('./service.js');
   // ★ A foreground `serve` / `--standalone` is ITS OWN server. Asking a background service for
   // its helper made the helper belong to a different state/profile — measured in the `cd` TUI
@@ -3385,13 +3373,12 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       ...(args.session !== undefined ? { visibleSessionId: args.session } : {}),
     }),
     eagerCatalog: process.env['OPENCODE_ACP_CLIENT_EAGER_CATALOG'] === '1',
-    webProxy: args.webProxy,
     // ★ The LOCAL routes need the helper even when the page is off (a TUI run). This resolver is
     // therefore unconditional; `webProxyResolver` below only adds the page.
     fsProxyResolver: resolveHelper,
     // ★ A daemon does not run the helper — the service owns it — so it asks on first use. The
     //   flag turns the page ON; where its bytes come from is the service's answer.
-    ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD'] || args.webProxy
+    ...(args.webPassword || process.env['OPENCODE_WEB_PASSWORD']
       ? { webProxyResolver: resolveHelper }
       : {}),
     webPassword: args.webPassword ?? process.env['OPENCODE_WEB_PASSWORD'],

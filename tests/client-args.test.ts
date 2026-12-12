@@ -804,12 +804,10 @@ describe('the help output', () => {
     expect(again.webPassword).not.toBe(args.webPassword);
   });
 
-  it('still reads --web-proxy for the tests that must inject a helper', () => {
-    // Kept as an INTERNAL parameter on purpose: `scripts/e2e-web.mjs` points it at a v1 helper to
-    // prove the version gate refuses one, and there is no other way to inject that. Hidden from
-    // the help (asserted above), so it is not something a user is offered.
-    const args = parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']);
-    expect(args.webProxy).toBe('http://127.0.0.1:4096');
+  it('refuses --web-proxy: serve starts its own helper now', () => {
+    expect(() =>
+      parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']),
+    ).toThrow(/no longer a CLI flag/);
   });
 
   it('does not switch the page on for a TUI launch', () => {

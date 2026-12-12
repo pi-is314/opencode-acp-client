@@ -58,9 +58,9 @@ page. They were the only flags in the help that opencode does not have.
 
 `serve` serves the page by default now: the service starts an `opencode serve` for the bytes (a
 standalone `serve` starts its own), picks the port itself, generates the password per run and records
-it as `service.json`'s `password`. **Both flags are gone from the help**, kept only as internal
-parameters — the service uses them to tell each bridge where the page comes from, and
-`scripts/e2e-web.mjs` uses them to inject a v1 helper and prove the version gate refuses it.
+it as `service.json`'s `password`. **`--web-proxy` is removed from the CLI**; only the internal
+`BridgeServer.webProxy` fixture option remains. `--web-password` is still accepted as an internal
+parameter, but neither appears in help.
 
 **The result: the help no longer contains a single flag that opencode does not have.**
 

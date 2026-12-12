@@ -52,9 +52,8 @@ opencode 的后台 server **本身就是那个 agent** —— 会话在一个 SQ
 的参数。我们曾经有——因为桥不是那个 server，页面要借。两个 flag 摆在 help 里，是唯一"多出来"的参数。
 
 现在 `serve` 默认发页面：service 起一个 `opencode serve` 取字节（单跑 `serve` 时自己起一个），端口自己
-挑，密码每次生成并记进 `service.json` 的 `password`。**两个 flag 从 help 里删掉了**，只作为内部参数
-保留（service 用它给每个 bridge 传地址；`scripts/e2e-web.mjs` 用它注入一个 v1 helper，验证版本门控会
-拒绝它）。
+挑，密码每次生成并记进 `service.json` 的 `password`。**`--web-proxy` 已从 CLI 移除**，只剩内部的
+`BridgeServer.webProxy` 测试选项；`--web-password` 仍作为内部参数接受，但都不在 help。
 
 **结果：我们的 help 里现在没有任何原版不存在的参数。**
 

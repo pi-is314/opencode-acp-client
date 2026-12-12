@@ -114,9 +114,10 @@ oc-acp-client --name qwen -- ./scripts/qwen-wrapper
 第一次 `GET /` 才会请 service 起一个 `opencode serve`，并从它那里转发页面。一个 helper 服务所有
 daemon，因为它提供的东西 —— 一份编译产物 —— 与哪个 agent 在驱动会话毫无关系。
 
-★ **以前是用户自己起那个 `opencode serve`**（`--web-proxy` + `--web-password`）。两个 flag 现在
-是内部参数：service 用它们告诉每个 bridge 页面从哪来，`scripts/e2e-web.mjs` 用它们注入一个 v1
-helper 去验证版本门控。**help 里不再出现**，用户也不需要知道。
+★ **以前是用户自己起那个 `opencode serve`**（`--web-proxy` + `--web-password`）。`--web-proxy` 已从
+CLI 完全移除：`serve`/`--standalone` 自己启动 helper，service bridge 向 service 要。内部的
+`BridgeServer.webProxy` 选项仍保留给单测注入 fake helper。`--web-password` 仍作为内部/高级参数接受，
+但不在 help 里。
 
 "这是 service 起的"这个标记是 `--cors oc-acp-client-helper://<supervisor-pid>`，它出现在
 helper 的命令行上。`serve` 拒绝未知参数，所以造一个专用参数不是选项；而**环境变量在 Windows 上读

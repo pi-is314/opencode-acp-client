@@ -13,6 +13,9 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **`--web-proxy` 从 CLI 移除。** `serve`/`--standalone` 自己启动 helper，service bridge 向 service
+  要；内部的 `BridgeServer.webProxy` 选项保留给单测注入。`scripts/e2e-web.mjs` 改为走正常的自动 helper
+  路径（16 项检查，仍覆盖页面/API/认证/fs）。`--web-password` 保留为内部/高级参数。
 - **实现 `--completions <bash|zsh|fish|powershell|sh|pwsh>`。** 打印本 CLI 自己的静态补全脚本
   （service 动作/配置项、session list、pair、serve、upgrade 及 `--completions` 取值），同时注册
   `oc-acp-client` 和 `opencode-acp-client`，无需 agent 即可退出。shell 名称与 opencode 对齐；

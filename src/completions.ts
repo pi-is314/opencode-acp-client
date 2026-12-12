@@ -57,7 +57,6 @@ const TOP_FLAGS = [
   '--print-logs',
   '--no-service',
   '--opencode-bin',
-  '--web-proxy',
   '--web-password',
   '--hostname',
   '--port',
@@ -101,7 +100,7 @@ _oc_acp_client() {
   case "$prev" in
     --completions) _oac_offer "${words(SHELL_CHOICES)}"; return 0 ;;
     --log-level) _oac_offer "${words(LOG_LEVELS)}"; return 0 ;;
-    --session|-s|--prompt|--server|--web-proxy|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
+    --session|-s|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
   esac
 
   if [ "$first" = "service" ]; then
@@ -184,7 +183,7 @@ _oc_acp_client() {
   case "$prev" in
     --completions) _describe 'shell' shell_values; return 0 ;;
     --log-level) _describe 'level' log_values; return 0 ;;
-    --session|--prompt|--server|--web-proxy|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
+    --session|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
   esac
 
   if [[ "$first" == "service" ]]; then
@@ -291,7 +290,7 @@ Register-ArgumentCompleter -Native -CommandName ${PROGRAMS.map((program) => `'${
   switch ($prev) {
     '--completions' { Offer @('${SHELL_CHOICES.join("','")}'); return }
     '--log-level' { Offer @('${LOG_LEVELS.join("','")}'); return }
-    { $_ -in @('--session','--prompt','--server','--web-proxy','--web-password','--opencode-bin','--port','--hostname','--limit','--offset','--directory','--width','--url') } { return }
+    { $_ -in @('--session','--prompt','--server','--web-password','--opencode-bin','--port','--hostname','--limit','--offset','--directory','--width','--url') } { return }
   }
   if ($first -eq 'service') {
     if ($cur.StartsWith('-')) { Offer @('${SERVICE_FLAGS.join("','")}'); return }

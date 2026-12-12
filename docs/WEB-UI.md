@@ -102,8 +102,9 @@ to manage" was already its job, so:
   `password`; loopback never presents it.
 - **The version**: `readHelperVersion` still gates it, and a v1 helper is refused with the version it
   found — that concern was not removed by starting it here, it is caught by the check.
-- **`--web-proxy` is still parsed**, but as an internal parameter the service uses to tell each
-  bridge where the page comes from. **It no longer appears in the help**, and no user needs it.
+- **`--web-proxy` is gone from the CLI.** `serve` and `--standalone` start their own local helper;
+  a service bridge asks the service. The `BridgeServer` option remains for unit fixtures that inject
+  a fake helper, but argv does not expose it.
 
 ★ **The helper gets a password for its own API.** It listens on loopback, but its `/api/*` requires
 Basic auth (upstream's rule). The service generates one per helper, passes it as

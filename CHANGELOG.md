@@ -15,6 +15,11 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **`--web-proxy` is removed from the CLI.** `serve`/`--standalone` start their own helper, and a
+  service bridge asks the service; the internal `BridgeServer.webProxy` option stays for unit
+  fixtures. `scripts/e2e-web.mjs` now exercises the normal automatic-helper path instead of injecting
+  an external server (16 checks, still covering page/API/auth/fs). `--web-password` remains an
+  internal/advanced parameter.
 - **`--completions <bash|zsh|fish|powershell|sh|pwsh>` is implemented.** It prints a static script
   for this CLI's own command surface (service actions/settings, session list, pair, serve, upgrade,
   and the `--completions` values), registers both `oc-acp-client` and `opencode-acp-client`, and
