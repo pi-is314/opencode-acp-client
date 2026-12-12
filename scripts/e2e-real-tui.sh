@@ -2040,7 +2040,11 @@ if [ "$MODE" = "cd" ]; then
   # the argument (appending the slash); the second Enter submits. If the popup never
   # appeared, the first Enter submits directly and the second lands on an empty composer.
   tmux send-keys -t "$CLIENT" "/cd $TARGET"
-  sleep 3
+  # ★ Wait for the POPUP, not a duration: under VERIFY_JOBS=6 the directory response can arrive
+  # after the first Enter, so both Enters are consumed by the popup and the raw argument is never
+  # submitted (measured on the full gate: no POST /move, popup still open at timeout).
+  wait_for_pane 'nested/' 'the directory-completion popup' 20 || true
+  sleep 1
   tmux send-keys -t "$CLIENT" Enter
   sleep 2
   tmux send-keys -t "$CLIENT" Enter
