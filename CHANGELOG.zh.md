@@ -13,6 +13,10 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **“添加项目”会记住没有会话的目录。** web UI 先通过 `GET /api/location` 注册目录，再刷新
+  `/api/project`；后者之前只认识 session/map 里的目录，所以新打开的空项目不会出现在侧栏。现在
+  `/api/location` 解析到的目录会按 agent 存到 session map 旁的 `projects/`，并在 `/api/project`
+  中返回，重启后仍然存在。
 - **helper 状态按所有者分目录。** service helper 使用
   `<state>/opencode/service/{state,data,cache}`；`serve`/`--standalone` helper 使用
   `<state>/opencode/standalone-<pid>/{state,data,cache}`。两者不再共享 `opencode.db`、认证、锁或

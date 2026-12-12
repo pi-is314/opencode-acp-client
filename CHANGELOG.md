@@ -15,6 +15,11 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **“Add project” remembers a directory with no session.** The web UI registers a directory through
+  `GET /api/location` and then refreshes `/api/project`; the latter only knew directories from
+  sessions/map rows, so a newly opened empty project never appeared in the sidebar. Directories
+  resolved by `/api/location` are now stored per agent under the session map's `projects/` directory
+  and included (and persisted across restarts) in `/api/project`.
 - **Helper state is keyed by owner.** A service helper now lives in
   `<state>/opencode/service/{state,data,cache}` and a standalone `serve`/`--standalone` helper in
   `<state>/opencode/standalone-<pid>/{state,data,cache}`. They no longer share `opencode.db`, auth,

@@ -57,7 +57,7 @@ export function modelValueParts(value: string): { providerID?: string; modelID: 
 
 import http from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
@@ -454,6 +454,14 @@ export class BridgeServer {
     this.options = { ...options, directory: normaliseSeparators(options.directory) };
     this.clientVersion = options.clientVersion ?? CLIENT_VERSION_HINT;
     this.sessionMap = new SessionMap((line) => this.log(line));
+    this.projectRegistryPath = join(
+      dirname(this.sessionMap.path),
+      'projects',
+      `${createHash('sha256')
+        .update(agentBindingKey(this.agentBinding()))
+        .digest('hex')
+        .slice(0, 16)}.json`,
+    );
     this.hub = new SseHub();
     this.log = options.onLog ?? ((line) => process.stderr.write(`${line}\n`));
   }
@@ -498,6 +506,60 @@ export class BridgeServer {
    * empty tab with nothing on screen explaining why. The session map records the binding, and
    * a restored tab is reattached with ITS agent instead.
    */
+  /**
+   * Directories the client explicitly opened as projects. The web UI's "Add project" resolves a
+   * directory through `GET /api/location` and then refreshes `/api/project`; a directory with no
+   * session is otherwise invisible here, so the picker closed with no new row. Persist per agent
+   * under the session-map directory; the project id is derived from the canonical path.
+   */
+  private rememberedProjectDirectories(): Set<string> {
+    if (this.projectRegistryDirectories) return this.projectRegistryDirectories;
+    const directories = new Set<string>();
+    try {
+      if (existsSync(this.projectRegistryPath)) {
+        const parsed = JSON.parse(readFileSync(this.projectRegistryPath, 'utf8')) as {
+          directories?: unknown;
+        };
+        if (Array.isArray(parsed.directories)) {
+          for (const directory of parsed.directories) {
+            if (typeof directory === 'string' && directory.length > 0) directories.add(directory);
+          }
+        }
+      }
+    } catch (error) {
+      this.log(`[bridge] could not read the project registry: ${String(error)}`);
+    }
+    this.projectRegistryDirectories = directories;
+    return directories;
+  }
+
+  private rememberProjectDirectory(directory: string): void {
+    let canonical: string;
+    try {
+      const info = statSync(directory);
+      if (!info.isDirectory()) return;
+      canonical = canonicalPath(directory);
+    } catch {
+      return;
+    }
+    const directories = this.rememberedProjectDirectories();
+    if (directories.has(canonical)) return;
+    directories.add(canonical);
+    try {
+      mkdirSync(dirname(this.projectRegistryPath), { recursive: true });
+      const temporary = `${this.projectRegistryPath}.${process.pid}.tmp`;
+      writeFileSync(
+        temporary,
+        `${JSON.stringify({ directories: [...directories].sort() }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+      renameSync(temporary, this.projectRegistryPath);
+      this.log(`[bridge] remembered project directory ${canonical}`);
+    } catch (error) {
+      this.log(`[bridge] could not persist the project registry: ${String(error)}`);
+    }
+  }
+
   private agentBinding(): AgentBinding {
     return {
       command: this.options.typedCommand ?? this.options.command,
@@ -1291,8 +1353,11 @@ export class BridgeServer {
     }
     if (path === '/api/location') {
       // The rich location for the workspace being asked about, not necessarily ours:
-      // the client keys its per-workspace state off this directory.
+      // the client keys its per-workspace state off this directory. A GET is also how the web
+      // UI's "Add project" registers a directory; remember it here (and only here) so the
+      // immediately following `/api/project` can include a directory with no session yet.
       const dir = envelopeDirectory;
+      if (method === 'GET') this.rememberProjectDirectory(dir);
       json({
         directory: dir,
         project: {
@@ -1766,6 +1831,9 @@ export class BridgeServer {
         }
         directories.add(entry.directory);
       }
+      // A directory opened with "Add project" may have no session yet. It is remembered per agent
+      // under the session-map directory, so it survives a service restart.
+      for (const directory of this.rememberedProjectDirectories()) directories.add(directory);
       json(
         [...directories].sort().map((directory) => ({
           id: projectIdFor(directory),
@@ -5175,6 +5243,9 @@ export class BridgeServer {
   private readonly shells = new Map<string, ShellRun>();
   /** The ids a client remembers, and the agent's id behind each (the one file we write). */
   private readonly sessionMap: SessionMap;
+  /** Per-agent directory registry for projects that have no session yet (Add project in the web UI). */
+  private readonly projectRegistryPath: string;
+  private projectRegistryDirectories: Set<string> | undefined;
   /**
    * Session ids the user deleted. The client keeps its own list across runs and asks for
    * ids this process never created, which we adopt so a remembered tab works — but a tab
