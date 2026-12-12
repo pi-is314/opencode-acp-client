@@ -95,7 +95,8 @@ opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来
 | `serve --stdio` | ❌ 拒绝 | 不实现 | 它把 API 走在 stdio 上；而这个桥**就是** TUI 说的那个 HTTP 接口面，第二种传输没有实现 |
 | `pair --url <base>` | ✅ | 已加 | 用你**够得到**的地址生成链接（一个代理、你自己跑的隧道） |
 | `pair --remote`、`--yes` / `-y` | ❌ 拒绝 | 不实现 | 它们通过隧道服务把 server 暴露出去，这个项目没有 |
-| `--wizard`、`--completions` | ❌ 拒绝 | 不实现 | 那是 opencode 自己的 CLI 工具，不是 TUI 的 |
+| `--completions <bash|zsh|fish|powershell|sh|pwsh>` | ✅ | 对齐 | shell 名称与静态脚本形态相同；命令数据用本产品的（opencode 的脚本会补全我们拒绝的命令） |
+| `--wizard` | ❌ 拒绝 | 不实现 | 那是 opencode 的命令构造器，不是 TUI 的 |
 
 ### 文件布局
 

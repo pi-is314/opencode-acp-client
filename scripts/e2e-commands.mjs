@@ -276,6 +276,28 @@ try {
   const recovered = run(['service', 'start']);
   check('`service start` recovers from a dead registration', recovered.code === 0 && serviceRecord()?.pid !== 999_999, recovered.text.trim());
   run(['service', 'stop']);
+
+const completion = run(['--completions', 'bash']);
+check(
+  '`--completions bash` prints a static completion script',
+  completion.code === 0 &&
+    completion.text.includes('complete -F _oc_acp_client oc-acp-client opencode-acp-client') &&
+    completion.text.includes('start restart stop status get set unset'),
+  completion.text.slice(0, 120),
+);
+const zshCompletion = run(['--completions=zsh']);
+check(
+  '`--completions=zsh` uses the shell spelling opencode accepts',
+  zshCompletion.code === 0 && zshCompletion.text.startsWith('#compdef oc-acp-client opencode-acp-client'),
+  zshCompletion.text.slice(0, 120),
+);
+const completionMissing = run(['--completions']);
+check(
+  '`--completions` without a shell refuses instead of printing nothing',
+  completionMissing.code !== 0 && /needs a shell/.test(completionMissing.text),
+  completionMissing.text.trim(),
+);
+
 } finally {
   // Never leave a service behind, even after a failed assertion above.
   try {

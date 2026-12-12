@@ -62,6 +62,7 @@ import {
   type OpenCodeBinary,
   type OpenCodeVersion,
 } from './opencode-bin.js';
+import { COMPLETION_SHELLS, completionScript, isCompletionShell, type CompletionShell } from './completions.js';
 
 /**
  * opencode's own subcommands — `opencode --help` lists exactly these. When the
@@ -197,6 +198,8 @@ interface ParsedArgs {
   refusedWord?: string;
   replacedFlags: string[];
   cliOnlyFlags: string[];
+  /** `--completions <shell>`: print the static completion script and exit. */
+  completionShell?: CompletionShell;
   upgradeCheck: boolean;
   upgradeTarget?: string;
   unknownUpgrade: string[];
@@ -482,6 +485,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   const replacedFlags: string[] = [];
   /** opencode CLI tools that are not TUI flags at all (see the parse branch). */
   const cliOnlyFlags: string[] = [];
+  /** `--completions <shell>`: a CLI tool owned by this package. */
+  let completionShell: CompletionShell | undefined;
   /** `upgrade --check`: look up the version and stop. */
   let upgradeCheck = false;
   /** A version to install, from `upgrade <version>`. */
@@ -570,13 +575,26 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       lastWasForwardedFlag = false;
       continue;
     }
-    // ★ CLI tools, not TUI flags. `--completions` prints a script for opencode's own
-    // argument parser and `--wizard` builds a command for its own CLI; forwarding them to
-    // the TUI means nothing, and with no `-- <agent>` they fell through to "print help and
-    // exit 0" — which looked like success and did nothing.
-    if (arg === '--completions' || arg.startsWith('--completions=') || arg === '--wizard') {
-      if (arg === '--completions') index += 1;
-      cliOnlyFlags.push(arg.split('=')[0]!);
+    // ★ `--completions <shell>` is OUR CLI tool, not the TUI's: it prints a static script for
+    // the command surface below and exits without touching an agent. The shell names and the
+    // flag spelling mirror opencode's; the command inventory is ours (see completions.ts).
+    if (arg === '--completions' || arg.startsWith('--completions=')) {
+      const shell = arg === '--completions' ? String(argv[++index] ?? '') : arg.slice('--completions='.length);
+      if (!isCompletionShell(shell)) {
+        throw new Error(
+          `--completions needs a shell: ${COMPLETION_SHELLS.join(', ')}` +
+            (shell ? ` (got \`${shell}\`)` : ''),
+        );
+      }
+      completionShell = shell;
+      lastWasForwardedFlag = false;
+      continue;
+    }
+    // ★ `--wizard` is opencode's own command builder; forwarding it to the TUI means nothing,
+    // and with no `-- <agent>` it fell through to "print help and exit 0" — success that did
+    // nothing. Refuse it with a hint instead (as before).
+    if (arg === '--wizard') {
+      cliOnlyFlags.push(arg);
       lastWasForwardedFlag = false;
       continue;
     }
@@ -1046,7 +1064,8 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     !continueSession &&
     !serverUrl &&
     // `serve --service` hosts every agent's bridge itself; it is not one agent's launch.
-    !serviceMode
+    !serviceMode &&
+    completionShell === undefined
   ) {
     printHelp();
     throw new Error('missing agent command (put it after --)');
@@ -1086,6 +1105,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     ...(refusedWord ? { refusedWord } : {}),
     replacedFlags,
     cliOnlyFlags,
+    ...(completionShell ? { completionShell } : {}),
     upgradeCheck,
     ...(upgradeTarget ? { upgradeTarget } : {}),
     unknownUpgrade,
@@ -1318,6 +1338,7 @@ export function printHelp(): void {
       '  oc-acp-client -s <session> | -c [flags]',
       // ★ No `ps`: it existed in v0.1–v0.3 and is refused by name now. Help must not advertise a
       //   command that answers with an error — the subcommand list below is the authority.
+      '  oc-acp-client --completions <bash|zsh|fish|powershell|sh|pwsh>',
       '  oc-acp-client session | upgrade | --help | --version',
       '',
       H('FLAGS'),
@@ -1341,6 +1362,7 @@ export function printHelp(): void {
         ['--auto', 'Auto-approve permissions that are not explicitly denied (handed to the TUI)'],
         ['--prompt <text>', 'Prefill the composer (handed to the TUI)'],
         ['--version, -v', "Show this package's version"],
+        ['--completions <shell>', 'Print a static shell completion script (bash, zsh, fish, powershell, sh, pwsh)'],
       ]),
       '',
       "  The flags below are opencode's and reach the TUI unchanged.",
@@ -3065,6 +3087,11 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
     return;
   }
   const args = parseArgs(process.argv.slice(2));
+  if (args.completionShell) {
+    process.stdout.write(completionScript(args.completionShell));
+    process.stdout.write('\n');
+    return;
+  }
   // Set when the service already owns the bridge for this agent: skip starting one here, and
   // point the TUI at the daemon's URL.
   const attachedUrl = options.attachTo;

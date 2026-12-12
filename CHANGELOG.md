@@ -15,6 +15,12 @@ know what changed.
   PID 1 does not reap orphans (measured on the 5090 host), the service was already dead and its
   registration gone, but `kill(pid, 0)` still answered "exists"; `isAlive` now reads the process
   state from `/proc` and treats `Z` as gone.
+- **`--completions <bash|zsh|fish|powershell|sh|pwsh>` is implemented.** It prints a static script
+  for this CLI's own command surface (service actions/settings, session list, pair, serve, upgrade,
+  and the `--completions` values), registers both `oc-acp-client` and `opencode-acp-client`, and
+  exits without an agent. The shell names mirror opencode; the command data is ours because
+  opencode's generated script advertises commands this product refuses. `--wizard` remains
+  opencode's own tool and is still refused.
 - **A restarted service no longer tells the selected tab it cannot restore.** The agent pool was
   visible before `initialize()` resolved, so a second tab reconnecting at the same time saw the
   default `loadSession: false` and printed “Cannot restore: this agent does not support reopening

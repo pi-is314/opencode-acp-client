@@ -13,6 +13,11 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
+- **实现 `--completions <bash|zsh|fish|powershell|sh|pwsh>`。** 打印本 CLI 自己的静态补全脚本
+  （service 动作/配置项、session list、pair、serve、upgrade 及 `--completions` 取值），同时注册
+  `oc-acp-client` 和 `opencode-acp-client`，无需 agent 即可退出。shell 名称与 opencode 对齐；
+  命令数据是本产品的，因为 opencode 的脚本会补全我们拒绝的命令。`--wizard` 仍按 opencode 自己的
+  工具拒绝。
 - **service 重启后，选中的 tab 不再被误报无法恢复。** agent 池在 `initialize()` 完成前就可见，
   两个 tab 同时重连时，第二个 tab 读到默认的 `loadSession: false`，显示“Cannot restore: this agent
   does not support reopening an existing session”，而第一个 tab 几毫秒后加载了同一个会话。现在 tab
