@@ -3275,19 +3275,30 @@ export class BridgeServer {
           }
           let remaining = this.pendingInbox.size;
           if (entry) {
-            this.pendingInbox.delete(inboxID);
-            remaining = this.pendingInbox.size;
+            entry.delivery = 'steer';
+            // Keep steered entry in pendingInbox (moved to the front) so deliverPending()
+            // retains it across gateAndPrepareTurn() and only dequeues once ready to run.
+            const restEntries = [...this.pendingInbox.entries()].filter(([id]) => id !== inboxID);
+            this.pendingInbox.clear();
+            this.pendingInbox.set(inboxID, entry);
+            for (const [id, item] of restEntries) this.pendingInbox.set(id, item);
+            remaining = Math.max(0, this.pendingInbox.size - 1);
           }
           this.hub.emit({
             type: EVENT.inboxDeliveryChanged,
             data: { sessionID: sessionId, inboxID, delivery: 'steer' },
             location: this.location,
           });
-          const agent = this.agents.get(sessionId);
-          if (agent) {
-            void this.ensureAgent(record).then(() =>
-              this.deliverPending(record, agent),
-            );
+          if (!record.readOnlyTap) {
+            this.promptsInFlight.add(sessionId);
+            void this.ensureAgent(record)
+              .then(({ agent: ensured }) => this.deliverPending(record, ensured, { lockHeld: true }))
+              .catch((err) => {
+                this.promptsInFlight.delete(sessionId);
+                const reason = err instanceof Error ? err.message : String(err);
+                this.log(`[bridge] steer ${inboxID} failed to ensure agent: ${reason}`);
+                this.emitSessionNotice(sessionId, `Could not deliver queued prompt: ${reason}`);
+              });
           }
           this.log(`[bridge] steer ${inboxID} (${remaining} left)`);
           noContent();
@@ -4655,6 +4666,7 @@ export class BridgeServer {
     })().finally(() => {
       this.promptsInFlight.delete(record.session.id);
       if (!cancelled) void this.deliverPending(record, agent);
+      else void this.flushPendingConfigOnTurnEnd(record, agent);
     });
   }
 
@@ -4692,44 +4704,92 @@ export class BridgeServer {
    * hand-off (`session.inbox.delivered`); the turn itself is identical to a
    * steer, so it reuses the same translator.
    */
-  private async deliverPending(record: SessionRecord, agent: AcpClient): Promise<void> {
-    if (record.readOnlyTap) return;
-    const next = [...this.pendingInbox.values()].find((entry) => entry.sessionID === record.session.id);
-    if (!next) {
-      await this.flushPendingConfigOnTurnEnd(record, agent);
+  private async deliverPending(
+    record: SessionRecord,
+    agent: AcpClient,
+    opts?: { lockHeld?: boolean },
+  ): Promise<void> {
+    if (record.readOnlyTap) {
+      if (opts?.lockHeld) this.promptsInFlight.delete(record.session.id);
       return;
     }
-    this.pendingInbox.delete(next.inboxID);
-    this.log(`[bridge] delivering queued prompt ${next.inboxID} (${this.pendingInbox.size} left)`);
-    this.hub.emit({
-      type: EVENT.inboxDelivered,
-      data: { sessionID: record.session.id, inboxID: next.inboxID },
-      location: this.location,
-    });
-    const translator = this.translators.get(record.session.id);
-    if (!translator) return;
-    this.clearOutOfTurnTimer(record.session.id);
+    if (!opts?.lockHeld && this.isSessionBusy(record)) return;
     this.promptsInFlight.add(record.session.id);
-    const acpSessionId = record.acpSessionId ?? record.session.id;
-    const hadPriorConversation = this.hasPriorConversation(record);
-    translator.beginTurn(record);
     let cancelled = false;
+    let ranTurn = false;
     try {
-      if (!(await this.gateAndPrepareTurn(record, agent, acpSessionId, translator, hadPriorConversation))) {
-        cancelled = true;
+      const next = [...this.pendingInbox.values()].find((entry) => entry.sessionID === record.session.id);
+      if (!next) {
+        this.promptsInFlight.delete(record.session.id);
+        await this.flushPendingConfigOnTurnEnd(record, agent);
         return;
       }
-      const result = await this.runPrompt(agent, acpSessionId, [
-        { type: 'text', text: next.text },
-      ]);
-      translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
-      translator.endTurn(record, turnOutcome(result, record));
-    } catch (err) {
-      translator.endTurn(record, { error: err instanceof Error ? err.message : String(err) });
+      const translator = this.translators.get(record.session.id);
+      if (!translator) return;
+      this.clearOutOfTurnTimer(record.session.id);
+      const acpSessionId = record.acpSessionId ?? record.session.id;
+      const hadPriorConversation = this.hasPriorConversation(record);
+      let startedTurn = false;
+      try {
+        const gateResult = await this.gateAndPrepareTurn(
+          record,
+          agent,
+          acpSessionId,
+          translator,
+          hadPriorConversation,
+          { endTurnOnCancel: false },
+        );
+        if (!gateResult) {
+          cancelled = true;
+          record.interruptRequested = false;
+          const hasQueued = [...this.pendingInbox.values()].some(
+            (entry) => entry.sessionID === record.session.id,
+          );
+          if (hasQueued) {
+            this.emitSessionNotice(
+              record.session.id,
+              'Model switch cancelled; queued prompt kept in inbox',
+            );
+          }
+          return;
+        }
+        // Re-check pendingInbox after awaiting confirmation: the user may have cancelled or
+        // re-ordered queued items while the dialog was open.
+        const ready =
+          this.pendingInbox.get(next.inboxID) ??
+          [...this.pendingInbox.values()].find((entry) => entry.sessionID === record.session.id);
+        if (!ready) return;
+        this.pendingInbox.delete(ready.inboxID);
+        this.log(`[bridge] delivering queued prompt ${ready.inboxID} (${this.pendingInbox.size} left)`);
+        this.hub.emit({
+          type: EVENT.inboxDelivered,
+          data: { sessionID: record.session.id, inboxID: ready.inboxID },
+          location: this.location,
+        });
+        translator.beginTurn(record);
+        startedTurn = true;
+        ranTurn = true;
+        const result = await this.runPrompt(agent, acpSessionId, [
+          { type: 'text', text: ready.text },
+        ]);
+        translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
+        translator.endTurn(record, turnOutcome(result, record));
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (startedTurn) {
+          translator.endTurn(record, { error: reason });
+        } else {
+          this.log(`[bridge] queued prompt ${next.inboxID} failed before starting: ${reason}`);
+          this.emitSessionNotice(record.session.id, `Queued prompt could not start: ${reason}`);
+        }
+      }
     } finally {
       this.promptsInFlight.delete(record.session.id);
+      if (cancelled) {
+        await this.flushPendingConfigOnTurnEnd(record, agent);
+      }
     }
-    if (!cancelled) await this.deliverPending(record, agent);
+    if (!cancelled && ranTurn) await this.deliverPending(record, agent);
   }
 
   /**
@@ -5391,6 +5451,18 @@ export class BridgeServer {
     );
   }
 
+  private emitAgentSelected(record: SessionRecord, agent: string, previous?: string): void {
+    this.hub.emit({
+      type: EVENT.agentSelected,
+      data: {
+        sessionID: record.session.id,
+        agent,
+        ...(previous ? { previous } : {}),
+      },
+      location: this.location,
+    });
+  }
+
   private applyAgentModeUpdate(record: SessionRecord, nextMode: string | undefined): void {
     // ★ The id is stored and reported in its SHORT form, the same one `agentCatalog` shows and
     // `applyRequestedMode` accepts. `copilot --acp` announces its modes as documentation URLs
@@ -5406,15 +5478,7 @@ export class BridgeServer {
     const previousMode = record.session.agent;
     record.session.agent = mode;
     this.log(`[bridge] agent switched the mode -> ${mode}`);
-    this.hub.emit({
-      type: EVENT.agentSelected,
-      data: {
-        sessionID: record.session.id,
-        agent: mode,
-        ...(previousMode ? { previous: previousMode } : {}),
-      },
-      location: this.location,
-    });
+    this.emitAgentSelected(record, mode, previousMode);
   }
   private applyConfigOptionUpdate(record: SessionRecord, agent: AcpClient, update: SessionUpdate): void {
     const options = Array.isArray(update['configOptions'])
@@ -6231,11 +6295,17 @@ export class BridgeServer {
           this.log(
             `[bridge] /agent: agent rejected mid-turn mode '${wantedValue}' (${text}); deferring until current turn finishes`,
           );
+          const wantedShort = readableModeId(String(wantedValue));
           const actualMode = current ? readableModeId(String(current)) : prevActualBeforeEnsure;
           if (actualMode) record.session.agent = actualMode;
+          if (options.emitSelected && actualMode && actualMode !== wantedShort) {
+            // Reconcile TUI/Web pendingSelectionCommits (which expect <wantedShort>) before snapping back to <actualMode>.
+            this.emitAgentSelected(record, wantedShort, actualMode);
+            this.emitAgentSelected(record, actualMode, wantedShort);
+          }
           this.emitSessionNotice(
             record.session.id,
-            `Mode switch to ${readableModeId(String(wantedValue))} queued until current turn finishes`,
+            `Mode switch to ${wantedShort} queued until current turn finishes`,
           );
           return { status: 204 };
         }
@@ -6250,15 +6320,7 @@ export class BridgeServer {
         this.sessionMap.flush();
       }
       if (options.emitSelected && previous !== wanted) {
-        this.hub.emit({
-          type: EVENT.agentSelected,
-          data: {
-            sessionID: record.session.id,
-            agent: wanted,
-            ...(previous ? { previous } : {}),
-          },
-          location: this.location,
-        });
+        this.emitAgentSelected(record, wanted, previous);
       }
       return { status: 204 };
     } catch (err) {
@@ -6335,15 +6397,7 @@ export class BridgeServer {
       this.sessionMap.flush();
     }
     if (options?.emitSelected && hadPendingMode && finalMode && finalMode !== prevMode) {
-      this.hub.emit({
-        type: EVENT.agentSelected,
-        data: {
-          sessionID: record.session.id,
-          agent: finalMode,
-          ...(prevMode ? { previous: prevMode } : {}),
-        },
-        location: this.location,
-      });
+      this.emitAgentSelected(record, finalMode, prevMode);
     }
     this.emitAgentUpdated(record);
   }
@@ -7676,6 +7730,7 @@ export class BridgeServer {
     acpSessionId: string,
     translator: AcpTranslator,
     hadPriorConversation: boolean,
+    options?: { endTurnOnCancel?: boolean },
   ): Promise<boolean> {
     await this.waitForTurnEndFlush(record.session.id);
     while (true) {
@@ -7683,7 +7738,7 @@ export class BridgeServer {
       if (!pendingSwitch) break;
       const resolution = await pendingSwitch.promise;
       if (resolution === 'cancel') {
-        translator.endTurn(record, { interrupted: true });
+        if (options?.endTurnOnCancel !== false) translator.endTurn(record, { interrupted: true });
         return false;
       }
       if (resolution === 'superseded') continue;
@@ -7691,7 +7746,7 @@ export class BridgeServer {
     }
     const baseline = record.turnBaseline;
     if (hadPriorConversation && !(await this.confirmModeModelSwitch(record, baseline))) {
-      translator.endTurn(record, { interrupted: true });
+      if (options?.endTurnOnCancel !== false) translator.endTurn(record, { interrupted: true });
       return false;
     }
     record.turnBaseline = undefined;

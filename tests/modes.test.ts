@@ -1322,7 +1322,11 @@ describe('composer (agent, model, variant) invariant on <ENTER>', () => {
 
       const agentSelected = stream.events.filter((e) => e.type === 'session.agent.selected');
       const modelSelected = stream.events.filter((e) => e.type === 'session.model.selected');
-      expect(agentSelected).toHaveLength(1);
+      expect(agentSelected.map((e) => (e.data as { agent: string }).agent)).toEqual([
+        'auto',
+        'default',
+        'auto',
+      ]);
       expect(modelSelected).toHaveLength(1);
     } finally {
       writeFileSync(`${gatePath}.before-tool`, '');
@@ -2815,14 +2819,28 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       const queuedTurn = await fetch(`${url}/api/session/${sessionId}/prompt`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'queued awaiting switch form', delivery: 'steer' }),
+        body: JSON.stringify({ id: 'msg_queued_switch', text: 'queued awaiting switch form', delivery: 'steer' }),
       });
       expect(queuedTurn.status).toBe(200);
+      await stream.until(
+        (evts) =>
+          evts
+            .slice(offset3)
+            .some((e) => e.type === 'session.inbox.enqueued' && e.data['inboxID'] === 'msg_queued_switch'),
+      );
+      const afterQueuedOffset3 = stream.events.length;
 
       writeFileSync(`${gatePath}.before-complete`, '');
-      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'session.inbox.delivered'));
+      await stream.until((evts) => evts.slice(offset3).some((e) => e.type === 'session.idle'));
       await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(stream.events.slice(afterQueuedOffset3).some((e) => e.type === 'session.inbox.delivered')).toBe(
+        false,
+      );
       expect(await assistantReplies(url, sessionId)).toHaveLength(3);
+      const pendingBeforeSwitch = (await (await fetch(`${url}/api/session/${sessionId}/inbox`)).json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(pendingBeforeSwitch.data).toHaveLength(1);
 
       const afterSwitchOffset = stream.events.length;
       expect(
@@ -2835,10 +2853,204 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
         ).status,
       ).toBe(204);
 
-      await stream.until((evts) => evts.slice(afterSwitchOffset).some((e) => e.type === 'session.idle'));
+      await stream.until(
+        (evts) =>
+          evts.slice(afterSwitchOffset).some((e) => e.type === 'session.inbox.delivered') &&
+          evts.slice(afterSwitchOffset).some((e) => e.type === 'session.idle'),
+      );
       const finalReplies = await assistantReplies(url, sessionId);
       expect(finalReplies).toHaveLength(4);
       expect(finalReplies[0]).toContain('[mode=default model=bare-2 effort=high]');
+      const pendingAfterSwitch = (await (await fetch(`${url}/api/session/${sessionId}/inbox`)).json()) as {
+        data: unknown[];
+      };
+      expect(pendingAfterSwitch.data).toHaveLength(0);
+    } finally {
+      writeFileSync(`${gatePath}.before-tool`, '');
+      writeFileSync(`${gatePath}.before-complete`, '');
+      stream.close();
+    }
+  });
+
+  it('keeps queued prompt in inbox with explicit notice when Esc cancels deliverPending() switch-time form', async () => {
+    const gateDir = mkdtempSync(join(tmpdir(), 'oac-gate-deliver-esc-'));
+    tempDirs.push(gateDir);
+    const gatePath = join(gateDir, 'gate');
+    const { url } = await start({
+      FAKE_ACP_MODELS: 'bare',
+      FAKE_ACP_MODES: '1',
+      FAKE_ACP_TOOL: '1',
+      FAKE_ACP_GATE: gatePath,
+      FAKE_ACP_ECHO_CONFIG_UPDATE: '1',
+      FAKE_ACP_COMBO_IN_REPLY: '1',
+    });
+    const sessionId = await createSession(url);
+    writeFileSync(`${gatePath}.before-tool`, '');
+    writeFileSync(`${gatePath}.before-complete`, '');
+    expect(await promptAndWaitReply(url, sessionId, 'turn 1 baseline')).toContain(
+      '[mode=default model=bare-1',
+    );
+
+    const stream = subscribe(url);
+    await stream.ready;
+    try {
+      rmSync(`${gatePath}.before-tool`, { force: true });
+      rmSync(`${gatePath}.before-complete`, { force: true });
+      const offset = stream.events.length;
+      const busyTurn = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 2 holding gate' }),
+      });
+      expect(busyTurn.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.tool.input.started'));
+
+      await setAgent(url, sessionId, 'auto');
+      await setModel(url, sessionId, 'bare-2', 'high');
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'form.created'));
+      const form = (
+        stream.events.slice(offset).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+
+      const queuedResp = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'msg_kept_on_esc', text: 'queued prompt kept on esc', delivery: 'steer' }),
+      });
+      expect(queuedResp.status).toBe(200);
+      await stream.until(
+        (evts) =>
+          evts
+            .slice(offset)
+            .some((e) => e.type === 'session.inbox.enqueued' && e.data['inboxID'] === 'msg_kept_on_esc'),
+      );
+      const afterEnqueueOffset = stream.events.length;
+
+      // Turn 2 completes while form is still open: deliverPending() blocks on the form without dequeuing.
+      writeFileSync(`${gatePath}.before-complete`, '');
+      await stream.until((evts) => evts.slice(offset).some((e) => e.type === 'session.idle'));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(stream.events.slice(afterEnqueueOffset).some((e) => e.type === 'session.inbox.delivered')).toBe(
+        false,
+      );
+
+      // Press Esc on the switch-time form while deliverPending() is blocked on it.
+      const escOffset = stream.events.length;
+      expect((await fetch(`${url}/api/session/${sessionId}/form/${form.id}`, { method: 'DELETE' })).status).toBe(
+        204,
+      );
+      await stream.until(
+        (evts) =>
+          evts.slice(escOffset).some((e) => e.type === 'form.cancelled') &&
+          evts
+            .slice(escOffset)
+            .some(
+              (e) =>
+                e.type === 'session.synthetic' &&
+                String((e.data as { description?: string }).description ?? '').includes(
+                  'queued prompt kept in inbox',
+                ),
+            ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(stream.events.slice(afterEnqueueOffset).some((e) => e.type === 'session.inbox.delivered')).toBe(
+        false,
+      );
+      expect(await assistantReplies(url, sessionId)).toHaveLength(2);
+
+      const keptInbox = (await (await fetch(`${url}/api/session/${sessionId}/inbox`)).json()) as {
+        data: Array<{ id: string; payload?: { text?: string } }>;
+      };
+      expect(keptInbox.data).toHaveLength(1);
+      expect(keptInbox.data[0]?.id).toBe('msg_kept_on_esc');
+
+      const sessionAfterEsc = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
+        data: { agent?: string; model?: { id?: string } };
+      };
+      expect(sessionAfterEsc.data.agent).toBe('auto');
+      expect(sessionAfterEsc.data.model?.id).toBe('bare-1');
+
+      // Steering the kept inbox item while idle delivers it on the kept model.
+      const steerOffset = stream.events.length;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/inbox/msg_kept_on_esc`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ delivery: 'steer' }),
+          })
+        ).status,
+      ).toBe(204);
+      await stream.until(
+        (evts) =>
+          evts.slice(steerOffset).some((e) => e.type === 'session.inbox.delivered') &&
+          evts.slice(steerOffset).some((e) => e.type === 'session.idle'),
+      );
+      const repliesAfterSteer = await assistantReplies(url, sessionId);
+      expect(repliesAfterSteer).toHaveLength(3);
+      expect(repliesAfterSteer[0]).toContain('[mode=auto model=bare-1');
+      const inboxAfterSteer = (await (await fetch(`${url}/api/session/${sessionId}/inbox`)).json()) as {
+        data: unknown[];
+      };
+      expect(inboxAfterSteer.data).toHaveLength(0);
+
+      // Deleting the last queued item while deliverPending() is blocked suppresses the kept-in-inbox notice on Esc.
+      rmSync(`${gatePath}.before-tool`, { force: true });
+      rmSync(`${gatePath}.before-complete`, { force: true });
+      const delOffset = stream.events.length;
+      const busyBeforeDelete = await fetch(`${url}/api/session/${sessionId}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'turn 4 before mid-form delete' }),
+      });
+      expect(busyBeforeDelete.status).toBe(200);
+      writeFileSync(`${gatePath}.before-tool`, '');
+      await stream.until((evts) => evts.slice(delOffset).some((e) => e.type === 'session.tool.input.started'));
+      await setAgent(url, sessionId, 'default');
+      await setModel(url, sessionId, 'bare-2');
+      await stream.until((evts) => evts.slice(delOffset).some((e) => e.type === 'form.created'));
+      const form4 = (
+        stream.events.slice(delOffset).find((e) => e.type === 'form.created')!.data as { form: { id: string } }
+      ).form;
+      expect(
+        (
+          await fetch(`${url}/api/session/${sessionId}/prompt`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: 'msg_deleted_mid_form', text: 'deleted while blocked', delivery: 'steer' }),
+          })
+        ).status,
+      ).toBe(200);
+      await stream.until(
+        (evts) =>
+          evts
+            .slice(delOffset)
+            .some((e) => e.type === 'session.inbox.enqueued' && e.data['inboxID'] === 'msg_deleted_mid_form'),
+      );
+      writeFileSync(`${gatePath}.before-complete`, '');
+      await stream.until((evts) => evts.slice(delOffset).some((e) => e.type === 'session.idle'));
+      expect(
+        (await fetch(`${url}/api/session/${sessionId}/inbox/msg_deleted_mid_form`, { method: 'DELETE' })).status,
+      ).toBe(204);
+      const escAfterDelOffset = stream.events.length;
+      expect((await fetch(`${url}/api/session/${sessionId}/form/${form4.id}`, { method: 'DELETE' })).status).toBe(
+        204,
+      );
+      await stream.until((evts) => evts.slice(escAfterDelOffset).some((e) => e.type === 'form.cancelled'));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(
+        stream.events
+          .slice(escAfterDelOffset)
+          .some(
+            (e) =>
+              e.type === 'session.synthetic' &&
+              String((e.data as { description?: string }).description ?? '').includes(
+                'queued prompt kept in inbox',
+              ),
+          ),
+      ).toBe(false);
     } finally {
       writeFileSync(`${gatePath}.before-tool`, '');
       writeFileSync(`${gatePath}.before-complete`, '');
@@ -3048,10 +3260,17 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       await stream.until((evts) => evts.some((e) => e.type === 'permission.asked'));
       const perm1 = stream.events.find((e) => e.type === 'permission.asked')!.data as { id: string };
 
-      // Switch to auto mid-turn -> agent rejects, so UI/session.agent stays honest ('default') until turn end.
+      // Switch to auto mid-turn -> agent rejects, so UI/session.agent snaps back to 'default' via
+      // reconciling session.agent.selected events until turn end.
       await setAgent(url, sessionId, 'auto');
       await stream.until((evts) => evts.some((e) => e.type === 'session.synthetic'));
-      expect(stream.events.some((e) => e.type === 'session.agent.selected')).toBe(false);
+      const midSelected = stream.events
+        .filter((e) => e.type === 'session.agent.selected')
+        .map((e) => e.data as { agent: string; previous?: string });
+      expect(midSelected).toEqual([
+        { sessionID: sessionId, agent: 'auto', previous: 'default' },
+        { sessionID: sessionId, agent: 'default', previous: 'auto' },
+      ]);
 
       const midSession = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
         data: { agent?: string };
@@ -3071,6 +3290,7 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
 
       await stream.until((evts) => evts.filter((e) => e.type === 'permission.asked').length >= 2);
       const perm2 = stream.events.filter((e) => e.type === 'permission.asked')[1]!.data as { id: string };
+      const afterStep2Offset = stream.events.length;
       expect(
         (
           await fetch(`${url}/api/session/${sessionId}/permission/${perm2.id}/reply`, {
@@ -3084,8 +3304,8 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       // Turn 1 settles with EMPTY inbox -> pendingMode must flush automatically right after turn end!
       await stream.until(
         (evts) =>
-          evts.some((e) => e.type === 'session.idle') &&
-          evts.some((e) => e.type === 'session.agent.selected'),
+          evts.slice(afterStep2Offset).some((e) => e.type === 'session.idle') &&
+          evts.slice(afterStep2Offset).some((e) => e.type === 'session.agent.selected'),
       );
 
       const afterTurn1Session = (await (await fetch(`${url}/api/session/${sessionId}`)).json()) as {
@@ -3170,7 +3390,13 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
 
       // Now answer 'switch' after Turn 1 went idle -> must apply both bare-2 and pending auto immediately.
       expect(stream.events.slice(switchOffset).some((e) => e.type === 'session.synthetic')).toBe(true);
-      expect(stream.events.slice(switchOffset).some((e) => e.type === 'session.agent.selected')).toBe(false);
+      expect(
+        stream.events
+          .slice(switchOffset)
+          .filter((e) => e.type === 'session.agent.selected')
+          .map((e) => (e.data as { agent: string }).agent),
+      ).toEqual(['auto', 'default']);
+      const replyOffset = stream.events.length;
       expect(
         (
           await fetch(`${url}/api/session/${sessionId}/form/${form.id}/reply`, {
@@ -3182,8 +3408,8 @@ describe('in-session mode + model switch confirmation (FormPrompt)', () => {
       ).toBe(204);
       await stream.until(
         (evts) =>
-          evts.slice(switchOffset).some((e) => e.type === 'form.replied') &&
-          evts.slice(switchOffset).some((e) => e.type === 'session.agent.selected'),
+          evts.slice(replyOffset).some((e) => e.type === 'form.replied') &&
+          evts.slice(replyOffset).some((e) => e.type === 'session.agent.selected'),
       );
       expect(logs.slice(logStart).some((l) => l.includes('set mode=auto'))).toBe(true);
       expect(logs.slice(logStart).some((l) => l.includes('set_config_option model=bare-2'))).toBe(true);

@@ -200,6 +200,9 @@ elif [ "$MODE" = "mode-confirm" ]; then
 elif [ "$MODE" = "mid-turn-mode" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_MID_TURN_CONFIG=mode-only-allow FAKE_ACP_PERMISSION_BY_MODE=1 FAKE_ACP_PERMISSION_STEPS=2 FAKE_ACP_GATE=/tmp/oac-mid-turn-gate-$$ FAKE_ACP_GATE_TIMEOUT_MS=20000 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=MID_TURN_MODE_OK}"
   REPLY_TEXT="${REPLY_TEXT:-MID_TURN_MODE_OK}"
+elif [ "$MODE" = "mid-turn-mode-reject" ]; then
+  FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_MID_TURN_CONFIG=reject FAKE_ACP_PERMISSION_BY_MODE=1 FAKE_ACP_PERMISSION_STEPS=2 FAKE_ACP_GATE=/tmp/oac-mid-turn-reject-gate-$$ FAKE_ACP_GATE_TIMEOUT_MS=20000 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=MID_TURN_REJECT_OK}"
+  REPLY_TEXT="${REPLY_TEXT:-MID_TURN_REJECT_OK}"
 elif [ "$MODE" = "variant" ]; then
   FAKE_ENV="${FAKE_ENV:-FAKE_ACP_MODELS=bare FAKE_ACP_MODES=1 FAKE_ACP_CAPS_LOAD_SESSION=1 FAKE_ACP_ECHO_CONFIG_UPDATE=1 FAKE_ACP_COMBO_IN_REPLY=1 FAKE_ACP_REPLY=VARIANT_OK}"
   REPLY_TEXT="${REPLY_TEXT:-VARIANT_OK}"
@@ -515,7 +518,7 @@ save_pane() {
 cleanup() {
   tmux kill-session -t "$CLIENT" 2>/dev/null || true
   tmux kill-session -t "$BRIDGE" 2>/dev/null || true
-  rm -f "/tmp/oac-queue-release-$$" "/tmp/oac-mid-turn-gate-$$"*
+  rm -f "/tmp/oac-queue-release-$$" "/tmp/oac-mid-turn-gate-$$"* "/tmp/oac-mid-turn-reject-gate-$$"*
   # ★ NOT `tmux kill-server`. The two `kill-session` lines above already clean up everything this
   # run created, and `kill-server` takes down EVERY session on the machine — the operator's own
   # work, and the tmux server the next script in the gate was about to use. That last part is
@@ -2731,7 +2734,8 @@ fi
 # `MODE=mid-turn-mode` — Shift+Tab mid-turn applies Auto live and suppresses
 # subsequent permission prompts in the same turn.
 # ---------------------------------------------------------------------------
-if [ "$MODE" = "mid-turn-mode" ]; then
+# Shared setup/helpers for `MODE=mid-turn-mode` and `MODE=mid-turn-mode-reject`.
+start_mid_turn_mode_session() {  # $1 = optional pane save name after step 1 permission dialog
   tmux new-session -d -s "$CLIENT" -x 120 -y 36 "cd $WORK && OPENCODE_DISABLE_AUTOUPDATE=1 $OC --server $URL"
   wait_for_pane 'Ask anything' 'the composer' 180 || fail "the TUI never became ready for input"
   wait_for_pane 'Bare (One|Two)' 'the initial model footer' 30 || fail "the composer never showed a Bare model"
@@ -2743,16 +2747,31 @@ if [ "$MODE" = "mid-turn-mode" ]; then
   send_prompt "run two risky steps"
   wait_for_pane 'Permission required' 'step 1 permission dialog' 45 \
     || fail "step 1 permission dialog never appeared"
-  save_pane mid-turn-mode-perm1 "$(tmux capture-pane -p -t "$CLIENT")"
+  if [ -n "${1:-}" ]; then
+    save_pane "$1" "$(tmux capture-pane -p -t "$CLIENT")"
+  fi
 
-  # Approve step 1 (Allow once), then Shift+Tab to Auto while step 2 is held by FAKE_ACP_GATE.
   tmux send-keys -t "$CLIENT" Enter
   wait_for_pane_absent 'Permission required' 15 \
     && ok "step 1 permission dialog closed" \
     || fail "step 1 permission dialog did not close"
 
   pick_bare_mode '\bauto\b' || fail "never Shift+Tabbed to Auto mid-turn"
-  # In opencode v2.4.4, Shift+Tab inside a session cycles the local composer footer without
+}
+
+assert_no_unexpected_status() {  # $1 = pane text, $2 = failure message
+  if printf '%s' "$1" | grep -q 'UnexpectedStatus'; then
+    fail "$2"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# `MODE=mid-turn-mode` — Shift+Tab mid-turn applies Auto live and suppresses
+# subsequent permission prompts in the same turn.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "mid-turn-mode" ]; then
+  start_mid_turn_mode_session mid-turn-mode-perm1
+  # In opencode v2.4.4+, Shift+Tab inside a session cycles the local composer footer without
   # sending POST /agent until <ENTER> on the empty composer commits it (same as MODE=mode-confirm).
   commit_composer_switch 'set mode=auto' 'live mid-turn set mode=auto' || true
   save_pane mid-turn-mode-after-btab "$(tmux capture-pane -p -t "$CLIENT")"
@@ -2776,9 +2795,72 @@ if [ "$MODE" = "mid-turn-mode" ]; then
 
   PANE_DONE="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane mid-turn-mode-done "$PANE_DONE"
-  if printf '%s' "$PANE_DONE" | grep -q 'UnexpectedStatus'; then
-    fail "UnexpectedStatus appeared during mid-turn mode switch"
-  fi
+  assert_no_unexpected_status "$PANE_DONE" "UnexpectedStatus appeared during mid-turn mode switch"
+  exit "$FAILED"
+fi
+
+# ---------------------------------------------------------------------------
+# `MODE=mid-turn-mode-reject` — Shift+Tab mid-turn on a rejecting agent snaps
+# the TUI footer back to Default until turn end, then flushes Auto on idle.
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "mid-turn-mode-reject" ]; then
+  wait_for_footer_mode() {  # $1 = mode label regex (e.g. 'Default' | 'Auto'), $2 = description, $3 = seconds
+    local deadline=$(( $(date +%s) + ${3:-15} ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      if tmux capture-pane -p -t "$CLIENT" 2>/dev/null | grep -E 'Bare (One|Two)' | tail -1 | grep -qE "$1"; then
+        return 0
+      fi
+      dismiss_announcements >/dev/null 2>&1 || true
+      # (1) POLL INTERVAL: poll TUI footer until mode label reconciles or deadline expires.
+      sleep 0.25
+    done
+    echo "  ! timed out waiting for footer mode $2" >&2
+    echo "  ! screen at timeout ($(tmux display-message -p -t "$CLIENT" '#{session_name}:#{window_index}.#{pane_index} #{pane_width}x#{pane_height} dead=#{pane_dead}' 2>&1)):" >&2
+    tmux capture-pane -p -t "$CLIENT" 2>&1 | sed 's/^/  │ /' >&2
+    return 1
+  }
+
+  start_mid_turn_mode_session
+  commit_composer_switch 'agent rejected mid-turn mode' 'mid-turn mode rejection' || true
+  wait_for_pane 'Mode switch to auto queued until current turn finishes' 'mid-turn rejection notice' 15 \
+    && ok "TUI rendered mid-turn mode queued notice" \
+    || fail "TUI never rendered mid-turn mode queued notice"
+  wait_for_footer_mode 'Default' 'Default after mid-turn rejection' 15 \
+    && ok "TUI footer snapped back to Default after mid-turn rejection" \
+    || fail "TUI footer did not snap back to Default after mid-turn rejection"
+  save_pane mid-turn-mode-reject-snapped "$(tmux capture-pane -p -t "$CLIENT")"
+
+  : > "/tmp/oac-mid-turn-reject-gate-$$.before-step-2"
+  : > "/tmp/oac-mid-turn-reject-gate-$$.before-complete"
+  wait_for_pane 'Permission required' 'step 2 permission dialog in Default mode' 30 \
+    && ok "step 2 still prompted for permission in Default mode" \
+    || fail "step 2 did not prompt for permission in Default mode"
+  tmux send-keys -t "$CLIENT" Enter
+  wait_for_pane_absent 'Permission required' 15 || fail "step 2 permission dialog did not close"
+
+  wait_for_pane 'MID_TURN_REJECT_OK \[mode=default model=bare-1' 'Turn 1 reply in Default mode' 30 \
+    && ok "Turn 1 completed in [mode=default model=bare-1]" \
+    || fail "Turn 1 did not finish in [mode=default model=bare-1]"
+  wait_for_log 'set mode=auto' 'post-turn pendingMode flush to auto' 15 \
+    && ok "pendingMode flushed to auto after Turn 1 settled" \
+    || fail "pendingMode did not flush to auto after Turn 1 settled"
+  wait_for_footer_mode 'Auto' 'Auto after turn end flush' 15 \
+    && ok "TUI footer updated to Auto after Turn 1 settled" \
+    || fail "TUI footer did not update to Auto after Turn 1 settled"
+
+  send_prompt "turn 2 auto"
+  wait_for_pane 'MID_TURN_REJECT_OK \[mode=auto model=bare-1' 'Turn 2 reply in Auto mode' 30 \
+    && ok "Turn 2 completed in [mode=auto model=bare-1]" \
+    || fail "Turn 2 did not finish in [mode=auto model=bare-1]"
+
+  PERM_REPLIES="$(grep -cE '^\[http\] POST .*/permission/[^ ]*/reply' "$LOG" 2>/dev/null)"; PERM_REPLIES="${PERM_REPLIES:-0}"
+  [ "$PERM_REPLIES" = "2" ] \
+    && ok "Turn 1 prompted twice and Turn 2 skipped permissions (replies=$PERM_REPLIES)" \
+    || fail "expected 2 permission replies total, got $PERM_REPLIES"
+
+  PANE_DONE="$(tmux capture-pane -p -t "$CLIENT")"
+  save_pane mid-turn-mode-reject-done "$PANE_DONE"
+  assert_no_unexpected_status "$PANE_DONE" "UnexpectedStatus appeared during mid-turn mode rejection flow"
   exit "$FAILED"
 fi
 
