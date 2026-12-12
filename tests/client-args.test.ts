@@ -804,12 +804,10 @@ describe('the help output', () => {
     expect(again.webPassword).not.toBe(args.webPassword);
   });
 
-  it('still reads --web-proxy for the tests that must inject a helper', () => {
-    // Kept as an INTERNAL parameter on purpose: `scripts/e2e-web.mjs` points it at a v1 helper to
-    // prove the version gate refuses one, and there is no other way to inject that. Hidden from
-    // the help (asserted above), so it is not something a user is offered.
-    const args = parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']);
-    expect(args.webProxy).toBe('http://127.0.0.1:4096');
+  it('refuses --web-proxy: serve starts its own helper now', () => {
+    expect(() =>
+      parseArgs(['serve', '--web-proxy', 'http://127.0.0.1:4096', '/tmp', '--', 'qwen', '--acp']),
+    ).toThrow(/no longer a CLI flag/);
   });
 
   it('does not switch the page on for a TUI launch', () => {
@@ -899,17 +897,18 @@ describe('the help output', () => {
     expect([...gaps]).toHaveLength(1);
   });
 
-  it('refuses the two opencode CLI tools instead of pretending to run them', () => {
-    // `--completions`/`--wizard` are opencode's ARGUMENT-PARSER tools, not TUI flags. With
-    // no `-- <agent>` they used to fall through to "print help and exit 0" — success that
-    // did nothing.
-    expect(() => parseArgs(['--completions', 'bash'])).toThrow(/opencode's own CLI tool/);
+  it('owns --completions, and still refuses opencode\'s --wizard', () => {
+    // `--completions` is OUR static generator now; it needs no agent and mirrors opencode's
+    // shell names. `--wizard` is still opencode's command builder, not a TUI flag.
+    expect(parseArgs(['--completions', 'bash']).completionShell).toBe('bash');
+    expect(parseArgs(['--completions=zsh']).completionShell).toBe('zsh');
+    expect(parseArgs(['--completions', 'sh']).completionShell).toBe('sh');
+    expect(() => parseArgs(['--completions'])).toThrow(/needs a shell/);
+    expect(() => parseArgs(['--completions', 'nope'])).toThrow(/needs a shell/);
     expect(() => parseArgs(['--wizard'])).toThrow(/opencode's own CLI tool/);
-    expect(() => parseArgs(['--completions', 'bash'])).toThrow(/opencode --completions/);
-    // And they are not advertised as TUI flags.
     const text = help();
+    expect(text).toContain('--completions <shell>');
     expect(text).not.toMatch(/^ {2}--wizard/m);
-    expect(text).not.toMatch(/^ {2}--completions/m);
   });
 
   it('states its own version instead of deferring to opencode', () => {

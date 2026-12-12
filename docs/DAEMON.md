@@ -125,9 +125,9 @@ the page from it. One helper serves every daemon, because what it serves — a c
 nothing to do with which agent is driving the session.
 
 ★ **The user used to start that `opencode serve` themselves** (`--web-proxy` + `--web-password`).
-Both flags are internal now: the service uses them to tell each bridge where the page comes from,
-and `scripts/e2e-web.mjs` uses them to inject a v1 helper and prove the version gate refuses it.
-**They no longer appear in the help**, and no user needs them.
+`--web-proxy` is now removed from the CLI entirely: `serve`/`--standalone` start their own helper, and
+a service bridge asks the service. The internal `BridgeServer.webProxy` option remains for unit
+fixtures. `--web-password` is still accepted as an internal/advanced parameter but is not in help.
 
 The marker for "a supervisor started this" is `--cors oc-acp-client-helper://<supervisor-pid>`,
 which appears on the helper's command line. `serve` rejects unknown flags, so a purpose-made one was

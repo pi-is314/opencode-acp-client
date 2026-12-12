@@ -58,9 +58,9 @@ page. They were the only flags in the help that opencode does not have.
 
 `serve` serves the page by default now: the service starts an `opencode serve` for the bytes (a
 standalone `serve` starts its own), picks the port itself, generates the password per run and records
-it as `service.json`'s `password`. **Both flags are gone from the help**, kept only as internal
-parameters — the service uses them to tell each bridge where the page comes from, and
-`scripts/e2e-web.mjs` uses them to inject a v1 helper and prove the version gate refuses it.
+it as `service.json`'s `password`. **`--web-proxy` is removed from the CLI**; only the internal
+`BridgeServer.webProxy` fixture option remains. `--web-password` is still accepted as an internal
+parameter, but neither appears in help.
 
 **The result: the help no longer contains a single flag that opencode does not have.**
 
@@ -102,7 +102,8 @@ which is a different product answering a question nobody asked.
 | `serve --stdio` | ❌ refused | not implemented | speaks the API over stdio; this bridge **is** the HTTP surface the TUI talks to, and a second transport is not implemented |
 | `pair --url <base>` | ✅ | added | builds the links against an address you reach (a proxy, your own tunnel) |
 | `pair --remote` / `service set remote` | ✅ | added | same provider SDK as upstream (`@opentunnel/client` + its `effect@4` peer): the service dials OUT and the provider forwards `127.0.0.1:<agent port>`. Differences: one tunnel carries a route PER AGENT (this service hosts several bridges), each derived as `sha256(salt + agent)` from a salt in `service-config.json`, so an address survives a restart; `service status` prints the address under its agent, and `pair --remote` prints the tokenised link. ★ The public address is a bearer credential: the tunnel terminates in our own process, so a tunneled request arrives as loopback and does not meet the password rule — treat the URL like a password. `--yes` / `-y` stay refused (they answer a prompt this CLI does not have). |
-| `--wizard`, `--completions` | ❌ refused | not implemented | opencode's own CLI tooling, not the TUI's |
+| `--completions <bash|zsh|fish|powershell|sh|pwsh>` | ✅ | aligned | same shell names and static-script shape; the command data is this product's (opencode's script would advertise commands we refuse) |
+| `--wizard` | ❌ refused | not implemented | opencode's command builder, not the TUI's |
 
 ### Layout
 

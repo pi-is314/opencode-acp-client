@@ -20,6 +20,21 @@ know what changed.
 - **VCS is proxied to the helper.** `/api/vcs*` (status/diff/branch/base/init) now
   comes from the sandbox helper; `src/vcs.ts` and its tests are gone. TUI has no git panel, so this
   is a desktop/web-only change.
+- **Helper state is keyed by owner.** A service helper now lives in
+  `<state>/opencode/service/{state,data,cache}` and a standalone `serve`/`--standalone` helper in
+  `<state>/opencode/standalone-<pid>/{state,data,cache}`. They no longer share `opencode.db`, auth,
+  locks or caches with each other (config remains shared unless the sandbox config root is set).
+- **`--web-proxy` is removed from the CLI.** `serve`/`--standalone` start their own helper, and a
+  service bridge asks the service; the internal `BridgeServer.webProxy` option stays for unit
+  fixtures. `scripts/e2e-web.mjs` now exercises the normal automatic-helper path instead of injecting
+  an external server (16 checks, still covering page/API/auth/fs). `--web-password` remains an
+  internal/advanced parameter.
+- **`--completions <bash|zsh|fish|powershell|sh|pwsh>` is implemented.** It prints a static script
+  for this CLI's own command surface (service actions/settings, session list, pair, serve, upgrade,
+  and the `--completions` values), registers both `oc-acp-client` and `opencode-acp-client`, and
+  exits without an agent. The shell names mirror opencode; the command data is ours because
+  opencode's generated script advertises commands this product refuses. `--wizard` remains
+  opencode's own tool and is still refused.
 - **A restarted service no longer tells the selected tab it cannot restore.** The agent pool was
   visible before `initialize()` resolved, so a second tab reconnecting at the same time saw the
   default `loadSession: false` and printed “Cannot restore: this agent does not support reopening

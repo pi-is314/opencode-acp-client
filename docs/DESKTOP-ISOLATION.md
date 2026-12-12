@@ -34,7 +34,7 @@ oc-acp-client service (the sandbox supervisor)
 
 web-UI helper (an `opencode serve` owned by that service)
   config                    <root>/config          (same as the sandbox desktop)
-  state/data/cache          <root>/acp/opencode/{state,data,cache}
+  state/data/cache          <root>/acp/opencode/service/{state,data,cache}
 
 ACP agent (spawned by the service)
   inherits the service environment; NOT redirected into <root>

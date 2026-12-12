@@ -52,9 +52,8 @@ opencode 的后台 server **本身就是那个 agent** —— 会话在一个 SQ
 的参数。我们曾经有——因为桥不是那个 server，页面要借。两个 flag 摆在 help 里，是唯一"多出来"的参数。
 
 现在 `serve` 默认发页面：service 起一个 `opencode serve` 取字节（单跑 `serve` 时自己起一个），端口自己
-挑，密码每次生成并记进 `service.json` 的 `password`。**两个 flag 从 help 里删掉了**，只作为内部参数
-保留（service 用它给每个 bridge 传地址；`scripts/e2e-web.mjs` 用它注入一个 v1 helper，验证版本门控会
-拒绝它）。
+挑，密码每次生成并记进 `service.json` 的 `password`。**`--web-proxy` 已从 CLI 移除**，只剩内部的
+`BridgeServer.webProxy` 测试选项；`--web-password` 仍作为内部参数接受，但都不在 help。
 
 **结果：我们的 help 里现在没有任何原版不存在的参数。**
 
@@ -95,7 +94,8 @@ opencode v2.4.1 的命令面是用每个子命令的 `--help` 逐个枚举出来
 | `serve --stdio` | ❌ 拒绝 | 不实现 | 它把 API 走在 stdio 上；而这个桥**就是** TUI 说的那个 HTTP 接口面，第二种传输没有实现 |
 | `pair --url <base>` | ✅ | 已加 | 用你**够得到**的地址生成链接（一个代理、你自己跑的隧道） |
 | `pair --remote`、`--yes` / `-y` | ❌ 拒绝 | 不实现 | 它们通过隧道服务把 server 暴露出去，这个项目没有 |
-| `--wizard`、`--completions` | ❌ 拒绝 | 不实现 | 那是 opencode 自己的 CLI 工具，不是 TUI 的 |
+| `--completions <bash|zsh|fish|powershell|sh|pwsh>` | ✅ | 对齐 | shell 名称与静态脚本形态相同；命令数据用本产品的（opencode 的脚本会补全我们拒绝的命令） |
+| `--wizard` | ❌ 拒绝 | 不实现 | 那是 opencode 的命令构造器，不是 TUI 的 |
 
 ### 文件布局
 

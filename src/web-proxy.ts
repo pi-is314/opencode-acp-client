@@ -37,9 +37,8 @@ const PASS_THROUGH = [
  */
 export const HELPER_UNREACHABLE =
   'The bridge cannot reach the opencode server that serves the web UI.\n\n' +
-  'Start one and point `--web-proxy` at it, for example:\n' +
-  '  opencode serve --hostname 127.0.0.1 --port 4096\n' +
-  '  oc-acp-client --bridge-port 8765 --web-proxy http://127.0.0.1:4096 . -- <agent>\n';
+  'The bridge starts one automatically; check that opencode v2 is installed and that OPENCODE_BIN\n' +
+  'points at it, then retry.\n';
 
 export interface WebProxyOptions {
   /** Base URL of a running `opencode serve`, e.g. `http://127.0.0.1:4096`. */
@@ -66,10 +65,10 @@ export async function forwardStatic(
   try {
     target = new URL(url.pathname + url.search, options.base);
   } catch {
-    // A malformed `--web-proxy` is caught at startup; this is the belt-and-braces path so a bad
+    // A malformed helper base is caught at startup; this is the belt-and-braces path so a bad
     // value can never throw out of a request handler.
     response.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
-    response.end(`${HELPER_UNREACHABLE}\n(--web-proxy ${JSON.stringify(options.base)} is not a URL)\n`);
+    response.end(`${HELPER_UNREACHABLE}\n(the helper base ${JSON.stringify(options.base)} is not a URL)\n`);
     return 502;
   }
   const client = target.protocol === 'https:' ? https : http;

@@ -17,6 +17,18 @@
   managed worktree 提供，不再返回旧的空实现。
 - **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
   `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
+- **helper 状态按所有者分目录。** service helper 使用
+  `<state>/opencode/service/{state,data,cache}`；`serve`/`--standalone` helper 使用
+  `<state>/opencode/standalone-<pid>/{state,data,cache}`。两者不再共享 `opencode.db`、认证、锁或
+  缓存（config 仍共享，除非设置了 sandbox config root）。
+- **`--web-proxy` 从 CLI 移除。** `serve`/`--standalone` 自己启动 helper，service bridge 向 service
+  要；内部的 `BridgeServer.webProxy` 选项保留给单测注入。`scripts/e2e-web.mjs` 改为走正常的自动 helper
+  路径（16 项检查，仍覆盖页面/API/认证/fs）。`--web-password` 保留为内部/高级参数。
+- **实现 `--completions <bash|zsh|fish|powershell|sh|pwsh>`。** 打印本 CLI 自己的静态补全脚本
+  （service 动作/配置项、session list、pair、serve、upgrade 及 `--completions` 取值），同时注册
+  `oc-acp-client` 和 `opencode-acp-client`，无需 agent 即可退出。shell 名称与 opencode 对齐；
+  命令数据是本产品的，因为 opencode 的脚本会补全我们拒绝的命令。`--wizard` 仍按 opencode 自己的
+  工具拒绝。
 - **service 重启后，选中的 tab 不再被误报无法恢复。** agent 池在 `initialize()` 完成前就可见，
   两个 tab 同时重连时，第二个 tab 读到默认的 `loadSession: false`，显示“Cannot restore: this agent
   does not support reopening an existing session”，而第一个 tab 几毫秒后加载了同一个会话。现在 tab
