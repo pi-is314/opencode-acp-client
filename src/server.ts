@@ -1947,6 +1947,20 @@ export class BridgeServer {
       );
       return;
     }
+    if (path === '/api/worktree') {
+      if (method === 'GET') {
+        // The bridge has no managed worktrees. The helper's `/api/worktree` is keyed by the
+        // HELPER's project ID, while this client asks with OUR project ID (`proj_…` derived from
+        // the canonical directory), so forwarding it always 404'd in the project-detail page.
+        // Answer the honest empty list instead; `/api/worktree/refresh` is a no-op 204.
+        json([]);
+      } else noContent();
+      return;
+    }
+    if (path === '/api/worktree/refresh') {
+      noContent();
+      return;
+    }
     if (path === '/api/experimental/migration/v1') {
       json({ status: 'completed' });
       return;
@@ -2142,7 +2156,6 @@ export class BridgeServer {
     // unit tests caught immediately.
     return (
       /^\/api\/vcs(?:\/.*)?$/.test(path) ||
-      /^\/api\/worktree(?:\/.*)?$/.test(path) ||
       /^\/api\/fs\/(?:read\/|list$|find$)/.test(path) ||
       /^\/api\/experimental\/fs\/(write|watch)$/.test(path) ||
       /^\/api\/(?:pty|experimental\/persistent-pty)(?:\/[^/]+(?:\/(?:connect|connect-token|snapshot))?|\/(?:handoff|shutdown))?$/.test(

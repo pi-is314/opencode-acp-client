@@ -60,10 +60,6 @@ async function helper(): Promise<string> {
       }, 30);
       return;
     }
-    if (url.pathname === '/api/worktree' && req.method === 'GET') {
-      reply({ data: [{ directory: '/work/wt' }], seen: req.url });
-      return;
-    }
     if (url.pathname === '/api/vcs/status') {
       reply({ location: { directory: '/work' }, data: [{ file: 'a.ts', status: 'modified' }], seen: req.url });
       return;
@@ -138,13 +134,13 @@ describe('local-machine routes proxy to the helper', () => {
     expect(((await found.json()) as { seen: string }).seen).toContain('query=a');
   });
 
-  it('proxies worktree to the helper', async () => {
+  it('answers worktree as an empty list even when a helper is configured', async () => {
     const base = await bridge(await helper());
-    const response = await fetch(`${base}/api/worktree?location%5Bdirectory%5D=%2Fwork`);
+    const response = await fetch(`${base}/api/worktree?projectID=proj_test`);
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { data: unknown[]; seen: string };
-    expect(body.data).toHaveLength(1);
-    expect(body.seen).toContain('location%5Bdirectory%5D=%2Fwork');
+    expect(await response.json()).toEqual([]);
+    const refresh = await fetch(`${base}/api/worktree/refresh?projectID=proj_test`, { method: 'POST' });
+    expect(refresh.status).toBe(204);
   });
 
   it('proxies vcs to the helper', async () => {

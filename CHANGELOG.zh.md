@@ -13,8 +13,8 @@
 - **`service stop` 不再把 Linux 僵尸进程当成活着的服务。** 在 PID 1 不回收孤儿的容器上
   （在 5090 机器上实测），服务其实已死、注册也已删除，但 `kill(pid, 0)` 仍回答“存在”；
   `isAlive` 现在读 `/proc` 的进程状态，把 `Z` 当作已退出。
-- **Worktree 路由代理到 helper。** `/api/worktree` 与 `/api/worktree/refresh` 由 helper 的真实
-  managed worktree 提供，不再返回旧的空实现。
+- **Worktree 保持 native 空实现。** `/api/worktree` 返回 `[]`，refresh 返回 204，不再代理：helper
+  的该路由用它自己的 project ID，而客户端传的是我们的 project ID，转发必然 404。
 - **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
   `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
 - **“添加项目”会记住没有会话的目录。** web UI 先通过 `GET /api/location` 注册目录，再刷新

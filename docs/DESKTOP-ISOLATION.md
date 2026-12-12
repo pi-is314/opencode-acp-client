@@ -88,7 +88,6 @@ Only routes that are machine-local and that the bridge does not implement itself
 | Route | Methods | Notes |
 |---|---|---|
 | `/api/vcs*` | GET/POST | git data/actions from the reference helper |
-| `/api/worktree`, `/api/worktree/refresh` | GET/POST/DELETE | managed worktrees from the helper |
 | `/api/fs/read/*`, `/api/fs/list`, `/api/fs/find` | GET | the reference opencode implementation (relative `path` resolved against the location). Helper-only: no native fallback; 503 with a reason if it is unavailable |
 | `/api/experimental/fs/write` | POST | raw body forwarded byte for byte |
 | `/api/experimental/fs/watch` | POST/DELETE | SSE streamed |

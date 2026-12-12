@@ -83,7 +83,6 @@ sandbox 里的修改也不影响 TUI 或原版 desktop。
 | 路由 | 方法 | 说明 |
 |---|---|---|
 | `/api/vcs*` | GET/POST | helper 的参考 git 实现 |
-| `/api/worktree`、`/api/worktree/refresh` | GET/POST/DELETE | helper 管理的 worktree |
 | `/api/fs/read/*`、`/api/fs/list`、`/api/fs/find` | GET | 使用 opencode 的参考实现（相对 `path` 按 location 解析）；仅 helper，没有 native 回退；不可用时 503 并说明原因 |
 | `/api/experimental/fs/write` | POST | 原始 body 逐字节转发 |
 | `/api/experimental/fs/watch` | POST/DELETE | SSE 流式 |
