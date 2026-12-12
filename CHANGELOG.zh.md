@@ -17,6 +17,10 @@
   managed worktree 提供，不再返回旧的空实现。
 - **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
   `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
+- **“添加项目”会记住没有会话的目录。** web UI 先通过 `GET /api/location` 注册目录，再刷新
+  `/api/project`；后者之前只认识 session/map 里的目录，所以新打开的空项目不会出现在侧栏。现在
+  `/api/location` 解析到的目录会按 agent 存到 session map 旁的 `projects/`，并在 `/api/project`
+  中返回，重启后仍然存在。
 - **helper 状态按所有者分目录。** service helper 使用
   `<state>/opencode/service/{state,data,cache}`；`serve`/`--standalone` helper 使用
   `<state>/opencode/standalone-<pid>/{state,data,cache}`。两者不再共享 `opencode.db`、认证、锁或

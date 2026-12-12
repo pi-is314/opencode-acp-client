@@ -20,6 +20,11 @@ know what changed.
 - **VCS is proxied to the helper.** `/api/vcs*` (status/diff/branch/base/init) now
   comes from the sandbox helper; `src/vcs.ts` and its tests are gone. TUI has no git panel, so this
   is a desktop/web-only change.
+- **“Add project” remembers a directory with no session.** The web UI registers a directory through
+  `GET /api/location` and then refreshes `/api/project`; the latter only knew directories from
+  sessions/map rows, so a newly opened empty project never appeared in the sidebar. Directories
+  resolved by `/api/location` are now stored per agent under the session map's `projects/` directory
+  and included (and persisted across restarts) in `/api/project`.
 - **Helper state is keyed by owner.** A service helper now lives in
   `<state>/opencode/service/{state,data,cache}` and a standalone `serve`/`--standalone` helper in
   `<state>/opencode/standalone-<pid>/{state,data,cache}`. They no longer share `opencode.db`, auth,
