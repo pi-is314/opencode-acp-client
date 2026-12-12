@@ -17,6 +17,10 @@
   managed worktree 提供，不再返回旧的空实现。
 - **VCS 代理到 helper。** `/api/vcs*`（status/diff/branch/base/init）由 sandbox helper 提供，
   `src/vcs.ts` 及其测试删除；TUI 没有 git 面板，所以只影响 desktop/web。
+- **service 重启后，选中的 tab 不再被误报无法恢复。** agent 池在 `initialize()` 完成前就可见，
+  两个 tab 同时重连时，第二个 tab 读到默认的 `loadSession: false`，显示“Cannot restore: this agent
+  does not support reopening an existing session”，而第一个 tab 几毫秒后加载了同一个会话。现在 tab
+  会先等待池中 client 初始化完成再判断。回归测试：`tests/pooled-agent-init.test.ts`。
 - **本地 helper 只启动一次，响应只解码一次。** 并发的首次 fs/list 共享同一个 helper 启动；
   `serve`/`--standalone` 在启动时预热自己的 helper，不再借用后台 service 的 helper；代理在
   Node 解码后丢弃上游 `content-encoding`。这修复了 TUI `/cd` 目录补全的

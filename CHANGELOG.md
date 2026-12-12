@@ -20,6 +20,12 @@ know what changed.
 - **VCS is proxied to the helper.** `/api/vcs*` (status/diff/branch/base/init) now
   comes from the sandbox helper; `src/vcs.ts` and its tests are gone. TUI has no git panel, so this
   is a desktop/web-only change.
+- **A restarted service no longer tells the selected tab it cannot restore.** The agent pool was
+  visible before `initialize()` resolved, so a second tab reconnecting at the same time saw the
+  default `loadSession: false` and printed “Cannot restore: this agent does not support reopening
+  an existing session”, while the first tab loaded the same session milliseconds later. Tabs now
+  wait for the pooled client's initialization before deciding. Regression test:
+  `tests/pooled-agent-init.test.ts`.
 - **The local helper starts once and its responses are decoded once.** Concurrent first fs/list
   requests share one helper start; a foreground `serve`/`--standalone` warms it at startup and
   never borrows a background service's helper; the proxy drops the upstream `content-encoding`
