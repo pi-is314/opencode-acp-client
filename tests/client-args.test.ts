@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { parseArgs, parseServiceConfigInvocation, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
+import { parseArgs, parseServiceConfigInvocation, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, prepareTuiEnv, writeTuiServiceRegistration, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
 
 function parsed(extra: string[]): ReturnType<typeof parseArgs> {
   return parseArgs([...extra, '--', 'some-agent', '--flag']);
@@ -447,6 +447,87 @@ describe('TUI state isolation from a native opencode install', () => {
     const isolated = withEnv({ OPENCODE_ACP_CLIENT_ISOLATED_CONFIG: '1' }, () => isolatedTuiRoots());
     expect(isolated!['OPENCODE_CONFIG_DIR']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]config-root$/);
     expect(withEnv({ OPENCODE_ACP_CLIENT_SHARED_STATE: '1' }, () => isolatedTuiRoots())).toBeUndefined();
+  });
+
+  it('writes opencode service.json in the isolated state root so v2.6+ keeps using tabs.json across port changes', () => {
+    const stateHome = mkdtempSync(join(tmpdir(), 'oac-tui-svc-'));
+    try {
+      const file = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:36969/', {});
+      expect(file).toBe(join(stateHome, 'opencode', 'service.json'));
+      const first = JSON.parse(readFileSync(file, 'utf8')) as { url: string; pid: number };
+      expect(first.url).toBe('http://127.0.0.1:36969');
+      expect(Number.isInteger(first.pid) && first.pid > 0).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+
+      // A bridge restart on a new port updates the registration in place.
+      writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', {});
+      const second = JSON.parse(readFileSync(file, 'utf8')) as { url: string; pid: number };
+      expect(second.url).toBe('http://127.0.0.1:41234');
+
+      // Custom OPENCODE_TUI_CHANNEL (including "") matches opencode's ServiceConfig.filename.
+      const custom = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', {
+        OPENCODE_TUI_CHANNEL: 'preview/a',
+      });
+      expect(custom).toBe(join(stateHome, 'opencode', 'service-preview-a.json'));
+      expect((JSON.parse(readFileSync(custom, 'utf8')) as { url: string }).url).toBe('http://127.0.0.1:41234');
+
+      const blank = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', {
+        OPENCODE_TUI_CHANNEL: '',
+      });
+      expect(blank).toBe(join(stateHome, 'opencode', 'service-.json'));
+    } finally {
+      rmSync(stateHome, { recursive: true, force: true });
+    }
+  });
+
+  it('prepareTuiEnv writes service.json for agent launches only, never for shared state or --server', () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'oac-tui-env-'));
+    const sharedXdg = mkdtempSync(join(tmpdir(), 'oac-shared-xdg-'));
+    try {
+      const agentArgs = parseArgs(['--', 'agy', 'acp']);
+      const env = prepareTuiEnv(agentArgs, 'opencode', 'http://127.0.0.1:36969', {
+        ...process.env,
+        OPENCODE_ACP_CLIENT_STATE: stateDir,
+        XDG_STATE_HOME: sharedXdg,
+      });
+      expect(env).toBeDefined();
+      const isolatedReg = join(env!['XDG_STATE_HOME']!, 'opencode', 'service.json');
+      expect((JSON.parse(readFileSync(isolatedReg, 'utf8')) as { url: string }).url).toBe('http://127.0.0.1:36969');
+
+      // Explicit --server has no agentCommand (or even with a backfilled one): keep opencode's per-server scoping intact.
+      const serverArgs = parseArgs(['--server', 'http://127.0.0.1:5000']);
+      const serverEnv = prepareTuiEnv(serverArgs, 'opencode', 'http://127.0.0.1:5000', {
+        ...process.env,
+        OPENCODE_ACP_CLIENT_STATE: stateDir,
+        XDG_STATE_HOME: sharedXdg,
+      });
+      expect(serverEnv).toBeDefined();
+      expect(() => readFileSync(join(serverEnv!['XDG_STATE_HOME']!, 'opencode', 'service.json'), 'utf8')).toThrow();
+
+      const serverWithAgent = { ...parseArgs(['--', 'other-agent', 'acp']), serverUrl: 'http://127.0.0.1:5001' };
+      const serverAgentEnv = prepareTuiEnv(serverWithAgent, 'opencode', 'http://127.0.0.1:5001', {
+        ...process.env,
+        OPENCODE_ACP_CLIENT_STATE: stateDir,
+        XDG_STATE_HOME: sharedXdg,
+      });
+      expect(serverAgentEnv).toBeDefined();
+      expect(() => readFileSync(join(serverAgentEnv!['XDG_STATE_HOME']!, 'opencode', 'service.json'), 'utf8')).toThrow();
+
+      // Shared state must never touch the user's native ~/.local/state/opencode/service.json.
+      const sharedEnv = prepareTuiEnv(agentArgs, 'opencode', 'http://127.0.0.1:36969', {
+        ...process.env,
+        OPENCODE_ACP_CLIENT_STATE: stateDir,
+        OPENCODE_ACP_CLIENT_SHARED_STATE: '1',
+        XDG_STATE_HOME: sharedXdg,
+      });
+      expect(sharedEnv).toBeUndefined();
+      expect(() => readFileSync(join(sharedXdg, 'opencode', 'service.json'), 'utf8')).toThrow();
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(sharedXdg, { recursive: true, force: true });
+    }
   });
 });
 

@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -1594,10 +1594,7 @@ function launchClient(
   // db. Measured: ~/.local/state/opencode/latest/tui/tabs.json held both worlds.
   // Giving our TUI its own XDG roots keeps both worlds apart: our tabs stay ours,
   // the native install's tabs stay its own.
-  const isolated = isolatedTuiRoots({
-    command: args.agentCommand ?? binary.path,
-    args: args.agentArgs,
-  });
+  const tuiEnv = prepareTuiEnv(args, binary.path, url);
   // ★ The same launch rule the agent gets, because `OPENCODE_BIN` may name a SCRIPT — a fake TUI
   // in a test, a wrapper in someone's checkout. Spawning that path directly dies with
   // `spawn EFTYPE` on Windows, where a script is not an executable; the entry e2e caught it and
@@ -1606,7 +1603,7 @@ function launchClient(
   const child = spawn(launch.file, launch.args, {
     stdio: 'inherit',
     ...(launch.verbatim ? { windowsVerbatimArguments: true } : {}),
-    ...(isolated ? { env: { ...process.env, ...isolated } } : {}),
+    ...(tuiEnv ? { env: tuiEnv } : {}),
   });
   // Attached here rather than at the call site: `spawn` reports a failure on a
   // later tick, and a caller that attached afterwards could miss it and sit
@@ -1652,9 +1649,10 @@ function launchClient(
  * `OPENCODE_ACP_CLIENT_SHARED_STATE=1` restores the old shared behaviour for anyone
  * who wants one opencode world.
  *
- * Not used, each checked: `OPENCODE_TUI_CHANNEL` (the channel is a BUILD constant;
- * setting it changed no path), `OPENCODE_TEST_HOME` (moves only `home`, not data or
- * state), `OPENCODE_CONFIG`/`OPENCODE_CONFIG_CONTENT` (append/override, not a root).
+ * Not used for root isolation, each checked: `OPENCODE_TUI_CHANNEL` (build constant
+ * by default; `writeTuiServiceRegistration` still honors it for the `service*.json`
+ * filename), `OPENCODE_TEST_HOME` (moves only `home`, not data or state),
+ * `OPENCODE_CONFIG`/`OPENCODE_CONFIG_CONTENT` (append/override, not a root).
  */
 export function agentStateSlug(command: string, args: readonly string[] = []): string {
   const hash = createHash('sha256').update(JSON.stringify([command, ...args])).digest('hex').slice(0, 8);
@@ -1673,11 +1671,75 @@ export function agentStateSlug(command: string, args: readonly string[] = []): s
   return `${words || 'agent'}-${hash}`;
 }
 
-export function isolatedTuiRoots(binding?: {
-  command: string;
-  args?: readonly string[];
-}): Record<string, string> | undefined {
-  if (process.env['OPENCODE_ACP_CLIENT_SHARED_STATE'] === '1') return undefined;
+/**
+ * Build the child TUI environment and register the bridge URL under the
+ * agent-isolated state root so opencode v2.6.0+ (`ServiceConfig.storageKey`)
+ * treats this bridge as the registered service and keeps using `tabs.json`
+ * across port changes and `--standalone` runs.
+ */
+export function prepareTuiEnv(
+  args: Pick<ParsedArgs, 'agentCommand' | 'agentArgs' | 'serverUrl'>,
+  binaryPath: string,
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv | undefined {
+  const isolated = isolatedTuiRoots(
+    {
+      command: args.agentCommand ?? binaryPath,
+      args: args.agentArgs,
+    },
+    env,
+  );
+  if (!isolated) return undefined;
+  if (args.serverUrl === undefined && args.agentCommand !== undefined && isolated['XDG_STATE_HOME']) {
+    writeTuiServiceRegistration(isolated['XDG_STATE_HOME'], url, env);
+  }
+  return { ...env, ...isolated };
+}
+
+export function writeTuiServiceRegistration(
+  stateHome: string,
+  url: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const channel = env['OPENCODE_TUI_CHANNEL'];
+  const filename =
+    channel === undefined || channel === 'latest' || channel === 'dev' || channel === 'beta' || channel === 'next'
+      ? 'service.json'
+      : `service-${channel.replace(/[^a-zA-Z0-9._-]/g, '-')}.json`;
+  const dir = join(stateHome, 'opencode');
+  const file = join(dir, filename);
+  let normalizedUrl: string;
+  try {
+    const parsed = new URL(url);
+    normalizedUrl = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    normalizedUrl = url.replace(/\/+$/, '');
+  }
+  mkdirSync(dir, { recursive: true });
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify({ url: normalizedUrl, pid: process.pid })}\n`, { mode: 0o600 });
+    renameSync(temp, file);
+  } catch (err) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      /* best-effort temp cleanup */
+    }
+    throw err;
+  }
+  return file;
+}
+
+export function isolatedTuiRoots(
+  binding?: {
+    command: string;
+    args?: readonly string[];
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> | undefined {
+  if (env['OPENCODE_ACP_CLIENT_SHARED_STATE'] === '1') return undefined;
   // ★ One client = one agent: the TUI's tab layout (tabs.json), db and locks live
   // under a root named after the agent command. Sharing one root let a dsh launch
   // restore an opencode tab, and the model picker then answered with the wrong
@@ -1687,9 +1749,9 @@ export function isolatedTuiRoots(binding?: {
   // uses), so the per-agent roots must follow it: they were hardcoded to `~`, so a gate that
   // redirected the state dir still wrote each TUI's tabs into the owner's home (measured: the
   // v2.4.4 gate wrote a tab for its fake agent into `~/.opencode-acp-client/opencode/`).
-  const base = join(serviceDir(), 'opencode');
+  const base = join(serviceDir(env), 'opencode');
   const root = binding ? join(base, agentStateSlug(binding.command, binding.args)) : base;
-  const env: Record<string, string> = {
+  const isolated: Record<string, string> = {
     XDG_STATE_HOME: join(root, 'state'),
     XDG_DATA_HOME: join(root, 'data'),
     // ★ Config is SHARED with the user's install (the same tui.json, plugins and
@@ -1702,10 +1764,10 @@ export function isolatedTuiRoots(binding?: {
     OPENCODE_DISABLE_AUTOUPDATE: '1',
     OPENCODE_DISABLE_FILEWATCHER: '1',
   };
-  if (process.env['OPENCODE_ACP_CLIENT_ISOLATED_CONFIG'] === '1') {
-    env['OPENCODE_CONFIG_DIR'] = join(root, 'config-root');
+  if (env['OPENCODE_ACP_CLIENT_ISOLATED_CONFIG'] === '1') {
+    isolated['OPENCODE_CONFIG_DIR'] = join(root, 'config-root');
   }
-  return env;
+  return isolated;
 }
 
 /**
