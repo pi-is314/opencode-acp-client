@@ -38,6 +38,7 @@ jobs:
   # Resolve the newest supported opencode tag once, so every platform verifies the same
   # exact release. The resolver is deliberately not an unauthenticated GitHub API call.
   resolve:
+    if: github.repository == 'pi-is314/opencode-acp-client' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
