@@ -462,6 +462,46 @@ describe('_meta', () => {
   });
 });
 
+describe('a long string input on a generic tool', () => {
+  it('keeps the TUI header short while preserving the full value for expansion', () => {
+    const { translator, record, state } = harness();
+    translator.beginTurn(record);
+    const content = `m05041–m05097 L4 HTML 增改与隐藏任务核查\n${'x'.repeat(500)}`;
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-compress',
+      name: 'compress',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { content },
+    });
+    const messageId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, messageId).find((item) => item.type === 'tool') as ToolPart;
+    expect(part.tool).toBe('compress');
+    expect(part.state.input).toEqual({
+      content: 'm05041–m05097 L4 HTML 增改与隐藏任务核查',
+      contentFull: { text: content },
+    });
+  });
+
+  it('leaves known tool cards untouched, because their renderers read content directly', () => {
+    const { translator, record, state } = harness();
+    translator.beginTurn(record);
+    const content = 'x'.repeat(500);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-write',
+      name: 'write',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { path: '/tmp/a.txt', content },
+    });
+    const messageId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, messageId).find((item) => item.type === 'tool') as ToolPart;
+    expect(part.state.input).toMatchObject({ path: '/tmp/a.txt', content });
+  });
+});
+
 describe('a tool whose first frame carries no input', () => {
   it('reports an empty record, never null, so the client cannot crash', () => {
     // Measured on the real TUI: the first `tool_call` of a dsh turn can arrive with

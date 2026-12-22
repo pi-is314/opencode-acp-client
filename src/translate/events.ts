@@ -2174,6 +2174,44 @@ export function upgradeToPatchToolName(name: string, metadata: Record<string, un
   return Array.isArray(files) && files.length > 1 ? 'patch' : name;
 }
 
+const GENERIC_INPUT_VALUE_LIMIT = 200;
+const GENERIC_INPUT_PREVIEW_LIMIT = 120;
+
+/**
+ * Keep a long primitive input string from becoming the whole caption of the TUI's
+ * generic tool card.
+ *
+ * opencode's TUI renders an unknown tool with `genericToolSummary`, which calls
+ * `primitiveInputSummary(input)` and joins every top-level string/number/boolean into
+ * the one-line header. A DSH `compress` call carries its full block summary in
+ * `input.content`, so the card caption became multiple kilobytes of text. Keep a short
+ * preview in the original primitive field and move the full value into a nested object:
+ * the TUI's summary ignores objects, while expanding the card renders the full value.
+ * Known tools are untouched because their card renderers read those fields directly.
+ */
+function compactLongGenericInput(name: string, input: unknown): unknown {
+  if (NATIVE_TOOL_NAMES.has(name)) return input;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const record = input as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...record };
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value !== 'string' || value.length <= GENERIC_INPUT_VALUE_LIMIT) continue;
+    const firstLine = value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? value.trim();
+    const preview =
+      firstLine.length > GENERIC_INPUT_PREVIEW_LIMIT
+        ? `${firstLine.slice(0, GENERIC_INPUT_PREVIEW_LIMIT - 1)}…`
+        : firstLine;
+    next[key] = preview;
+    next[`${key}Full`] = { text: value };
+    changed = true;
+  }
+  return changed ? next : input;
+}
+
 /**
  * Normalize client input keys, synthesize/preserve `metadata.files`, and apply the
  * monotonic `edit` → `patch` upgrade in one shared live/replay step.
@@ -2196,7 +2234,10 @@ export function resolveToolPresentation(options: {
   const normalizedInput =
     options.rawInput === undefined
       ? undefined
-      : withClientInputKey(options.rawInput, options.kind, options.title, options.name);
+      : compactLongGenericInput(
+          options.name,
+          withClientInputKey(options.rawInput, options.kind, options.title, options.name),
+        );
   const resolvedMeta = resolveToolMetadata(options.update, options.prevMetadata, options.prevFileSource, {
     toolName: options.name,
     input: normalizedInput,
