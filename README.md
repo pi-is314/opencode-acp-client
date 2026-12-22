@@ -106,7 +106,7 @@ The commands above are examples. **This client works with any ACP-compatible age
 [kimi acp](https://www.kimi.com/code),
 [hermes acp](https://hermes-agent.nousresearch.com/),
 [kiro-cli acp](https://kiro.dev/docs/cli/acp/) and
-[kit acp](https://github.com/speakeasy-api/kit#install) — ten more. For a broader directory of ACP-compatible agents, see <https://agentclientprotocol.com/get-started/agents>.
+[kit acp](https://github.com/speakeasy-api/kit#install). For a broader directory of ACP-compatible agents, see <https://agentclientprotocol.com/get-started/agents>.
 
 **Resuming a session:**
 

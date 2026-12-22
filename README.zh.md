@@ -97,7 +97,7 @@ oc-acp-client -- qwen --acp
 [kimi acp](https://www.kimi.com/code)、
 [hermes acp](https://hermes-agent.nousresearch.com/)、
 [kiro-cli acp](https://kiro.dev/docs/cli/acp/)、
-[kit acp](https://github.com/speakeasy-api/kit#install)，等 10 个。查看兼容 ACP 的 agent 目录：<https://agentclientprotocol.com/get-started/agents>。
+[kit acp](https://github.com/speakeasy-api/kit#install)。查看兼容 ACP 的 agent 目录：<https://agentclientprotocol.com/get-started/agents>。
 
 **恢复会话**：
 
