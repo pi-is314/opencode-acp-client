@@ -101,10 +101,11 @@ Beyond these four, the test scripts have also driven
 [pi-acp](https://github.com/svkozak/pi-acp),
 [gemini --acp](https://geminicli.com/),
 [copilot --acp](https://docs.github.com/en/copilot/how-tos/copilot-cli),
-[qodercli --acp](https://qoder.com/cli) (plus the CN build, [qoder.cn/cli](https://qoder.cn/cli)) and
+[qodercli --acp](https://qoder.com/cli) (plus the CN build, [qoder.cn/cli](https://qoder.cn/cli)),
 [kimi acp](https://www.kimi.com/code),
-[hermes acp](https://hermes-agent.nousresearch.com/) and
-[kiro-cli acp](https://kiro.dev/docs/cli/acp/) — nine more. In principle any other ACP-compatible agent works
+[hermes acp](https://hermes-agent.nousresearch.com/),
+[kiro-cli acp](https://kiro.dev/docs/cli/acp/) and
+[kit acp](https://github.com/speakeasy-api/kit#install) — ten more. In principle any other ACP-compatible agent works
 too; every compatible agent is listed here: <https://agentclientprotocol.com/get-started/agents>
 
 **Resuming a session:**
