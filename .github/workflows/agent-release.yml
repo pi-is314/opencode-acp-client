@@ -32,6 +32,7 @@ permissions:
 
 jobs:
   select:
+    if: github.repository == 'pi-is314/opencode-acp-client' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
