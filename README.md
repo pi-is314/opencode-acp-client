@@ -95,7 +95,8 @@ oc-acp-client -- agy acp
 oc-acp-client -- qwen --acp
 ```
 
-Beyond these four, the test scripts have also driven
+The commands above are examples. **This client works with any ACP-compatible agent**; the list below only shows agents our test scripts have driven, not the support boundary:
+
 [codex-acp](https://github.com/agentclientprotocol/codex-acp),
 [claude-acp](https://github.com/agentclientprotocol/claude-agent-acp),
 [pi-acp](https://github.com/svkozak/pi-acp),
@@ -105,8 +106,7 @@ Beyond these four, the test scripts have also driven
 [kimi acp](https://www.kimi.com/code),
 [hermes acp](https://hermes-agent.nousresearch.com/),
 [kiro-cli acp](https://kiro.dev/docs/cli/acp/) and
-[kit acp](https://github.com/speakeasy-api/kit#install) — ten more. In principle any other ACP-compatible agent works
-too; every compatible agent is listed here: <https://agentclientprotocol.com/get-started/agents>
+[kit acp](https://github.com/speakeasy-api/kit#install) — ten more. For a broader directory of ACP-compatible agents, see <https://agentclientprotocol.com/get-started/agents>.
 
 **Resuming a session:**
 

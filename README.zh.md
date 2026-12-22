@@ -86,7 +86,8 @@ oc-acp-client -- agy acp
 oc-acp-client -- qwen --acp
 ```
 
-除了这四个，测试脚本还跑过
+上面的命令只是示例。**本客户端支持任何兼容 ACP 的 agent**；下面列出的只是测试脚本已经跑过的 agent，不是支持范围：
+
 [codex-acp](https://github.com/agentclientprotocol/codex-acp)、
 [claude-acp](https://github.com/agentclientprotocol/claude-agent-acp)、
 [pi-acp](https://github.com/svkozak/pi-acp)、
@@ -96,8 +97,7 @@ oc-acp-client -- qwen --acp
 [kimi acp](https://www.kimi.com/code)、
 [hermes acp](https://hermes-agent.nousresearch.com/)、
 [kiro-cli acp](https://kiro.dev/docs/cli/acp/)、
-[kit acp](https://github.com/speakeasy-api/kit#install)，等 10 个。理论上，其他 ACP 兼容的 agent 也能驱动，
-这里列出了所有兼容 ACP 的 agents：<https://agentclientprotocol.com/get-started/agents>
+[kit acp](https://github.com/speakeasy-api/kit#install)，等 10 个。查看兼容 ACP 的 agent 目录：<https://agentclientprotocol.com/get-started/agents>。
 
 **恢复会话**：
 
