@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { parseArgs, prepareTuiEnv, resolveBridgePid } from '../src/index.js';
 import { Service } from '../src/service-server.js';
 import { findService, servicePath } from '../src/service.js';
 
@@ -233,6 +234,27 @@ describe('service.json', () => {
     expect(found?.record.url).toBe(record()['url']);
     // The port the service actually bound, not the 0 it was asked for.
     expect(new URL(String(found?.record.url)).port).toBe(new URL(url).port);
+  });
+
+  it('registers the isolated TUI service.json with the bridge pid matching /api/info', async () => {
+    const { url } = await startService();
+    const alpha = await askForAgent(url, 'alpha', scratch('oac-alpha-'));
+    const bridgeUrl = `http://${alpha.host}:${alpha.port}`;
+    const info = (await (await fetch(`${bridgeUrl}/api/info`)).json()) as { pid: number };
+
+    const pidFromEndpoint = await resolveBridgePid(bridgeUrl, alpha.pid);
+    const pidFromInfo = await resolveBridgePid(bridgeUrl, undefined);
+    expect(pidFromEndpoint).toBe(info.pid);
+    expect(pidFromInfo).toBe(info.pid);
+
+    const env = prepareTuiEnv(parseArgs(['--', process.execPath, FAKE_AGENT]), 'opencode', bridgeUrl, {
+      pid: pidFromEndpoint,
+    });
+    expect(env).toBeDefined();
+    const tuiReg = JSON.parse(
+      readFileSync(join(env!['XDG_STATE_HOME']!, 'opencode', 'service.json'), 'utf8'),
+    ) as { url: string; pid: number };
+    expect(tuiReg).toEqual({ url: bridgeUrl, pid: info.pid });
   });
 });
 

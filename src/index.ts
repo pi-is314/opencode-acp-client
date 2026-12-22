@@ -1467,6 +1467,7 @@ async function handleClient(
   epilogueTarget: () => string | undefined,
   log: (line: string) => void,
   onFatal: (message: string) => void,
+  bridgePid: number = process.pid,
 ): Promise<ReturnType<typeof spawn> | undefined> {
   const binary = resolveOpenCodeBinary();
   let version = await readOpenCodeVersion(binary);
@@ -1474,7 +1475,7 @@ async function handleClient(
 
   if (version?.supported) {
     if (!args.launch) return undefined;
-    return launchClient(args, binary, url, resolvedSession, epilogueTarget, log, onFatal);
+    return launchClient(args, binary, url, resolvedSession, epilogueTarget, log, onFatal, bridgePid);
   }
 
   // At this point the client is missing or too old.
@@ -1528,7 +1529,7 @@ async function handleClient(
     log('[bridge] still not v' + MIN_MAJOR_VERSION + '+ after upgrading; giving up');
     process.exit(1);
   }
-  return launchClient(args, binary, url, resolvedSession, epilogueTarget, log, onFatal);
+  return launchClient(args, binary, url, resolvedSession, epilogueTarget, log, onFatal, bridgePid);
 }
 
 /**
@@ -1573,6 +1574,7 @@ function launchClient(
   epilogueTarget: () => string | undefined,
   log: (line: string) => void,
   onFatal: (message: string) => void,
+  bridgePid: number = process.pid,
 ): ReturnType<typeof spawn> {
   // ★ The TUI gets the id the USER TYPED (`ses_…`), never the translated agent
   // id: the epilogue prints the TUI's session id, and handing it the UUID meant
@@ -1594,7 +1596,7 @@ function launchClient(
   // db. Measured: ~/.local/state/opencode/latest/tui/tabs.json held both worlds.
   // Giving our TUI its own XDG roots keeps both worlds apart: our tabs stay ours,
   // the native install's tabs stay its own.
-  const tuiEnv = prepareTuiEnv(args, binary.path, url);
+  const tuiEnv = prepareTuiEnv(args, binary.path, url, { pid: bridgePid });
   // ★ The same launch rule the agent gets, because `OPENCODE_BIN` may name a SCRIPT — a fake TUI
   // in a test, a wrapper in someone's checkout. Spawning that path directly dies with
   // `spawn EFTYPE` on Windows, where a script is not an executable; the entry e2e caught it and
@@ -1672,17 +1674,21 @@ export function agentStateSlug(command: string, args: readonly string[] = []): s
 }
 
 /**
- * Build the child TUI environment and register the bridge URL under the
+ * Build the child TUI environment and register the bridge URL and pid under the
  * agent-isolated state root so opencode v2.6.0+ (`ServiceConfig.storageKey`)
  * treats this bridge as the registered service and keeps using `tabs.json`
  * across port changes and `--standalone` runs.
+ *
+ * When `--server` is explicit, any stale registration file in the isolated
+ * state root is removed so opencode preserves its native per-server scoping.
  */
 export function prepareTuiEnv(
   args: Pick<ParsedArgs, 'agentCommand' | 'agentArgs' | 'serverUrl'>,
   binaryPath: string,
   url: string,
-  env: NodeJS.ProcessEnv = process.env,
+  options: { env?: NodeJS.ProcessEnv; pid?: number } = {},
 ): NodeJS.ProcessEnv | undefined {
+  const env = options.env ?? process.env;
   const isolated = isolatedTuiRoots(
     {
       command: args.agentCommand ?? binaryPath,
@@ -1691,24 +1697,46 @@ export function prepareTuiEnv(
     env,
   );
   if (!isolated) return undefined;
-  if (args.serverUrl === undefined && args.agentCommand !== undefined && isolated['XDG_STATE_HOME']) {
-    writeTuiServiceRegistration(isolated['XDG_STATE_HOME'], url, env);
+  if (isolated['XDG_STATE_HOME']) {
+    if (args.serverUrl === undefined && args.agentCommand !== undefined) {
+      writeTuiServiceRegistration(isolated['XDG_STATE_HOME'], url, {
+        env,
+        ...(options.pid !== undefined ? { pid: options.pid } : {}),
+      });
+    } else if (args.serverUrl !== undefined) {
+      clearTuiServiceRegistration(isolated['XDG_STATE_HOME'], env);
+    }
   }
   return { ...env, ...isolated };
 }
 
-export function writeTuiServiceRegistration(
+function tuiServiceRegistrationFile(
   stateHome: string,
-  url: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  // When OPENCODE_TUI_CHANNEL is unset we default to `service.json`, matching
+  // standard latest/dev/beta/next builds; custom-channel builds (e.g. `local`)
+  // require OPENCODE_TUI_CHANNEL to be set in the environment.
   const channel = env['OPENCODE_TUI_CHANNEL'];
   const filename =
     channel === undefined || channel === 'latest' || channel === 'dev' || channel === 'beta' || channel === 'next'
       ? 'service.json'
       : `service-${channel.replace(/[^a-zA-Z0-9._-]/g, '-')}.json`;
-  const dir = join(stateHome, 'opencode');
-  const file = join(dir, filename);
+  return join(stateHome, 'opencode', filename);
+}
+
+export function writeTuiServiceRegistration(
+  stateHome: string,
+  url: string,
+  options: { env?: NodeJS.ProcessEnv; pid?: number } = {},
+): string {
+  const env = options.env ?? process.env;
+  const pid =
+    options.pid !== undefined && Number.isInteger(options.pid) && options.pid > 0
+      ? options.pid
+      : process.pid;
+  const file = tuiServiceRegistrationFile(stateHome, env);
+  const dir = dirname(file);
   let normalizedUrl: string;
   try {
     const parsed = new URL(url);
@@ -1719,7 +1747,7 @@ export function writeTuiServiceRegistration(
   mkdirSync(dir, { recursive: true });
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
-    writeFileSync(temp, `${JSON.stringify({ url: normalizedUrl, pid: process.pid })}\n`, { mode: 0o600 });
+    writeFileSync(temp, `${JSON.stringify({ url: normalizedUrl, pid })}\n`, { mode: 0o600 });
     renameSync(temp, file);
   } catch (err) {
     try {
@@ -1730,6 +1758,48 @@ export function writeTuiServiceRegistration(
     throw err;
   }
   return file;
+}
+
+export function clearTuiServiceRegistration(
+  stateHome: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const file = tuiServiceRegistrationFile(stateHome, env);
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+/**
+ * Resolve the actual bridge/service pid to record in the isolated opencode
+ * `service.json`. Prefers an explicit pid handed over by the service, falls
+ * back to querying `${attachedUrl}/api/info` when attached without a pid, and
+ * uses `process.pid` when this process owns the bridge directly.
+ */
+export async function resolveBridgePid(
+  attachedUrl: string | undefined,
+  attachPid: number | undefined,
+): Promise<number> {
+  if (attachPid !== undefined && Number.isInteger(attachPid) && attachPid > 0) {
+    return attachPid;
+  }
+  if (attachedUrl) {
+    try {
+      const info = (await (
+        await fetch(`${attachedUrl.replace(/\/+$/, '')}/api/info`, {
+          signal: AbortSignal.timeout(2000),
+        })
+      ).json()) as { pid?: unknown };
+      if (typeof info.pid === 'number' && Number.isInteger(info.pid) && info.pid > 0) {
+        return info.pid;
+      }
+    } catch {
+      /* bridge unreachable or /api/info omitted pid; fall back to local pid */
+    }
+  }
+  return process.pid;
 }
 
 export function isolatedTuiRoots(
@@ -2915,7 +2985,7 @@ async function attachThroughService(
   //   on purpose ("this tool IS the server"), so a handover that re-typed it would be rejected by
   //   our own parser — measured. `main()` takes the attach target directly, which is also honest:
   //   no user ever typed it.
-  await main({ attachTo: url });
+  await main({ attachTo: url, attachPid: endpoint.pid });
 }
 
 /**
@@ -3123,7 +3193,7 @@ async function runServiceConfigCommand(invocation: ServiceConfigInvocation): Pro
   await runUpstreamServiceConfig(invocation);
 }
 
-async function main(options: { attachTo?: string } = {}): Promise<void> {
+async function main(options: { attachTo?: string; attachPid?: number } = {}): Promise<void> {
   // ★ A closed stdout is normal, not an error: `service status | head -1` (the spelling that gives
   // the URL and nothing else, exactly like opencode) closes the pipe after one line, and the next
   // write throws EPIPE — which took the whole process down with a stack trace. `status` prints one
@@ -3639,6 +3709,10 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       : { prompted: server.promptedSessionId(), intent: resumeTarget, viewed: server.viewedSessionId() };
     return firstResolvableSessionId(epilogueSessionCandidates(sources));
   };
+  const bridgePid =
+    args.launch && args.serverUrl === undefined && args.agentCommand !== undefined
+      ? await resolveBridgePid(attachedUrl, options.attachPid)
+      : process.pid;
   client = await handleClient(
     args,
     url,
@@ -3650,6 +3724,7 @@ async function main(options: { attachTo?: string } = {}): Promise<void> {
       log(`[bridge] ${message}`);
       void shutdown('TUI launch failed', 1);
     },
+    bridgePid,
   );
 
   if (client) {
