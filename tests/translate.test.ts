@@ -1176,6 +1176,126 @@ describe('prompt usage accounting', () => {
     });
   });
 
+  it('replaces the provisional Turn 1 usage_update snapshot when PromptResponse.usage arrives instead of double-counting input', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1: mid-turn usage_update arrives before usageDialect is known, then PromptResponse.usage.
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 69_708, size: 1_048_576 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 73_186,
+      outputTokens: 4_207,
+      thoughtTokens: 0,
+      cachedReadTokens: 289_649,
+      cachedWriteTokens: 0,
+      totalTokens: 367_042,
+    });
+    translator.endTurn(record);
+
+    const turn1Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn1 = {
+      input: 73_186,
+      output: 4_207,
+      reasoning: 0,
+      cache: { read: 289_649, write: 0 },
+    };
+    expect((turn1Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn1);
+    expect(record.session.tokens).toEqual(expectedTurn1);
+
+    // Turn 2: subsequent PromptResponse.usage accumulates cleanly on top of Turn 1.
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 88_800, size: 1_048_576 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 21_871,
+      outputTokens: 8_629,
+      thoughtTokens: 0,
+      cachedReadTokens: 455_494,
+      cachedWriteTokens: 0,
+      totalTokens: 485_994,
+    });
+    translator.endTurn(record);
+
+    const turn2Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn2 = {
+      input: 95_057,
+      output: 12_836,
+      reasoning: 0,
+      cache: { read: 745_143, write: 0 },
+    };
+    expect((turn2Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn2);
+    expect(record.session.tokens).toEqual(expectedTurn2);
+  });
+
+  it('clears a provisional Turn 1 usage_update snapshot even when Turn 1 PromptResponse.usage is all zeros', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 50_000,
+      size: 1_048_576,
+      cost: { amount: 0.42, currency: 'USD' },
+    });
+    translator.recordPromptUsage(record, {
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const turn1Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const zero = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+    expect(record.session.tokens).toEqual(zero);
+    expect((turn1Usage?.data as { tokens?: unknown; cost?: unknown })).toMatchObject({
+      tokens: zero,
+      cost: 0.42,
+    });
+
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 1_200,
+      outputTokens: 300,
+      thoughtTokens: 0,
+      cachedReadTokens: 4_000,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const turn2Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn2 = {
+      input: 1_200,
+      output: 300,
+      reasoning: 0,
+      cache: { read: 4_000, write: 0 },
+    };
+    expect((turn2Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn2);
+    expect(record.session.tokens).toEqual(expectedTurn2);
+  });
+
+  it('does not emit session.usage.updated when all-zero Turn 1 PromptResponse.usage arrives with no prior provisional tokens', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    expect(events.filter((e) => e.type === 'session.usage.updated')).toHaveLength(0);
+    expect(record.session.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
+    });
+  });
+
   it('accumulates session.tokens across turns on session.usage.updated without letting mid-turn usage_update wipe cache reads', () => {
     const { translator, record, events } = harness();
 
