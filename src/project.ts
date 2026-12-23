@@ -230,6 +230,7 @@ export function projectMessage(
         .map((part) => part.text)
         .join(''),
       ...(message.files && message.files.length > 0 ? { files: message.files } : {}),
+      ...(message.metadata !== undefined ? { metadata: message.metadata } : {}),
       // `Session.Message.User.time` refuses anything but `created`.
       time: { created: message.time.created },
     };

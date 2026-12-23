@@ -462,6 +462,46 @@ describe('_meta', () => {
   });
 });
 
+describe('a long string input on a generic tool', () => {
+  it('keeps the TUI header short while preserving the full value for expansion', () => {
+    const { translator, record, state } = harness();
+    translator.beginTurn(record);
+    const content = `m05041–m05097 L4 HTML 增改与隐藏任务核查\n${'x'.repeat(500)}`;
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-compress',
+      name: 'compress',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { content },
+    });
+    const messageId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, messageId).find((item) => item.type === 'tool') as ToolPart;
+    expect(part.tool).toBe('compress');
+    expect(part.state.input).toEqual({
+      content: 'm05041–m05097 L4 HTML 增改与隐藏任务核查',
+      contentFull: { text: content },
+    });
+  });
+
+  it('leaves known tool cards untouched, because their renderers read content directly', () => {
+    const { translator, record, state } = harness();
+    translator.beginTurn(record);
+    const content = 'x'.repeat(500);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-write',
+      name: 'write',
+      kind: 'edit',
+      status: 'in_progress',
+      rawInput: { path: '/tmp/a.txt', content },
+    });
+    const messageId = record.messages[record.messages.length - 1]!.id;
+    const part = state.partsOf(record, messageId).find((item) => item.type === 'tool') as ToolPart;
+    expect(part.state.input).toMatchObject({ path: '/tmp/a.txt', content });
+  });
+});
+
 describe('a tool whose first frame carries no input', () => {
   it('reports an empty record, never null, so the client cannot crash', () => {
     // Measured on the real TUI: the first `tool_call` of a dsh turn can arrive with
@@ -1133,6 +1173,126 @@ describe('prompt usage accounting', () => {
       output: 5_601,
       reasoning: 0,
       cache: { read: 1_700_000, write: 0 },
+    });
+  });
+
+  it('replaces the provisional Turn 1 usage_update snapshot when PromptResponse.usage arrives instead of double-counting input', () => {
+    const { translator, record, events } = harness();
+
+    // Turn 1: mid-turn usage_update arrives before usageDialect is known, then PromptResponse.usage.
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 69_708, size: 1_048_576 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 73_186,
+      outputTokens: 4_207,
+      thoughtTokens: 0,
+      cachedReadTokens: 289_649,
+      cachedWriteTokens: 0,
+      totalTokens: 367_042,
+    });
+    translator.endTurn(record);
+
+    const turn1Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn1 = {
+      input: 73_186,
+      output: 4_207,
+      reasoning: 0,
+      cache: { read: 289_649, write: 0 },
+    };
+    expect((turn1Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn1);
+    expect(record.session.tokens).toEqual(expectedTurn1);
+
+    // Turn 2: subsequent PromptResponse.usage accumulates cleanly on top of Turn 1.
+    translator.beginTurn(record);
+    translator.apply(record, { sessionUpdate: 'usage_update', used: 88_800, size: 1_048_576 });
+    translator.recordPromptUsage(record, {
+      inputTokens: 21_871,
+      outputTokens: 8_629,
+      thoughtTokens: 0,
+      cachedReadTokens: 455_494,
+      cachedWriteTokens: 0,
+      totalTokens: 485_994,
+    });
+    translator.endTurn(record);
+
+    const turn2Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn2 = {
+      input: 95_057,
+      output: 12_836,
+      reasoning: 0,
+      cache: { read: 745_143, write: 0 },
+    };
+    expect((turn2Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn2);
+    expect(record.session.tokens).toEqual(expectedTurn2);
+  });
+
+  it('clears a provisional Turn 1 usage_update snapshot even when Turn 1 PromptResponse.usage is all zeros', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'usage_update',
+      used: 50_000,
+      size: 1_048_576,
+      cost: { amount: 0.42, currency: 'USD' },
+    });
+    translator.recordPromptUsage(record, {
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const turn1Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const zero = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+    expect(record.session.tokens).toEqual(zero);
+    expect((turn1Usage?.data as { tokens?: unknown; cost?: unknown })).toMatchObject({
+      tokens: zero,
+      cost: 0.42,
+    });
+
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 1_200,
+      outputTokens: 300,
+      thoughtTokens: 0,
+      cachedReadTokens: 4_000,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    const turn2Usage = events.filter((e) => e.type === 'session.usage.updated').at(-1);
+    const expectedTurn2 = {
+      input: 1_200,
+      output: 300,
+      reasoning: 0,
+      cache: { read: 4_000, write: 0 },
+    };
+    expect((turn2Usage?.data as { tokens?: unknown })?.tokens).toEqual(expectedTurn2);
+    expect(record.session.tokens).toEqual(expectedTurn2);
+  });
+
+  it('does not emit session.usage.updated when all-zero Turn 1 PromptResponse.usage arrives with no prior provisional tokens', () => {
+    const { translator, record, events } = harness();
+
+    translator.beginTurn(record);
+    translator.recordPromptUsage(record, {
+      inputTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+    });
+    translator.endTurn(record);
+
+    expect(events.filter((e) => e.type === 'session.usage.updated')).toHaveLength(0);
+    expect(record.session.tokens).toEqual({
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
     });
   });
 

@@ -67,7 +67,7 @@ for id in $INSTALLERS; do
   # must not silently add agy/kimi/hermes and turn into a multi-agent (or BLOCKED) run.
   case " $WANT " in *" $id "*) ;; *) if [ -z "${OAC_VERIFY_AGENTS:-}" ]; then WANT="$WANT $id"; fi ;; esac
 done
-GLOBAL_ONLY="qoder kimi agy hermes kiro"
+GLOBAL_ONLY="qoder kimi agy hermes kiro kit"
 ALLOW_GLOBAL="${OAC_VERIFY_ALLOW_GLOBAL:-0}"
 KEEP="${OAC_VERIFY_KEEP:-0}"
 RUN="$(posix_path "${OAC_VERIFY_RUN:-$CACHE/run-$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo nogit)-$$}")"
@@ -139,6 +139,7 @@ agent_cmd() {
               [ -n "$found" ] && echo "$found" || echo '' ;;
     kiro)     [ -x "$PREFIX/kiro/bin/kiro-cli" ] && echo "$PREFIX/kiro/bin/kiro-cli" || echo '' ;;
     hermes)   [ -x "$PREFIX/hermes/bin/hermes" ] && echo "$PREFIX/hermes/bin/hermes" || echo '' ;;
+    kit)      [ -x "$PREFIX/kit/bin/kit" ] && echo "$PREFIX/kit/bin/kit" || echo '' ;;
     *) echo '' ;;
   esac
 }

@@ -276,17 +276,43 @@ function discoverAgents() {
       id: 'kiro',
       command: ['kiro-cli', 'acp'],
     },
+    {
+      // Kit (Speakeasy): `kit acp` is its ACP stdio entry point. Kit has no direct DeepSeek
+      // provider, so the matrix points its documented `openrouter` provider at the same
+      // DeepSeek official endpoint/model as the other real agents when the caller sources
+      // scripts/local/agents.env. Keep the flags optional: a user with a prepared
+      // ~/.kit/config.toml can still run `kit acp` alone.
+      id: 'kit',
+      command: [
+        'kit',
+        'acp',
+        ...kitProviderFlags(),
+      ],
+    },
   ];
   return candidates;
 }
 
-/**
- * The directories a login shell has that a launcher script usually does not.
- *
- * `gemini-cli` calls `sysctl` (macOS) and looks for `ss`/`netstat` (Linux) from the sbin
- * directories; a process started from a shell script or a CI step sees a PATH without them, so
- * the agent dies with ENOENT at startup and the failure surfaces as "agent exited".
- */
+function kitProviderFlags() {
+  const provider = process.env['KIT_PROVIDER'] ?? (process.env['OPENROUTER_BASE_URL'] || process.env['OPENAI_BASE_URL'] ? 'openrouter' : undefined);
+  const model = process.env['KIT_MODEL'] ?? process.env['DEEPSEEK_MODEL'] ?? process.env['OPENAI_MODEL'];
+  return [...(provider ? ['--provider', provider] : []), ...(model ? ['--model', model] : [])];
+}
+
+/** Kit's `openrouter` provider can be pointed at the same OpenAI-compatible endpoint as the other agents. */
+function kitCredentials() {
+  const explicitBase = process.env['OPENROUTER_BASE_URL'];
+  const base = explicitBase ?? process.env['OPENAI_BASE_URL'];
+  const key = process.env['OPENROUTER_API_KEY'] ?? process.env['OPENAI_API_KEY'] ?? process.env['DEEPSEEK_API_KEY'];
+  if (!base || !key) return {};
+  const trimmed = base.replace(/\/+$/, '');
+  const endpoint = trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`;
+  return {
+    ...(explicitBase ? {} : { OPENROUTER_BASE_URL: endpoint }),
+    ...(process.env['OPENROUTER_API_KEY'] ? {} : { OPENROUTER_API_KEY: key }),
+  };
+}
+
 /**
  * Credentials for the agents whose failures are about their own auth, not the bridge.
  *
@@ -327,6 +353,13 @@ function agentCredentials() {
   };
 }
 
+/**
+ * The directories a login shell has that a launcher script usually does not.
+ *
+ * `gemini-cli` calls `sysctl` (macOS) and looks for `ss`/`netstat` (Linux) from the sbin
+ * directories; a process started from a shell script or a CI step sees a PATH without them, so
+ * the agent dies with ENOENT at startup and the failure surfaces as "agent exited".
+ */
 function withSystemBinaries(path) {
   // ★ The separator is the PLATFORM's, not a constant `:`. Splitting a Windows PATH on `:` turns
   // `C:\Program Files\nodejs;C:\Users\me\AppData\Roaming\npm` into fragments and rejoining
@@ -390,6 +423,7 @@ async function runCell(tui, agent) {
         // what a matrix cell is for. Values come from the caller's environment when set, so a
         // different gateway can be used without editing this file.
         ...agentCredentials(),
+        ...(agent.id === 'kit' ? kitCredentials() : {}),
         ...(hermesHome ? { HERMES_HOME: hermesHome } : {}),
         ...(kiroHome ? { KIRO_HOME: kiroHome } : {}),
         OPENCODE_ACP_CLIENT_SESSION_MAP: join(work, 'sessions.json'),
@@ -612,6 +646,7 @@ async function runServiceCell(tui, agents) {
     env: {
       ...process.env,
       PATH: withSystemBinaries(process.env.PATH),
+      ...kitCredentials(),
       OPENCODE_ACP_CLIENT_STATE: state,
       OPENCODE_ACP_CLIENT_SESSION_MAP: join(state, 'sessions.json'),
       OPENCODE_DISABLE_AUTOUPDATE: '1',

@@ -111,6 +111,16 @@ function zeroTokens(): TokenUsageInfo {
   return { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
 }
 
+function isZeroTokens(tokens: TokenUsageInfo): boolean {
+  return (
+    tokens.input === 0 &&
+    tokens.output === 0 &&
+    tokens.reasoning === 0 &&
+    tokens.cache.read === 0 &&
+    tokens.cache.write === 0
+  );
+}
+
 export class AcpTranslator {
   /** Per session+message+kind cursor for the currently open streaming part. */
   private readonly openParts = new Map<string, StreamPartState>();
@@ -900,16 +910,7 @@ export class AcpTranslator {
     // Once a session has accumulated real per-turn `PromptResponse.usage`, keep those
     // cumulative totals on `session.usage.updated` instead of letting a mid-turn
     // context snapshot (`used`, with `output`/`cache` zeroed) wipe `session.tokens`.
-    const isPromptDialect = this.usageDialect.get(record.session.id) === 'prompt';
-    const sessionTokens = isPromptDialect
-      ? {
-          input: record.session.tokens.input,
-          output: record.session.tokens.output,
-          reasoning: record.session.tokens.reasoning,
-          cache: { read: record.session.tokens.cache.read, write: record.session.tokens.cache.write },
-        }
-      : tokens;
-    if (!isPromptDialect) {
+    if (this.usageDialect.get(record.session.id) !== 'prompt') {
       record.session.tokens = {
         input: tokens.input,
         output: tokens.output,
@@ -917,11 +918,7 @@ export class AcpTranslator {
         cache: { read: tokens.cache.read, write: tokens.cache.write },
       };
     }
-    this.sink.emit({
-      type: EVENT.sessionUsageUpdated,
-      data: { sessionID: record.session.id, cost, tokens: sessionTokens },
-      location: this.location,
-    });
+    this.emitSessionUsage(record.session.id, record.session.tokens);
   }
 
   /**
@@ -1001,7 +998,9 @@ export class AcpTranslator {
     if (!hasUsageField) return;
     // Receiving numeric `PromptResponse.usage` fields (even all zeros) proves this
     // session speaks the `PromptResponse.usage` dialect.
+    const prevDialect = this.usageDialect.get(record.session.id);
     this.usageDialect.set(record.session.id, 'prompt');
+    const isPromptTransition = prevDialect !== 'prompt';
     const number = (value: unknown): number => (isFiniteNumber(value) ? value : 0);
     const tokens = {
       input: number(raw.inputTokens),
@@ -1009,13 +1008,13 @@ export class AcpTranslator {
       reasoning: number(raw.thoughtTokens),
       cache: { read: number(raw.cachedReadTokens), write: number(raw.cachedWriteTokens) },
     };
-    if (
-      tokens.input === 0 &&
-      tokens.output === 0 &&
-      tokens.reasoning === 0 &&
-      tokens.cache.read === 0 &&
-      tokens.cache.write === 0
-    ) {
+    if (isZeroTokens(tokens)) {
+      if (isPromptTransition && !isZeroTokens(record.session.tokens)) {
+        // Discard any provisional context snapshot written by `applyUsage` before this
+        // session was known to report cumulative `PromptResponse.usage`.
+        record.session.tokens = zeroTokens();
+        this.emitSessionUsage(record.session.id, zeroTokens());
+      }
       return;
     }
     // Deliberate tradeoff (no separate bridge usage ledger): keep the agent's full
@@ -1027,33 +1026,40 @@ export class AcpTranslator {
     this.turnPromptTokens.set(record.session.id, tokens);
     // `session.usage.updated` carries the cumulative session aggregate (which TUI plugins
     // like CacheHit read via `session.get()`), while `session.step.ended` carries this turn.
+    // On the non-'prompt' -> 'prompt' transition, replace any provisional `usage_update`
+    // context snapshot instead of summing billing tokens on top of it.
+    const baseTokens = isPromptTransition ? zeroTokens() : record.session.tokens;
     const nextSessionTokens = {
-      input: record.session.tokens.input + tokens.input,
-      output: record.session.tokens.output + tokens.output,
-      reasoning: record.session.tokens.reasoning + tokens.reasoning,
+      input: baseTokens.input + tokens.input,
+      output: baseTokens.output + tokens.output,
+      reasoning: baseTokens.reasoning + tokens.reasoning,
       cache: {
-        read: record.session.tokens.cache.read + tokens.cache.read,
-        write: record.session.tokens.cache.write + tokens.cache.write,
+        read: baseTokens.cache.read + tokens.cache.read,
+        write: baseTokens.cache.write + tokens.cache.write,
       },
     };
     record.session.tokens = nextSessionTokens;
+    this.emitSessionUsage(record.session.id, nextSessionTokens);
+  }
+
+  // ---------------------------------------------------------------- internals
+
+  private emitSessionUsage(sessionId: string, tokens: TokenUsageInfo): void {
     this.sink.emit({
       type: EVENT.sessionUsageUpdated,
       data: {
-        sessionID: record.session.id,
-        cost: this.lastCost.get(record.session.id) ?? 0,
+        sessionID: sessionId,
+        cost: this.lastCost.get(sessionId) ?? 0,
         tokens: {
-          input: nextSessionTokens.input,
-          output: nextSessionTokens.output,
-          reasoning: nextSessionTokens.reasoning,
-          cache: { read: nextSessionTokens.cache.read, write: nextSessionTokens.cache.write },
+          input: tokens.input,
+          output: tokens.output,
+          reasoning: tokens.reasoning,
+          cache: { read: tokens.cache.read, write: tokens.cache.write },
         },
       },
       location: this.location,
     });
   }
-
-  // ---------------------------------------------------------------- internals
 
   private toolPartKey(sessionId: string, callId: string): string {
     return `${sessionId}/${callId}`;
@@ -2184,6 +2190,44 @@ export function upgradeToPatchToolName(name: string, metadata: Record<string, un
   return Array.isArray(files) && files.length > 1 ? 'patch' : name;
 }
 
+const GENERIC_INPUT_VALUE_LIMIT = 200;
+const GENERIC_INPUT_PREVIEW_LIMIT = 120;
+
+/**
+ * Keep a long primitive input string from becoming the whole caption of the TUI's
+ * generic tool card.
+ *
+ * opencode's TUI renders an unknown tool with `genericToolSummary`, which calls
+ * `primitiveInputSummary(input)` and joins every top-level string/number/boolean into
+ * the one-line header. A DSH `compress` call carries its full block summary in
+ * `input.content`, so the card caption became multiple kilobytes of text. Keep a short
+ * preview in the original primitive field and move the full value into a nested object:
+ * the TUI's summary ignores objects, while expanding the card renders the full value.
+ * Known tools are untouched because their card renderers read those fields directly.
+ */
+function compactLongGenericInput(name: string, input: unknown): unknown {
+  if (NATIVE_TOOL_NAMES.has(name)) return input;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const record = input as Record<string, unknown>;
+  let changed = false;
+  const next: Record<string, unknown> = { ...record };
+  for (const [key, value] of Object.entries(record)) {
+    if (typeof value !== 'string' || value.length <= GENERIC_INPUT_VALUE_LIMIT) continue;
+    const firstLine = value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? value.trim();
+    const preview =
+      firstLine.length > GENERIC_INPUT_PREVIEW_LIMIT
+        ? `${firstLine.slice(0, GENERIC_INPUT_PREVIEW_LIMIT - 1)}…`
+        : firstLine;
+    next[key] = preview;
+    next[`${key}Full`] = { text: value };
+    changed = true;
+  }
+  return changed ? next : input;
+}
+
 /**
  * Normalize client input keys, synthesize/preserve `metadata.files`, and apply the
  * monotonic `edit` → `patch` upgrade in one shared live/replay step.
@@ -2206,7 +2250,10 @@ export function resolveToolPresentation(options: {
   const normalizedInput =
     options.rawInput === undefined
       ? undefined
-      : withClientInputKey(options.rawInput, options.kind, options.title, options.name);
+      : compactLongGenericInput(
+          options.name,
+          withClientInputKey(options.rawInput, options.kind, options.title, options.name),
+        );
   const resolvedMeta = resolveToolMetadata(options.update, options.prevMetadata, options.prevFileSource, {
     toolName: options.name,
     input: normalizedInput,

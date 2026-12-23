@@ -402,6 +402,100 @@ describe('attachments', () => {
     ]);
   });
 
+  it('forwards data:image URIs and promotes staged image paths into user message files without leaving Attached file text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oac-staged-image-'));
+    try {
+      const stagedPath = join(dir, '系统截图1-优化任务列表.png');
+      writeFileSync(stagedPath, Buffer.from(PNG, 'base64'));
+      const url = await start('images');
+      const session = await createSession(url);
+
+      // 1) TUI/Web inline `data:image/png;base64,...` URI (no separate `data` field).
+      const inlineRes = await promptWith(url, session, {
+        id: 'msg_data_uri',
+        text: 'inline data uri',
+        files: [{ uri: `data:image/png;base64,${PNG}`, name: 'pasted.png' }],
+      });
+      expect(inlineRes.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+
+      // 2) Web UI staged path upload (`metadata.attachments` + `Attached file: \`...\`` in `text`).
+      const stagedRes = await promptWith(url, session, {
+        id: 'msg_staged_img',
+        text: `材料里更新一个截图。\n\nAttached file: \`${stagedPath}\``,
+        files: [],
+        metadata: {
+          displayText: '材料里更新一个截图。',
+          comments: [],
+          attachments: [{ name: '系统截图1-优化任务列表.png', mime: 'image/png', path: stagedPath }],
+        },
+      });
+      expect(stagedRes.status).toBe(200);
+      const stagedBody = (await stagedRes.json()) as {
+        data: {
+          payload: {
+            text: string;
+            files?: Array<{ data: string; mime: string; name?: string }>;
+            metadata?: { displayText?: string; attachments?: unknown[] };
+          };
+        };
+      };
+      expect(stagedBody.data.payload.text).toBe('材料里更新一个截图。');
+      expect(stagedBody.data.payload.files).toEqual([
+        expect.objectContaining({
+          data: PNG,
+          mime: 'image/png',
+          source: { type: 'inline' },
+          name: '系统截图1-优化任务列表.png',
+        }),
+      ]);
+      expect(stagedBody.data.payload.metadata).toEqual({
+        displayText: '材料里更新一个截图。',
+        comments: [],
+        attachments: [],
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const listed = (await (await fetch(`${url}/api/session/${session}/message`)).json()) as {
+        data: Array<{
+          id: string;
+          type: string;
+          text?: string;
+          files?: Array<{ data: string; mime: string; source: { type: string }; name?: string }>;
+          metadata?: Record<string, unknown>;
+        }>;
+      };
+      const dataUriUser = listed.data.find((m) => m.id === 'msg_data_uri');
+      expect(dataUriUser?.files).toEqual([
+        expect.objectContaining({
+          data: PNG,
+          mime: 'image/png',
+          source: { type: 'inline' },
+          name: 'pasted.png',
+        }),
+      ]);
+      const stagedUser = listed.data.find((m) => m.id === 'msg_staged_img');
+      expect(stagedUser?.text).toBe('材料里更新一个截图。');
+      expect(stagedUser?.files).toEqual([
+        expect.objectContaining({
+          data: PNG,
+          mime: 'image/png',
+          source: { type: 'inline' },
+          name: '系统截图1-优化任务列表.png',
+        }),
+      ]);
+      expect(stagedUser?.metadata).toEqual({
+        displayText: '材料里更新一个截图。',
+        comments: [],
+        attachments: [],
+      });
+      // And the agent still received the `Attached file: ...` path in its prompt text.
+      expect(JSON.stringify(listed.data)).toContain(stagedPath);
+    } finally {
+      deferredRemovals.push(dir);
+    }
+  });
+
   it('drops the image, loudly, when the agent never advertised the capability', async () => {
     const url = await start('rich-turn'); // no promptCapabilities.image
     const session = await createSession(url);
