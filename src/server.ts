@@ -4759,9 +4759,12 @@ export class BridgeServer {
       .filter((b) => b.type === 'text' && typeof b.text === 'string')
       .map((b) => String(b.text))
       .join('');
+    const { files: storedFiles, promotedPaths } = resolveUserAttachments(payload);
+    const displayPromptText = stripPromotedAttachmentLines(promptText, promotedPaths);
+    const userMetadata = normalizeUserMetadata(payload.metadata, promotedPaths);
     // Name the session after what the user actually asked. The agent's own title
     // wins if it ever arrives; a rename in the client wins immediately.
-    this.deriveTitle(record, promptText);
+    this.deriveTitle(record, displayPromptText || promptText);
     const requested = payload.delivery === 'queue' ? 'queue' : 'steer';
     // ACP has no "steer into the running turn": the only truthful reading of a
     // follow-up sent mid-turn is "after this one". The TUI sends `delivery: "steer"`
@@ -4772,11 +4775,11 @@ export class BridgeServer {
     const busy = record.busy || this.promptsInFlight.has(record.session.id);
     const delivery = busy ? 'queue' : requested;
     const inboxPayload = {
-      text: promptText,
-      ...(payload.files && payload.files.length > 0 ? { files: payload.files } : {}),
+      text: displayPromptText,
+      ...(storedFiles.length > 0 ? { files: storedFiles } : {}),
       ...(payload.agents && payload.agents.length > 0 ? { agents: payload.agents } : {}),
       ...(payload.skills && payload.skills.length > 0 ? { skills: payload.skills } : {}),
-      ...(payload.metadata !== undefined ? { metadata: payload.metadata } : {}),
+      ...(userMetadata !== undefined ? { metadata: userMetadata } : {}),
     };
     const inboxUser = (created: number) => ({
       id: userId,
@@ -4795,7 +4798,7 @@ export class BridgeServer {
       data: {
         sessionID: record.session.id,
         inboxID: userId,
-        item: { type: 'user', payload: { text: promptText }, delivery },
+        item: { type: 'user', payload: inboxPayload, delivery },
       },
       location: this.location,
     });
@@ -4807,12 +4810,12 @@ export class BridgeServer {
       answer(inboxUser((existingUser as { time?: { created?: number } }).time?.created ?? Date.now()));
       return;
     }
-    const storedFiles = storedUserFiles(payload);
     const userMessage = {
       id: userId,
       sessionID: record.session.id,
       role: 'user' as const,
       ...(storedFiles.length > 0 ? { files: storedFiles } : {}),
+      ...(userMetadata !== undefined ? { metadata: userMetadata } : {}),
       time: { created: Date.now(), completed: Date.now() },
     };
     this.state.addMessage(record, userMessage);
@@ -4828,7 +4831,7 @@ export class BridgeServer {
         sessionID: record.session.id,
         messageID: userId,
         type: 'text',
-        text: block.text,
+        text: stripPromotedAttachmentLines(block.text, promotedPaths),
         time: { start: Date.now(), end: Date.now() },
       };
       // Store it as well as stream it. A client reading the transcript gets no
@@ -9247,26 +9250,49 @@ export function unsupportedAttachments(payload: PromptBody): string[] {
     .map((file) => file.name ?? file.mime ?? 'attachment');
 }
 
+function parseImageDataUri(
+  uri: string,
+  inputMime = '',
+  name = 'attachment',
+): { data: string; mime: string } | undefined {
+  if (!uri.startsWith('data:')) return undefined;
+  const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(uri);
+  if (!match) return undefined;
+  const mime = inputMime || match[1] || guessImageMime(name);
+  if (!/^image\//i.test(mime)) return undefined;
+  const payload = match[3] ?? '';
+  const data = match[2] ? payload : Buffer.from(decodeURIComponent(payload)).toString('base64');
+  return data ? { data, mime } : undefined;
+}
+
 /** Does this attachment have a route to the agent? (see unsupportedAttachments) */
 function isForwardableAttachment(file: { data?: string; uri?: string; mime?: string; name?: string }): boolean {
   const mime = file.mime ?? '';
   if (typeof file.data === 'string' && file.data && /^image\//i.test(mime)) return true;
+  if (typeof file.uri === 'string' && parseImageDataUri(file.uri, mime, file.name)) return true;
   if (typeof file.uri === 'string' && file.uri.startsWith('file://')) return true;
   return false;
 }
 
 /**
  * Canonical user attachments stored on a user message and projected back as
- * `Session.Message.User.files`. The TUI/Web UI use that field for image
- * thumbnails and attachment cards; keeping only the text lines leaves the
- * "Attached file: /tmp/…" path visible after every reload.
+ * `Session.Message.User.files`, plus the local image paths promoted from
+ * `metadata.attachments` / `Attached file: \`/tmp/uploads/…\`` lines so the
+ * TUI and Web UI render image thumbnails instead of raw temporary file paths.
  */
-export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
+export function resolveUserAttachments(payload: PromptBody): {
+  files: UserFileAttachment[];
+  promotedPaths: Set<string>;
+} {
   const result: UserFileAttachment[] = [];
+  const promotedPaths = new Set<string>();
   for (const file of payload.files ?? []) {
     const name = file.name ?? file.mime ?? 'attachment';
     const inputMime = file.mime ?? '';
-    const makeSource = (): UserFileAttachment['source'] => ({ type: 'inline' });
+    const makeSource = (): UserFileAttachment['source'] =>
+      file.source?.type === 'uri' && typeof file.source.uri === 'string' && file.source.uri
+        ? { type: 'uri', uri: file.source.uri }
+        : { type: 'inline' };
     try {
       if (typeof file.data === 'string' && file.data) {
         result.push({
@@ -9280,13 +9306,11 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
         continue;
       }
       if (typeof file.uri === 'string' && file.uri.startsWith('data:')) {
-        const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(file.uri);
-        if (match) {
-          const mime = inputMime || match[1] || guessImageMime(name);
-          const data = match[2] ? match[3]! : Buffer.from(decodeURIComponent(match[3]!)).toString('base64');
+        const parsed = parseImageDataUri(file.uri, inputMime, name);
+        if (parsed) {
           result.push({
-            data,
-            mime,
+            data: parsed.data,
+            mime: parsed.mime,
             source: makeSource(),
             name: file.name,
             ...(file.description !== undefined ? { description: file.description } : {}),
@@ -9303,7 +9327,7 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
           result.push({
             data: bytes.toString('base64'),
             mime: inputMime || guessImageMime(name),
-            source: makeSource(),
+            source: { type: 'inline' },
             name: file.name,
             ...(file.description !== undefined ? { description: file.description } : {}),
             ...(file.mention !== undefined ? { mention: file.mention } : {}),
@@ -9325,7 +9349,87 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
       // An unreadable attachment must not fail the prompt; promptParts already logs it.
     }
   }
-  return result;
+
+  const tryPromoteImagePath = (rawPath: string, rawName?: string, rawMime?: string): void => {
+    if (!rawPath || promotedPaths.has(rawPath) || !isAbsolute(rawPath)) return;
+    const name = rawName && rawName.length > 0 ? rawName : basename(rawPath);
+    const inputMime = rawMime ?? '';
+    const looksImage = /^image\//i.test(inputMime) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name || rawPath);
+    if (!looksImage) return;
+    try {
+      const bytes = readFileSync(rawPath);
+      result.push({
+        data: bytes.toString('base64'),
+        mime: inputMime || guessImageMime(name || rawPath),
+        source: { type: 'inline' },
+        name,
+      });
+      promotedPaths.add(rawPath);
+    } catch {
+      // Leave unreadable or remote paths untouched in text/metadata.
+    }
+  };
+
+  const metaAttachments = payload.metadata?.['attachments'];
+  if (Array.isArray(metaAttachments)) {
+    for (const item of metaAttachments) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as { path?: unknown; name?: unknown; mime?: unknown };
+      if (typeof entry.path !== 'string') continue;
+      tryPromoteImagePath(
+        entry.path,
+        typeof entry.name === 'string' ? entry.name : undefined,
+        typeof entry.mime === 'string' ? entry.mime : undefined,
+      );
+    }
+  }
+
+  const rawTexts = [
+    ...(typeof payload.text === 'string' ? [payload.text] : []),
+    ...(Array.isArray(payload.parts)
+      ? payload.parts.map((part) => (typeof part.text === 'string' ? part.text : ''))
+      : []),
+  ];
+  for (const text of rawTexts) {
+    for (const match of text.matchAll(/^Attached file(?:\s*\([^)]*\))?:\s*`([^`\r\n]+)`\s*$/gm)) {
+      if (match[1]) tryPromoteImagePath(match[1]);
+    }
+  }
+
+  return { files: result, promotedPaths };
+}
+
+export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
+  return resolveUserAttachments(payload).files;
+}
+
+function stripPromotedAttachmentLines(text: string, promotedPaths: ReadonlySet<string>): string {
+  if (promotedPaths.size === 0 || !text) return text;
+  const kept = text.split('\n').filter((line) => {
+    const match = /^Attached file(?:\s*\([^)]*\))?:\s*`([^`\r\n]+)`\s*$/.exec(line.trim());
+    return !(match?.[1] && promotedPaths.has(match[1]));
+  });
+  return kept.join('\n').replace(/\n+$/, '');
+}
+
+function normalizeUserMetadata(
+  metadata: Record<string, unknown> | undefined,
+  promotedPaths: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  if (promotedPaths.size === 0) return metadata;
+  const next: Record<string, unknown> = { ...metadata };
+  if (typeof next['displayText'] === 'string') {
+    next['displayText'] = stripPromotedAttachmentLines(next['displayText'], promotedPaths);
+  }
+  if (Array.isArray(next['attachments'])) {
+    next['attachments'] = next['attachments'].filter((item) => {
+      if (!item || typeof item !== 'object') return true;
+      const path = (item as { path?: unknown }).path;
+      return !(typeof path === 'string' && promotedPaths.has(path));
+    });
+  }
+  return next;
 }
 
 /** Accept the `parts` array, a bare `text` field, and the TUI's `files`. */
@@ -9346,6 +9450,13 @@ export function promptParts(payload: PromptBody): Array<{ type: string; text?: s
     if (typeof file.data === 'string' && file.data && /^image\//i.test(mime)) {
       blocks.push({ type: 'image', data: file.data, mimeType: mime });
       continue;
+    }
+    if (typeof file.uri === 'string' && file.uri.startsWith('data:')) {
+      const parsed = parseImageDataUri(file.uri, mime, file.name);
+      if (parsed) {
+        blocks.push({ type: 'image', data: parsed.data, mimeType: parsed.mime });
+        continue;
+      }
     }
     // The real TUI's `@file` picker sends a file:// URI (measured v2.0.30):
     // images are read and inlined as base64 ACP image blocks; non-image files

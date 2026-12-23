@@ -63,10 +63,13 @@ describe('projectMessage', () => {
         name: 'dot.png',
       },
     ];
+    const metadata = { displayText: 'look', comments: [], attachments: [] };
     const projected = projectMessage(message('user'), [text('look')], context);
     expect(projected.files).toBeUndefined();
-    const withFiles = projectMessage(message('user', { files }), [text('look')], context);
+    expect(projected.metadata).toBeUndefined();
+    const withFiles = projectMessage(message('user', { files, metadata }), [text('look')], context);
     expect(withFiles.files).toEqual(files);
+    expect(withFiles.metadata).toEqual(metadata);
   });
 
   it('makes an assistant turn a Session.Message.Assistant with content in order', () => {
