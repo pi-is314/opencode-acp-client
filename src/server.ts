@@ -8763,7 +8763,15 @@ export function toSessionMessage(
   defaultModel?: { providerID: string; modelID: string },
 ): Record<string, unknown> {
   if (entry.role === 'user') {
-    return { id: specMessageId(entry.id), type: 'user', text: entry.text, time: { created: entry.created } };
+    const { files, promotedPaths } = resolveUserAttachments({ text: entry.text });
+    const text = stripPromotedAttachmentLines(entry.text, promotedPaths);
+    return {
+      id: specMessageId(entry.id),
+      type: 'user',
+      text,
+      ...(files.length > 0 ? { files } : {}),
+      time: { created: entry.created },
+    };
   }
   const chosen = entry.model ?? record.model ?? defaultModel;
   const model = chosen
