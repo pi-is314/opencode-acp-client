@@ -74,7 +74,7 @@ describe('the tool-name fallback is upgradable', () => {
       kind: 'other',
       rawInput: { command: 'ls' },
     });
-    expect(toolName(state, record, messageId)).toEqual(['bash']);
+    expect(toolName(state, record, messageId)).toEqual(['shell']);
 
     // The shell's argument is prose; it must never become the row's name.
     translator.apply(record, {
@@ -82,7 +82,7 @@ describe('the tool-name fallback is upgradable', () => {
       toolCallId: 'call-3',
       title: 'ls -la /some/long/path',
     });
-    expect(toolName(state, record, messageId)).toEqual(['bash']);
+    expect(toolName(state, record, messageId)).toEqual(['shell']);
   });
 });
 
@@ -113,8 +113,8 @@ const MEASURED = [
 
   // `dsh --profile acp` — no `name`, and `kind: "other"` for everything; only the input says what
   // the call is. This is the case that makes "always trust `kind`" impossible.
-  // `bash` is also a TUI name (`runShell`); an agent that says `bash` needs no help.
-  { agent: 'dsh', title: 'bash', kind: 'other', input: { command: 'ls', description: 'list' }, expect: 'bash' },
+  // `bash` is normalized to `shell` so both the TUI and Web UI (`ToolRegistry`) render the Shell card.
+  { agent: 'dsh', title: 'bash', kind: 'other', input: { command: 'ls', description: 'list' }, expect: 'shell' },
   { agent: 'dsh', title: 'read', kind: 'other', input: { file_path: '/etc/hostname' }, expect: 'read' },
   { agent: 'dsh', title: 'glob', kind: 'other', input: { pattern: '*.go' }, expect: 'glob' },
 

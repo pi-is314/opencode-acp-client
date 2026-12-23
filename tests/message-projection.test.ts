@@ -92,7 +92,7 @@ describe('projectMessage', () => {
     expect(projected.content?.[0]).toMatchObject({
       type: 'tool',
       id: 'prt_x1',
-      name: 'bash',
+      name: 'shell',
       state: { status: 'completed', input: { command: 'ls' }, content: [{ type: 'text', text: 'a\nb' }] },
       time: { created: 5, completed: 9 },
     });

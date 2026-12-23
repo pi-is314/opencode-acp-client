@@ -139,7 +139,10 @@ function toolEntry(part: ToolPart): Record<string, unknown> {
     // (`write`, `shell`, …); `title` is its human-readable caption ("Write /path").
     // Sending the title here made every such row fall through to the generic card,
     // where a failed call never got its error treatment.
-    name: part.state.kind === 'execute' && part.tool === 'tool' ? 'shell' : part.tool,
+    name:
+      part.tool === 'bash' || (part.state.kind === 'execute' && part.tool === 'tool')
+        ? 'shell'
+        : part.tool,
     // The client reads `metadata.shellID` off the part to find the shell behind a
     // `!command` card. It lives inside `state` in the published schema, so it has to be
     // projected here as well as sent with the live events.

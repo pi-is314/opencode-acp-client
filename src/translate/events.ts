@@ -2110,6 +2110,10 @@ export function hasDiffContent(content: unknown): boolean {
 }
 
 export function inferToolName(reported: string, kind: unknown, input: unknown, content?: unknown): string {
+  // opencode's TUI maps `bash` -> `shell` in `canonicalToolName`, but the Web/Desktop
+  // `session-ui` `ToolRegistry` only registers `"shell"`: leaving `"bash"` makes every
+  // shell row in the Web UI fall back to the non-expandable `GenericTool` ("调用了 `bash`").
+  if (reported.toLowerCase() === 'bash') return 'shell';
   if (NATIVE_TOOL_NAMES.has(reported)) return reported;
   const words = reported.toLowerCase();
   if (WEB_SEARCH_NAME.test(words)) return 'websearch';

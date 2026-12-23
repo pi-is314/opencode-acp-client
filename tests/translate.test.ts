@@ -532,7 +532,7 @@ describe('a tool whose first frame carries no input', () => {
       rawInput: { command: 'ls' },
     });
     const started = events.find((event) => event.type === 'session.tool.input.started');
-    expect((started?.data as { name?: string } | undefined)?.name).toBe('bash');
+    expect((started?.data as { name?: string } | undefined)?.name).toBe('shell');
   });
 });
 
@@ -583,7 +583,7 @@ describe('the ACP tool kind', () => {
 
     const messageId = record.messages[record.messages.length - 1]!.id;
     const part = state.partsOf(record, messageId).find((item) => item.type === 'tool');
-    expect(part).toMatchObject({ type: 'tool', tool: 'bash', state: { kind: 'execute' } });
+    expect(part).toMatchObject({ type: 'tool', tool: 'shell', state: { kind: 'execute' } });
   });
 
   it('projects an execute-kind call with no program name as a shell row', () => {
