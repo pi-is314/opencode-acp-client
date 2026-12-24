@@ -772,8 +772,14 @@ export class BridgeServer {
     const corsOrigins = this.options.corsOrigins;
     if (!isAllowedRequestOrigin(requestOrigin, req.headers.host, corsOrigins)) {
       this.log(`[bridge] refused a cross-site request from ${requestOrigin} (${method} ${path})`);
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('cross-site request refused');
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          _tag: 'ForbiddenError',
+          message: 'Cross-site requests to the API are not allowed',
+          error: 'cross-site request refused',
+        }),
+      );
       return;
     }
     if (requestOrigin && isAllowedCorsOrigin(requestOrigin, corsOrigins)) {
@@ -854,7 +860,13 @@ export class BridgeServer {
           headers['set-cookie'] = `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`;
         }
         res.writeHead(401, headers);
-        res.end(JSON.stringify({ error: 'authentication required' }));
+        res.end(
+          JSON.stringify({
+            _tag: 'UnauthorizedError',
+            message: 'Authentication required',
+            error: 'authentication required',
+          }),
+        );
         return;
       }
       // A valid Basic/query/session token must also leave a durable cookie. Older Web UI
@@ -1301,6 +1313,17 @@ export class BridgeServer {
     // `/export` fetch the whole transcript through it. Routed through the session handler
     // so it can serve the merged view instead of the generic array fallback (an array made
     // the client dereference `transcript.info` on an Array and fail every copy).
+    const assetMatch = /^\/api\/experimental\/session\/([^/]+)\/asset$/.exec(path);
+    if (assetMatch && method === 'GET') {
+      json({
+        location: { directory: envelopeDirectory },
+        data: [],
+        counts: { image: 0, video: 0, audio: 0, document: 0 },
+        cursor: { next: null },
+      });
+      return;
+    }
+
     const exportMatch = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
     if (exportMatch && method === 'GET') {
       await this.handleSessionRoute(

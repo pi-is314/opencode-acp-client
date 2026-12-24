@@ -148,6 +148,8 @@ export class AcpTranslator {
   private toolInputs = new Map<string, unknown>();
   private readonly toolParts = new Map<string, string>();
   private readonly toolFileSources = new Map<string, MetadataFileSource>();
+  /** Tools whose initial `in_progress` frame carried only an unfinished JSON fragment in `arguments`. */
+  private readonly deferredToolCalled = new Set<string>();
   /**
    * Delegated runs per root session: the child's progress and the card that reports it.
    * Fed by `opencode/session/child_update`; see `applyChildUpdate`.
@@ -1439,8 +1441,37 @@ export class AcpTranslator {
     // ---- opencode v2 tool events -------------------------------------------
     // The TUI builds tool rows exclusively from these. `input.started` is the
     // only one that creates the row, so it must be first and exactly once.
+    const deferToolCalled =
+      status !== 'completed' && status !== 'error' && hasStreamingJsonFragmentInput(merged);
     if (!existing) {
-      this.emitToolCreatedEvents(record, messageId, id, name, normalized);
+      this.emitToolCreatedEvents(record, messageId, id, name, normalized, !deferToolCalled);
+      if (deferToolCalled) this.deferredToolCalled.add(toolKey);
+    } else if (this.deferredToolCalled.has(toolKey)) {
+      if (!deferToolCalled) {
+        this.deferredToolCalled.delete(toolKey);
+        this.sink.emit({
+          type: EVENT.toolInputEnded,
+          data: {
+            sessionID: record.session.id,
+            assistantMessageID: messageId,
+            id,
+            text: toolInputSummary(normalized),
+          },
+          location: this.location,
+        });
+        this.sink.emit({
+          type: EVENT.toolCalled,
+          data: {
+            sessionID: record.session.id,
+            assistantMessageID: messageId,
+            id,
+            input: normalized === undefined ? {} : normalized,
+            executed: true,
+            state: undefined,
+          },
+          location: this.location,
+        });
+      }
     } else if (JSON.stringify(normalized ?? null) !== JSON.stringify(lastInput)) {
       // ★ The row was created with the input of its FIRST frame — and agents stream that
       // input. `dsh --profile <profile>` announces a bash call with
@@ -1522,6 +1553,7 @@ export class AcpTranslator {
     id: string,
     name: string,
     normalized: unknown,
+    emitCalled = true,
   ): void {
     this.sink.emit({
       type: EVENT.toolInputStarted,
@@ -1538,6 +1570,7 @@ export class AcpTranslator {
       },
       location: this.location,
     });
+    if (!emitCalled) return;
     this.sink.emit({
       type: EVENT.toolCalled,
       data: {
@@ -1667,14 +1700,43 @@ export class AcpTranslator {
  */
 export function isPartialToolInput(input: unknown): boolean {
   if (input === undefined || input === null) return false;
-  if (typeof input === 'string') return input.trim() === '';
+  if (typeof input === 'string') return input.trim() === '' || looksLikeJsonFragment(input);
   if (Array.isArray(input)) return false;
   if (typeof input === 'object') {
     const keys = Object.keys(input as Record<string, unknown>);
     if (keys.length === 0) return true;
+    if (hasStreamingJsonFragmentInput(input)) return true;
     return keys.every((key) => WORKDIR_KEY_SET.has(key.toLowerCase()));
   }
   return false;
+}
+
+/**
+ * Does `input` carry only an unfinished JSON fragment in `arguments` (plus optional workdir keys)?
+ *
+ * opencode v2.6.7's client store ignores `session.tool.called` once a tool leaves `"streaming"`,
+ * so emitting `session.tool.called` on `{ arguments: '{"' }` freezes the card before the real
+ * command arrives on the next update.
+ */
+function hasStreamingJsonFragmentInput(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return false;
+  const record = input as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length === 0) return false;
+  let sawFragment = false;
+  for (const key of keys) {
+    const lower = key.toLowerCase();
+    if (WORKDIR_KEY_SET.has(lower)) continue;
+    if (lower === 'arguments') {
+      const val = record[key];
+      if (typeof val === 'string' && (val.trim() === '' || looksLikeJsonFragment(val))) {
+        sawFragment = true;
+        continue;
+      }
+    }
+    return false;
+  }
+  return sawFragment;
 }
 
 /** `rawOutput.metadata` plus synthesized `metadata.files` from ACP diffs or edit inputs. */

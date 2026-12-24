@@ -67,7 +67,7 @@
  * person adds one — that is the desktop's own behaviour, not a limit of this harness.
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -466,7 +466,9 @@ const REMOVE_SERVER = (url) => `
 async function main() {
   console.log('opencode desktop (FROM SOURCE) × this bridge, over CDP');
 
-  if (!existsSync(join(DESKTOP_DIR, 'node_modules'))) {
+  const isRuneDesktop =
+    existsSync(join(DESKTOP_DIR, 'Cargo.toml')) && !existsSync(join(DESKTOP_DIR, 'scripts', 'dev.ts'));
+  if (!isRuneDesktop && !existsSync(join(DESKTOP_DIR, 'node_modules'))) {
     console.log(`  SKIP  ${DESKTOP_DIR} has no node_modules — run \`bun install\` in ${REPO}`);
     return 0;
   }
@@ -561,6 +563,62 @@ async function main() {
       selected.status === 204
         ? ok(`selected ${chosen.providerID}/${chosen.modelID ?? chosen.id} on the session`)
         : bad(`POST model answered ${selected.status}`);
+    }
+
+    if (isRuneDesktop) {
+      // opencode v2.6+ replaced the Electron desktop with the native Rust/Rune desktop
+      // (`packages/desktop/apps/desktop`), which discovers its local server from
+      // `<XDG_STATE_HOME>/opencode/service.json` and drives the exact Tier-0 + Tier-1 HTTP/SSE
+      // contract in `crates/opencode-kit`.
+      const xdgState = join(workDir, 'xdg-state');
+      mkdirSync(join(xdgState, 'opencode'), { recursive: true });
+      const reg = JSON.stringify({ url: bridgeUrl, pid: bridge.pid });
+      writeFileSync(join(xdgState, 'opencode', 'service.json'), `${reg}\n`, { mode: 0o600 });
+      writeFileSync(join(xdgState, 'opencode', 'service-local.json'), `${reg}\n`, { mode: 0o600 });
+
+      const infoRes = await fetch(`${bridgeUrl}/api/info`);
+      const infoBody = await infoRes.json();
+      infoRes.ok && typeof infoBody.version === 'string' && typeof infoBody.pid === 'number'
+        ? ok('Rune desktop health probe (/api/info) answers with version and pid')
+        : bad(`/api/info failed: ${infoRes.status}`);
+
+      for (const route of [
+        '/api/project',
+        '/api/session?parentID=null&archived=false&order=desc&limit=500',
+        '/api/session/active',
+        `/api/location?location%5Bdirectory%5D=${encodeURIComponent(workDir)}`,
+        '/api/provider',
+        '/api/config',
+        '/api/model',
+        '/api/agent',
+        '/api/integration',
+        `/api/experimental/flag?location%5Bdirectory%5D=${encodeURIComponent(workDir)}`,
+        `/api/experimental/session/${session.id}/asset?source=reply&type=image`,
+      ]) {
+        const res = await fetch(`${bridgeUrl}${route}`);
+        res.ok ? ok(`Rune desktop route ${route.split('?')[0]} answered ${res.status}`) : bad(`${route} answered ${res.status}`);
+      }
+
+      const promptRes = await fetch(`${bridgeUrl}/api/session/${session.id}/prompt`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: 'msg_rune_desktop_1', text: 'hello from rune desktop' }),
+      });
+      const promptBody = await promptRes.json();
+      promptRes.ok && promptBody?.data?.id === 'msg_rune_desktop_1'
+        ? ok('POST /api/session/:id/prompt echoes data.id for Rune desktop Write::StartAs')
+        : bad(`prompt response missing data.id: ${JSON.stringify(promptBody)}`);
+
+      const replied = await waitFor(async () => {
+        const msgs = await (await fetch(`${bridgeUrl}/api/session/${session.id}/message`)).json();
+        return JSON.stringify(msgs?.data ?? []).includes('desktop-e2e-reply') ? msgs.data : undefined;
+      }, 30_000);
+      replied
+        ? ok('Rune desktop turn settled with tool card, plan/todowrite, and assistant reply')
+        : bad('Rune desktop turn did not produce reply');
+
+      console.log(`\n${passed} passed, ${failed} failed`);
+      return failed ? 1 : 0;
     }
 
     // ---- dev desktop
