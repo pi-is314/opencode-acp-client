@@ -828,8 +828,14 @@ export class BridgeServer {
     const corsOrigins = this.options.corsOrigins;
     if (!isAllowedRequestOrigin(requestOrigin, req.headers.host, corsOrigins)) {
       this.log(`[bridge] refused a cross-site request from ${requestOrigin} (${method} ${path})`);
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('cross-site request refused');
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          _tag: 'ForbiddenError',
+          message: 'Cross-site requests to the API are not allowed',
+          error: 'cross-site request refused',
+        }),
+      );
       return;
     }
     if (requestOrigin && isAllowedCorsOrigin(requestOrigin, corsOrigins)) {
@@ -899,12 +905,22 @@ export class BridgeServer {
         // with the link's token valid — the browser was presenting an old value. Clearing it here
         // makes the next click on the pairing link self-heal instead of 401ing until the user finds
         // the site data by hand.
-        res.writeHead(401, {
-          'content-type': 'application/json',
-          'set-cookie': `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`,
-        });
-        res.end(JSON.stringify({ error: 'authentication required' }));
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (hasOurs) {
+          headers['set-cookie'] = `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`;
+        }
+        res.writeHead(401, headers);
+        res.end(
+          JSON.stringify({
+            _tag: 'UnauthorizedError',
+            message: 'Authentication required',
+            error: 'authentication required',
+          }),
+        );
         return;
+      }
+      if (this.options.webPassword && !cookieMatches(req, this.cookieSecret())) {
+        res.setHeader('set-cookie', authCookieHeader(req, cookieValue(this.cookieSecret())));
       }
     }
 
@@ -1293,6 +1309,17 @@ export class BridgeServer {
     // `/export` fetch the whole transcript through it. Routed through the session handler
     // so it can serve the merged view instead of the generic array fallback (an array made
     // the client dereference `transcript.info` on an Array and fail every copy).
+    const assetMatch = /^\/api\/experimental\/session\/([^/]+)\/asset$/.exec(path);
+    if (assetMatch && method === 'GET') {
+      json({
+        location: { directory: envelopeDirectory },
+        data: [],
+        counts: { image: 0, video: 0, audio: 0, document: 0 },
+        cursor: { next: null },
+      });
+      return;
+    }
+
     const exportMatch = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
     if (exportMatch && method === 'GET') {
       await this.handleSessionRoute(
@@ -2424,32 +2451,10 @@ export class BridgeServer {
       return;
     }
 
-    const password = this.options.webPassword;
-    const isPage = path === '/' || path === '/index.html';
-    // The worker script is how a stale client gets UNSTUCK, so it must never need a credential.
-    const isWorker = path === '/sw.js';
-    if (password && !isLoopback(req) && !isWorker) {
-      if (!passwordAccepted(req, password) && !cookieMatches(req, this.cookieSecret())) {
-        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
-        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
-        // — and that difference is the whole question when a token link 401s.
-        const said = {
-          cookie: req.headers.cookie ? 'yes' : 'no',
-          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
-          basic: req.headers.authorization ? 'yes' : 'no',
-          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
-        };
-        this.log(
-          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
-            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
-        );
-        // Same reasoning as the `/api/*` gate above: no Basic challenge, so a browser cannot raise
-        // the native login dialog. The page's own text is the whole answer.
-        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Authentication required\n');
-        return;
-      }
-    }
+    // Static assets and the SPA page are public, exactly as on a real opencode server and per
+    // docs/WEB-UI.md §4.2: every `/api/*` route is already password-gated above, and a browser
+    // must be able to paint its own sign-in screen / recover from a stored pairing token after a
+    // reloaded `/server/<server>/session/<id>` URL.
     // Credentials in the helper URL are for `/api/*`; the page's static bytes are public, and a
     // URL with userinfo would make `fetch` reject the request.
     let staticBase = proxy;
@@ -2463,7 +2468,7 @@ export class BridgeServer {
     }
     const status = await forwardStatic(req, res, { base: staticBase });
     // One line per asset is noise; the page itself and anything that failed is worth seeing.
-    if (isPage || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
+    if (path === '/' || path === '/index.html' || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
   }
 
   private async handleSessionRoute(

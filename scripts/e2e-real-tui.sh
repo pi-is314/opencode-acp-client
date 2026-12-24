@@ -2428,6 +2428,7 @@ if [ "$MODE" = "multi-tab-resume" ]; then
 }
 EOF
   mkdir -p "$WORK/xdg-state/opencode/latest/tui" "$WORK/xdg-data" "$WORK/xdg-config" "$WORK/xdg-cache"
+  printf '{"url":"%s","pid":%s}\n' "$URL" "$$" > "$WORK/xdg-state/opencode/service.json"
   cat > "$WORK/xdg-state/opencode/latest/tui/tabs.json" <<EOF
 {
   "global": { "tabs": [], "unread": {} },

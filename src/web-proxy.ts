@@ -79,8 +79,17 @@ export async function forwardStatic(
       {
         method: request.method === 'HEAD' ? 'HEAD' : 'GET',
         // The helper is on loopback and has no password; the browser's credentials belong to the
-        // BRIDGE and must not leak to it. Only the path is forwarded, never `authorization`.
-        headers: { accept: String(request.headers.accept ?? '*/*') },
+        // BRIDGE and must not leak to it. Only the path and cache/encoding negotiation headers are
+        // forwarded, never `authorization` or `cookie`.
+        headers: {
+          accept: String(request.headers.accept ?? '*/*'),
+          ...(typeof request.headers['if-none-match'] === 'string'
+            ? { 'if-none-match': request.headers['if-none-match'] }
+            : {}),
+          ...(typeof request.headers['accept-encoding'] === 'string'
+            ? { 'accept-encoding': request.headers['accept-encoding'] }
+            : {}),
+        },
         timeout: options.timeoutMs ?? 15_000,
       },
       (answer) => {

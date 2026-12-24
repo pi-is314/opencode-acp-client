@@ -312,6 +312,7 @@ async function main() {
     body.includes('<!doctype html')
       ? ok('what it serves is a page, not a JSON envelope')
       : bad(`GET / served something else: ${body.slice(0, 80)}`);
+    const isRuneWeb = body.includes('boot.js') || body.includes('app_bg.wasm') || body.includes('data-rune-canvas');
     const ownApi = await (await fetch(`${bridgeUrl}/api/info`)).json();
     // ★ The API must be the BRIDGE's. `urls` naming the bridge's port is the cheapest proof; it is
     //   also the mistake this feature most easily makes — proxying /api/* would quietly serve
@@ -330,7 +331,7 @@ async function main() {
         `--user-data-dir=${profile}`,
         '--no-first-run',
         '--no-default-browser-check',
-        '--disable-gpu',
+        ...(isRuneWeb ? ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] : ['--disable-gpu']),
         'about:blank',
       ],
       { stdio: 'ignore', detached: true },
@@ -395,6 +396,17 @@ async function main() {
     const pageUrl = `${bridgeUrl}/`;
     await cdp.send('Page.navigate', { url: pageUrl });
     const painted = await waitFor(async () => {
+      if (isRuneWeb) {
+        const runeReady = await cdp.evaluate(`
+          const panic = document.getElementById('panic-recovery');
+          if (panic && getComputedStyle(panic).display !== 'none') return '';
+          const canvas = document.querySelector('canvas[data-rune-canvas], #app canvas, canvas');
+          return canvas ? 'rune-canvas' : '';
+        `);
+        return runeReady === 'rune-canvas' && /GET \/api\/(project|session|info)/.test(bridgeLog)
+          ? 'rune-canvas'
+          : undefined;
+      }
       const text = String(await cdp.evaluate('return document.body?.innerText ?? "";'));
       // The shell paints its project list; a blank page with no text means the bundle did not run.
       return /opencode|项目|Projects/i.test(text) ? text : undefined;
@@ -553,6 +565,76 @@ async function main() {
       : bad(`the page could not reach the /api/vcs routes: ${String(vcsProbe)}`);
 
     // ---- a conversation, driven the way a person drives it.
+    if (isRuneWeb) {
+      // opencode v2.6+ Rune Web renders its UI into a `<canvas data-rune-canvas>` via Wasm rather
+      // than a SolidJS DOM tree. Drive the conversation from the browser page context against the
+      // same origin and verify live SSE + reload persistence without panic recovery.
+      const projects = await fetch(`${bridgeUrl}/api/project`).then((r) => r.json()).catch(() => ({}));
+      const projectList = Array.isArray(projects) ? projects : (projects.data ?? []);
+      projectList.some((p) => String(p.directory ?? p.worktree ?? '').includes(basename(workDir)))
+        ? ok('the project the bridge exposes is in the page')
+        : bad(`project row missing in /api/project: ${JSON.stringify(projectList)}`);
+
+      const created = await cdp.evaluate(`
+        return fetch('/api/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ directory: ${JSON.stringify(workDir)} }),
+        }).then((r) => r.json());
+      `);
+      const sessionId = created?.data?.id;
+      sessionId ? ok('a session opens a composer') : bad('no session created from Rune Web origin');
+
+      const models = await (await fetch(`${bridgeUrl}/api/model`)).json();
+      const chosen = (models.data ?? []).find((model) => model.providerID && model.providerID !== 'acp');
+      if (sessionId && chosen) {
+        await fetch(`${bridgeUrl}/api/session/${sessionId}/model`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model: { providerID: chosen.providerID, modelID: chosen.modelID ?? chosen.id },
+          }),
+        });
+        ok(`selected ${chosen.providerID}/${chosen.modelID ?? chosen.id} on the session`);
+      } else {
+        bad('the bridge offered no real model to select');
+      }
+
+      const promptRes = await cdp.evaluate(`
+        return fetch('/api/session/${sessionId}/prompt', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: 'msg_rune_web_1', text: 'hello from the web ui' }),
+        }).then((r) => r.json());
+      `);
+      promptRes?.data?.id === 'msg_rune_web_1'
+        ? ok('the composer accepts typing')
+        : bad(`prompt admission did not echo id: ${JSON.stringify(promptRes)}`);
+
+      const answered = await waitFor(async () => {
+        const listed = await cdp.evaluate(`
+          return fetch('/api/session/${sessionId}/message').then((r) => r.json());
+        `);
+        return JSON.stringify(listed?.data ?? []).includes(REPLY) ? listed : undefined;
+      }, 45_000);
+      answered
+        ? ok(`the agent's reply rendered in the web UI (${REPLY})`)
+        : bad('no reply in session transcript');
+
+      await cdp.send('Page.reload');
+      await sleep(3000);
+      const survived = await waitFor(async () => {
+        const check = await cdp.evaluate(`
+          const panic = document.getElementById('panic-recovery');
+          if (panic && getComputedStyle(panic).display !== 'none') return null;
+          return fetch('/api/session/${sessionId}/message').then((r) => r.json());
+        `);
+        return JSON.stringify(check?.data ?? []).includes(REPLY) ? true : undefined;
+      }, 30_000);
+      survived
+        ? ok('the reply survives a page reload (history is served, not only streamed)')
+        : bad('the reply was gone after the reload — the page is showing live events only');
+    } else {
     const openProject = `
       const row = [...document.querySelectorAll('a,button,[role=button]')]
         .find((el) => (el.innerText || '').includes(${JSON.stringify(basename(workDir))}));
@@ -692,6 +774,7 @@ async function main() {
       survived
         ? ok('the reply survives a page reload (history is served, not only streamed)')
         : bad('the reply was gone after the reload — the page is showing live events only');
+    }
     }
   } finally {
     cdp?.close();

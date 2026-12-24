@@ -534,6 +534,31 @@ describe('a tool whose first frame carries no input', () => {
     const started = events.find((event) => event.type === 'session.tool.input.started');
     expect((started?.data as { name?: string } | undefined)?.name).toBe('bash');
   });
+
+  it('defers session.tool.called while rawInput holds only a streaming JSON fragment in arguments', () => {
+    const { translator, record, events } = harness();
+    translator.beginTurn(record);
+    translator.apply(record, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'c-frag',
+      name: 'bash',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { arguments: '{"' },
+    });
+    expect(events.some((event) => event.type === 'session.tool.input.started')).toBe(true);
+    expect(events.some((event) => event.type === 'session.tool.called')).toBe(false);
+
+    translator.apply(record, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-frag',
+      status: 'in_progress',
+      rawInput: { command: 'echo ready' },
+    });
+    const called = events.filter((event) => event.type === 'session.tool.called');
+    expect(called).toHaveLength(1);
+    expect((called[0]?.data as { input?: { command?: string } }).input?.command).toBe('echo ready');
+  });
 });
 
 describe('a title that arrives after the first frame', () => {
