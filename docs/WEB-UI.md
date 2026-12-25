@@ -113,9 +113,8 @@ to manage" was already its job, so:
 
 ★ **The helper gets a password for its own API.** It listens on loopback, but its `/api/*` requires
 Basic auth (upstream's rule). The service generates one per helper, passes it as
-`OPENCODE_PASSWORD`, keeps it in memory, and returns it only to the bridge that owns that helper
-(over the loopback service control surface). The bridges use it only to proxy the local whitelist
-(file writes/watch, PTY, config/plugin, MCP, reference, websearch — see
+`OPENCODE_PASSWORD`, and records it in a `0600` file `<state>/helper-secret`; the bridges use that
+helper only to proxy the local whitelist (file writes/watch, PTY, reference, websearch — see
 [DESKTOP-ISOLATION.md](DESKTOP-ISOLATION.md)). The page's static bytes stay public,
 and the browser never talks to the helper. The bridge's own port is the one that faces the network,
 and it carries its own authentication (below).
@@ -151,7 +150,7 @@ restart" and "reachable from the LAN" true at the same time.
 The page is served by the bridge; its API calls land on the bridge. Session/agent routes
 (`/api/session*`, model, permission, project, …) are always OURS, so "which server answered
 `/api/session`" has exactly one answer. A short, machine-local whitelist (fs writes/watch, PTY,
-config/plugin, MCP, reference, websearch) is proxied to the helper; none of it is session state. The
+reference, websearch) is proxied to the helper; none of it is session state. The
 full list and its sandbox rules are in [DESKTOP-ISOLATION.md](DESKTOP-ISOLATION.md).
 
 ### 4.2 Authentication

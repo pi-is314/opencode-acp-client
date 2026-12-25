@@ -240,19 +240,15 @@ describe('local-machine routes proxy to the helper', () => {
     expect(reload.status).toBe(204);
   });
 
-  it('proxies config/plugin/reference and leaves MCP agent-derived', async () => {
+  it('keeps config/plugin native and proxies reference/websearch', async () => {
     const base = await bridge(await helper());
     const config = (await (await fetch(`${base}/api/config`)).json()) as Array<{
       info?: Record<string, unknown>;
     }>;
-    expect(config[0]?.info?.['theme']).toBe('dark');
+    expect(config[0]?.info?.['theme']).toBeUndefined();
     expect(config[0]?.info?.['model']).toBeUndefined();
-    expect((await (await fetch(`${base}/api/config/shell`)).json()) as unknown[]).toEqual([
-      { name: 'zsh', path: '/bin/zsh' },
-    ]);
-    expect(((await (await fetch(`${base}/api/plugin`)).json()) as Array<{ id: string }>)[0]?.id).toBe(
-      'helper-plugin',
-    );
+    expect((await (await fetch(`${base}/api/config/shell`)).json()) as unknown[]).toEqual([]);
+    expect(((await (await fetch(`${base}/api/plugin`)).json()) as { data?: unknown[] }).data).toEqual([]);
     expect(await (await fetch(`${base}/api/mcp`)).json()).toMatchObject({ data: [] });
     expect(
       ((await (await fetch(`${base}/api/reference`)).json()) as { data: Array<{ title: string }> }).data[0]

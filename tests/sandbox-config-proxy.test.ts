@@ -101,7 +101,8 @@ afterEach(async () => {
 });
 
 describe('sandbox config and plugins', () => {
-  it('reads the sandbox config document but keeps the ACP model choice', async () => {
+  it('keeps config native: opencode config is not read from the helper', async () => {
+    vi.stubEnv('OPENCODE_ACP_CLIENT_HELPER_CONFIG', '/sandbox/config');
     const base = await bridge(await helper());
     const response = await fetch(`${base}/api/config`);
     expect(response.status).toBe(200);
@@ -110,29 +111,32 @@ describe('sandbox config and plugins', () => {
       info: { theme?: string; model?: { providerID?: string } };
     }>;
     expect(body[0]?.type).toBe('document');
-    expect(body[0]?.info.theme).toBe('sandbox-theme');
-    // The helper's opencode model must not leak into the ACP bridge.
+    expect(body[0]?.info.theme).toBeUndefined();
     expect(body[0]?.info.model?.providerID).not.toBe('opencode');
   });
 
-  it('takes the shell list and plugin list from the helper', async () => {
+  it('does not proxy shell list or plugin list from the helper', async () => {
+    vi.stubEnv('OPENCODE_ACP_CLIENT_HELPER_CONFIG', '/sandbox/config');
     const base = await bridge(await helper());
     const shells = (await (await fetch(`${base}/api/config/shell`)).json()) as unknown[];
-    expect(shells).toEqual([{ name: 'sandbox-shell' }]);
+    expect(shells).toEqual([]);
     const plugins = (await (await fetch(`${base}/api/plugin`)).json()) as unknown[];
-    expect(plugins).toEqual([{ name: 'sandbox-plugin' }]);
+    expect((plugins as { data?: unknown[] }).data).toEqual([]);
   });
 
-  it('forwards config writes and plugin checks with their bodies intact', async () => {
+  it('does not forward config writes or plugin actions to the helper', async () => {
+    vi.stubEnv('OPENCODE_ACP_CLIENT_HELPER_CONFIG', '/sandbox/config');
     const base = await bridge(await helper());
     const patched = await fetch(`${base}/api/experimental/config`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: '{"theme":"dark"}',
     });
-    expect(await patched.json()).toEqual({ seen: '{"theme":"dark"}' });
+    expect(await patched.json()).not.toEqual({ seen: '{"theme":"dark"}' });
+    expect([204, 200]).toContain(patched.status);
     const checked = await fetch(`${base}/api/plugin/check`, { method: 'POST' });
-    expect(await checked.json()).toEqual({ checked: true });
+    expect(await checked.json()).not.toEqual({ checked: true });
+    expect([204, 200]).toContain(checked.status);
   });
 
   it('does not proxy opencode MCP state to the sandbox helper', async () => {
@@ -151,9 +155,11 @@ describe('sandbox config and plugins', () => {
     expect(search.data[0]?.id).toBe('sandbox-search');
   });
 
-  it('uses the helper for plugin/config outside a sandbox too', async () => {
+  it('keeps config and plugin native outside a sandbox too', async () => {
     const base = await bridge(await helper());
-    const plugins = (await (await fetch(`${base}/api/plugin`)).json()) as Array<{ name: string }>;
-    expect(plugins).toEqual([{ name: 'sandbox-plugin' }]);
+    const plugins = (await (await fetch(`${base}/api/plugin`)).json()) as { data?: unknown[] };
+    expect(plugins.data).toEqual([]);
+    const shells = (await (await fetch(`${base}/api/config/shell`)).json()) as unknown[];
+    expect(shells).toEqual([]);
   });
 });
