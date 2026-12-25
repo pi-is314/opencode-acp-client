@@ -240,7 +240,7 @@ describe('local-machine routes proxy to the helper', () => {
     expect(reload.status).toBe(204);
   });
 
-  it('proxies config/plugin/MCP/reference and replaces the helper model', async () => {
+  it('proxies config/plugin/reference and leaves MCP agent-derived', async () => {
     const base = await bridge(await helper());
     const config = (await (await fetch(`${base}/api/config`)).json()) as Array<{
       info?: Record<string, unknown>;
@@ -253,7 +253,7 @@ describe('local-machine routes proxy to the helper', () => {
     expect(((await (await fetch(`${base}/api/plugin`)).json()) as Array<{ id: string }>)[0]?.id).toBe(
       'helper-plugin',
     );
-    expect(await (await fetch(`${base}/api/mcp`)).json()).toEqual({ helperMcp: true });
+    expect(await (await fetch(`${base}/api/mcp`)).json()).toMatchObject({ data: [] });
     expect(
       ((await (await fetch(`${base}/api/reference`)).json()) as { data: Array<{ title: string }> }).data[0]
         ?.title,

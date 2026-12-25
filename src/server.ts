@@ -15,16 +15,11 @@
  * shape change degrades instead of producing `undefined/[...]` model ids.
  */
 /**
- * The TUI's MCP panel reads `/api/mcp`; ACP has no agent→client MCP list, so the
- * bridge reports the servers configured in the same opencode config the agent
- * reads. This is display metadata only (the agent owns the actual connection):
- * `disabled` is read from the config, everything else is shown as connected.
+ * Where opencode's own config lives, for the few UI-shape routes (`/api/config`) that need a
+ * document path. ACP agent MCP configuration is deliberately not read here: the TUI's MCP
+ * panel must reflect the agent's own state, or be empty, never an unrelated opencode config.
  */
 function opencodeConfigBase(): string {
-  // ★ In a `desktop --root` sandbox, the desktop and the helper read this config directory
-  // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`), so the bridge's own config-reading routes must read the
-  // SAME one. Without this, `/api/mcp` reported the user's real opencode servers inside the
-  // sandbox — a leak that contradicts the profile isolation.
   const sandbox = process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'];
   if (sandbox) return join(sandbox, 'opencode');
   return process.env.XDG_CONFIG_HOME
@@ -32,23 +27,46 @@ function opencodeConfigBase(): string {
     : join(homedir(), '.config', 'opencode');
 }
 
-function configuredMcpServers(): Array<{ name: string; status: { status: 'connected' | 'disabled' } }> {
-  const base = opencodeConfigBase();
-  const file = process.env.OPENCODE_CONFIG ?? join(base, 'opencode.json');
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
-      mcp?: Record<string, { disabled?: unknown } | null>;
-    };
-    return Object.entries(raw.mcp ?? {}).flatMap(([name, entry]) => {
-      if (!entry || typeof entry !== 'object') return [];
-      return [{ name, status: { status: entry.disabled === true ? 'disabled' : 'connected' } }];
-    });
-  } catch {
-    return [];
-  }
+const CONTEXT_WINDOW_FALLBACK = 1_000_000;
+
+function mapQwenMcpStatus(payload: unknown): McpServerLike[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const servers = (payload as { servers?: unknown }).servers;
+  if (!Array.isArray(servers)) return [];
+  const failed = (error: unknown): string => (typeof error === 'string' && error ? error : 'MCP server failed');
+  return servers.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const server = entry as Record<string, unknown>;
+    if (typeof server['name'] !== 'string' || !server['name']) return [];
+    const rawStatus = typeof server['mcpStatus'] === 'string'
+      ? server['mcpStatus']
+      : typeof server['status'] === 'string'
+        ? server['status']
+        : '';
+    const disabled = server['disabled'] === true || rawStatus === 'disabled' || rawStatus === 'disabled' && server['disabledReason'] === 'config';
+    const status: McpServerLike['status'] = disabled
+      ? { status: 'disabled' }
+      : rawStatus === 'connected' || rawStatus === 'ok'
+        ? { status: 'connected' }
+        : rawStatus === 'connecting' || rawStatus === 'pending' || rawStatus === 'warning'
+          ? { status: 'pending' }
+          : rawStatus === 'needs_auth' || server['requiresAuth'] === true
+            ? { status: 'needs_auth', error: failed(server['authenticationError'] ?? server['error']) }
+            : { status: 'failed', error: failed(server['error'] ?? server['hint'] ?? server['disabledReason']) };
+    return [{ name: server['name'], status }];
+  });
 }
 
-const CONTEXT_WINDOW_FALLBACK = 1_000_000;
+type McpServerLike = {
+  name: string;
+  status:
+    | { status: 'connected' }
+    | { status: 'pending' }
+    | { status: 'disabled' }
+    | { status: 'failed'; error: string }
+    | { status: 'needs_auth'; error: string };
+  title?: string;
+};
 
 /** Exported for the tests: the accepted spellings are the contract with agents. */
 export function modelValueParts(value: string): { providerID?: string; modelID: string } {
@@ -453,6 +471,7 @@ export class BridgeServer {
   >();
   /** Serialized empty-inbox turn-end config reconciliation promises per session id. */
   private readonly pendingTurnEndFlush = new Map<string, Promise<void>>();
+  private readonly mcpStatusCache = new Map<string, { expires: number; value: McpServerLike[] }>();
   /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
@@ -930,8 +949,9 @@ export class BridgeServer {
 
     // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
     // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`). Config and plugin management are therefore sandbox
-    // state, not agent state: proxy them to the same helper the desktop reads. Outside a sandbox
-    // (TUI/normal service) they stay native — the TUI must not need a helper to start.
+    // state, not ACP agent state; proxy them to the same helper the desktop reads. MCP is NOT
+    // proxied here: ACP agent MCP state has its own route and must never come from the helper.
+    // Outside a sandbox (TUI/normal service) they stay native — the TUI must not need a helper.
     if (this.isHelperConfigRoute(path, method)) {
       const helper = await this.webProxyBase();
       if (helper) {
@@ -1961,13 +1981,15 @@ export class BridgeServer {
       located([]);
       return;
     }
-    // v2.1's TUI reads the MCP list during startup (v2.0 used `/mcp`). An empty
-    // list is honest — the bridge runs no MCP — and an unhandled route here makes
-    // the startup burst look incomplete.
+    // v2.1's TUI reads the MCP list during startup (v2.0 used `/mcp`). ACP has no standard
+    // agent→client MCP list, so the only truthful sources are agent-specific extensions we
+    // know (currently qwen's `qwen/status/workspace/mcp`); otherwise the list is empty — never
+    // the user's unrelated opencode config.
     if (path === '/api/mcp') {
-      located(configuredMcpServers());
+      located(await this.mcpServersForDirectory(envelopeDirectory));
       return;
     }
+
     if (path === '/api/mcp/resource') {
       located({ resources: [], templates: [] });
       return;
@@ -2146,10 +2168,9 @@ export class BridgeServer {
   }
 
   /**
-   * Local opencode runtime features that belong to this agent's helper: config/plugins, MCP,
-   * reference search and websearch. With one helper per agent these are no longer shared across
-   * agents; config remains the one intentionally shared document. Agent/session/model routes are
-   * deliberately absent — those are this bridge's ACP surface.
+   * Local opencode runtime features that belong to this agent's helper: config/plugins,
+   * reference search and websearch. MCP is deliberately NOT here: it is the ACP agent's own
+   * state and must never come from the helper. Agent/session/model routes stay this bridge's.
    */
   private isHelperConfigRoute(path: string, method: string): boolean {
     return (
@@ -2160,9 +2181,6 @@ export class BridgeServer {
       (path === '/api/plugin/check' && method === 'POST') ||
       (path === '/api/plugin/gui' && method === 'GET') ||
       (path === '/api/plugin/update' && method === 'POST') ||
-      (path === '/api/mcp' && method === 'GET') ||
-      (path === '/api/mcp/resource' && method === 'GET') ||
-      /^\/api\/experimental\/mcp\/[^/]+(?:\/(?:connect|disconnect|app\/call|app\/resource))?$/.test(path) ||
       (path === '/api/reference' && method === 'GET') ||
       (path === '/api/websearch' && method === 'POST') ||
       (path === '/api/websearch/provider' && method === 'GET')
@@ -6596,6 +6614,52 @@ export class BridgeServer {
       await this.ensureAgent(pending);
     } catch (err) {
       this.log(`[bridge] could not resolve ${reason}: ${String(err)}`);
+    }
+  }
+
+  /**
+   * The opencode `/api/mcp` list. ACP has no standard query — only agent-specific extensions
+   * do, so this is a compatibility layer, never a fallback to the user's opencode config.
+   * Currently supported: qwen-code's `qwen/status/workspace/mcp`.
+   */
+  private async mcpServersForDirectory(directory: string): Promise<McpServerLike[]> {
+    const records = this.state
+      .all()
+      .filter((candidate) => (candidate.directory ?? this.options.directory) === directory);
+    let entry: { record: SessionRecord; agent: AcpClient } | undefined;
+    for (const record of records) {
+      const agent = this.agents.get(record.session.id);
+      if (agent) {
+        entry = { record, agent };
+        break;
+      }
+    }
+    if (!entry) {
+      // Match `/api/command`: a location whose session exists but has not started yet would
+      // otherwise show an empty MCP panel forever. Start ONE session, never every remembered tab.
+      const starter = records.find((candidate) => !candidate.acpSessionId) ?? records[0];
+      if (starter) {
+        try {
+          const started = await this.ensureAgent(starter);
+          entry = { record: starter, agent: started.agent };
+        } catch (error) {
+          this.log(`[bridge] could not start the agent for its MCP list: ${String(error)}`);
+        }
+      }
+    }
+    if (!entry || !entry.agent.capabilities.qwenMcpStatus) return [];
+
+    const cacheKey = `${directory}\u0000${agentBindingKey(entry.record.agent ?? this.agentBinding())}`;
+    const cached = this.mcpStatusCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    try {
+      const status = await entry.agent.qwenWorkspaceMcpStatus(directory);
+      const value = mapQwenMcpStatus(status);
+      this.mcpStatusCache.set(cacheKey, { expires: Date.now() + 5_000, value });
+      return value;
+    } catch (error) {
+      this.log(`[bridge] MCP status probe failed (${entry.agent.capabilities.agentName}): ${String(error)}`);
+      return [];
     }
   }
 

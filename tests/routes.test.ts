@@ -154,6 +154,31 @@ describe('the surface the client boots against', () => {
     }
   });
 
+  it('reports real MCP state from qwen-code without reading opencode config', async () => {
+    const url = await start({ FAKE_ACP_AGENT_NAME: 'qwen' });
+    await createSession(url);
+    const response = await fetch(`${url}/api/mcp`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      location: { directory: string };
+      data: Array<{ name: string; status: Record<string, string> }>;
+    };
+    expect(body.location.directory).toEqual(expect.any(String));
+    expect(body.data).toEqual([
+      { name: 'gcp', status: { status: 'connected' } },
+      { name: 'offline', status: { status: 'failed', error: 'connection refused' } },
+      { name: 'auth', status: { status: 'needs_auth', error: 'MCP server failed' } },
+      { name: 'disabled', status: { status: 'disabled' } },
+    ]);
+  });
+
+  it('returns an empty MCP list for agents without an extension, never opencode config', async () => {
+    const url = await start();
+    const response = await fetch(`${url}/api/mcp`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ data: [] });
+  });
+
   it('answers the Rust CLI feature-flag probe with the spec envelope', async () => {
     const url = await start();
     const response = await fetch(`${url}/api/experimental/flag?location%5Bdirectory%5D=%2Ftmp`);
