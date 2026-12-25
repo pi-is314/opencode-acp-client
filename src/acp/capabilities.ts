@@ -42,6 +42,8 @@ export interface EffectiveCapabilities {
   embeddedContext: boolean;
   /** The agent offers `opencode/child-session-updates`. */
   childSessionUpdates: boolean;
+  /** qwen-code exposes `qwen/status/workspace/mcp` for real MCP server state. */
+  qwenMcpStatus: boolean;
   /** Whether the agent told us anything at all. */
   reported: boolean;
   /**
@@ -69,6 +71,7 @@ export const NO_CAPABILITIES: EffectiveCapabilities = {
   embeddedContext: false,
   reported: false,
   childSessionUpdates: false,
+  qwenMcpStatus: false,
   agentName: 'unknown',
 };
 
@@ -95,6 +98,8 @@ export function effectiveCapabilities(result: InitializeResponse | undefined): E
     embeddedContext: prompt.embeddedContext === true,
     reported: result.agentCapabilities !== undefined,
     childSessionUpdates: agentMeta['opencode/child-session-updates'] === true,
+    qwenMcpStatus:
+      result.agentInfo?.name === 'qwen' || /qwen/i.test(String(result.agentInfo?.name ?? result.agentInfo?.title ?? '')),
     agentName: displayName(result.agentInfo),
     ...(result.agentInfo?.name ? { agentId: result.agentInfo.name } : {}),
   };

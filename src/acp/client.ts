@@ -858,6 +858,16 @@ export class AcpClient extends EventEmitter<AcpEvents> {
     return all;
   }
 
+  /**
+   * qwen-code's extension `qwen/status/workspace/mcp` — real MCP server state for a workspace.
+   * ACP itself has no server→client MCP list, so this is deliberately gated on the agent's
+   * identity (set in `initialize`) and a short timeout; unsupported agents stay empty.
+   */
+  async qwenWorkspaceMcpStatus(cwd: string): Promise<unknown> {
+    if (!this.capabilities.qwenMcpStatus) throw new AcpMethodNotFound('qwen/status/workspace/mcp');
+    return this.request<unknown>('qwen/status/workspace/mcp', { cwd }, 5_000);
+  }
+
   async prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> {
     // The SDK rejects every request before initialize with "ACP connection must be initialized".
     // A pooled connection can be shared across tabs after a reload, so a prompt must never

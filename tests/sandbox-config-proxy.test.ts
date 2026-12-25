@@ -139,19 +139,20 @@ describe('sandbox config and plugins', () => {
     expect(await checked.json()).toEqual({ checked: true });
   });
 
-  it('proxies MCP, reference and websearch to the same sandbox helper', async () => {
+  it('does not proxy opencode MCP state to the sandbox helper', async () => {
     vi.stubEnv('OPENCODE_ACP_CLIENT_HELPER_CONFIG', '/sandbox/config');
     const base = await bridge(await helper());
     const mcp = (await (await fetch(`${base}/api/mcp`)).json()) as { data: Array<{ name: string }> };
-    expect(mcp.data[0]?.name).toBe('sandbox-mcp');
+    expect(mcp.data).toEqual([]);
+    const connected = await fetch(`${base}/api/experimental/mcp/sandbox/connect`, { method: 'POST' });
+    expect(await connected.json()).not.toEqual({ connected: 'sandbox' });
+    expect([204, 200]).toContain(connected.status);
     const reference = (await (await fetch(`${base}/api/reference`)).json()) as { data: Array<{ id: string }> };
     expect(reference.data[0]?.id).toBe('ref-1');
     const search = (await (await fetch(`${base}/api/websearch/provider`)).json()) as {
       data: Array<{ id: string }>;
     };
     expect(search.data[0]?.id).toBe('sandbox-search');
-    const connected = await fetch(`${base}/api/experimental/mcp/sandbox/connect`, { method: 'POST' });
-    expect(await connected.json()).toEqual({ connected: 'sandbox' });
   });
 
   it('stays native outside a sandbox, even when a helper is configured', async () => {

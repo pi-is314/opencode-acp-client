@@ -164,9 +164,11 @@ exactly like a working feature until you notice the screen is empty.
 including ACP `plan` updates and normalized checklist tools).
 Everything else in v1's sidebar — context detail, compact, the opencode v2 version,
 LSP status, MCP servers — has no v2 equivalent to attach to. MCP in
-particular has no list to render: ACP carries none (`session/new` takes servers
+particular has no standard list: ACP carries none (`session/new` takes servers
 as **client** input), the client is not an MCP host, and we serve no MCP server
-list, so the sidebar's MCP section simply stays empty.
+list of our own. `/api/mcp` is empty unless an ACP agent exposes a compatible
+extension (currently qwen-code's `qwen/status/workspace/mcp`); otherwise the
+sidebar's MCP section simply stays empty.
 
 Discovery by running the agent with its own configuration flag was **removed on
 purpose**: it assumed which agent it was talking to, and an agent that ignores
