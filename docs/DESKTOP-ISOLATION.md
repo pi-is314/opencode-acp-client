@@ -73,12 +73,13 @@ TUI or the original desktop.
 |---|---|---|
 | sandbox desktop ⇄ helper | `<root>/config` (one config, one set of plugin/MCP definitions) | state/data/cache (separate SQLite DBs) |
 | sandbox desktop ⇄ bridge | the server URL the command prints; the session lives in the bridge | profile, config, DB |
-| bridge ⇄ helper | proxy target; config/plugin routes (`/api/config`, `/api/plugin`) use `<root>/config`, while `/api/mcp` is ACP-agent-specific and never read from opencode config | service state vs helper state |
+| bridge ⇄ helper | proxy target for shared machine capabilities (reference/websearch); opencode config/plugin/MCP state is not proxied | service state vs helper state |
 
 `OPENCODE_ACP_CLIENT_HELPER_CONFIG` is what makes the helper and the desktop's local service agree on
-config. The bridge honours it in `opencodeConfigBase()` for config/plugin routes. MCP is not read
-from opencode config: the TUI/desktop `/api/mcp` route is empty unless the ACP agent exposes a
-compatible extension (currently qwen-code's `qwen/status/workspace/mcp`).
+config. The bridge never treats that config as its own state: config/plugin/MCP routes stay native or
+agent-derived, while shared reference/websearch capabilities may be proxied. The TUI/desktop
+`/api/mcp` route is empty unless the ACP agent exposes a compatible extension (currently qwen-code's
+`qwen/status/workspace/mcp`).
 
 ## 4. Requests the bridge proxies to the helper
 
@@ -94,11 +95,8 @@ Only routes that are machine-local and that the bridge does not implement itself
 | `/api/pty/{id}/connect-token` | POST | single-use ticket |
 | `/api/pty/{id}/connect` | **WebSocket upgrade** | terminal data, both directions |
 | `/api/experimental/persistent-pty*` | all | create/read/update/delete, snapshot, connect-token, connect, handoff, shutdown |
-| `/api/config` | GET | sandbox config document; its `info.model` is replaced by the ACP catalog's (or omitted) |
-| `/api/config/shell` | GET | the sandbox's shell list |
-| `/api/experimental/config` | PATCH | writes the sandbox config |
-| `/api/plugin` | GET | sandbox plugin list |
-| `/api/plugin/check`, `/api/plugin/gui`, `/api/plugin/update` | POST/GET/POST | sandbox plugin checks/UI/updates |
+| `/api/config`, `/api/config/shell`, `/api/experimental/config` | GET/PATCH | **not proxied** to the helper; bridge-native bootstrap/config answers |
+| `/api/plugin`, `/api/plugin/check`, `/api/plugin/gui`, `/api/plugin/update` | GET/POST | **not proxied** to the helper; opencode plugin state is not ACP agent state |
 | `/api/mcp`, `/api/mcp/resource` | GET | **not proxied** to the helper; empty unless the ACP agent exposes MCP state (qwen-code compatibility) |
 | `/api/experimental/mcp/{server}` (+ `/connect`, `/disconnect`, `/app/call`, `/app/resource`) | PUT/DELETE/POST | **not proxied** to the helper; MCP belongs to the ACP agent |
 | `/api/reference` | GET | sandbox reference search |
@@ -120,7 +118,7 @@ bridge's own `Authorization`/cookie headers are not forwarded. Path, query (incl
 | `/api/credential`, `/api/integration*` | empty / declared refusals; these are opencode provider auth and do not drive the ACP models |
 
 Outside a sandbox (TUI/normal service) there is no `OPENCODE_ACP_CLIENT_HELPER_CONFIG`, so
-config/plugin/reference/websearch stay native/empty — the TUI must not need a helper to start.
+reference/websearch stay native/empty — the TUI must not need a helper to start.
 `/api/mcp` is agent-derived and never proxied to opencode in either mode; all helper proxies are a
 **sandbox-only** rule.
 

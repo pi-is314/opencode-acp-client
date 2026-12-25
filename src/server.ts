@@ -969,25 +969,18 @@ export class BridgeServer {
       return;
     }
 
-    // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
-    // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`). Config and plugin management are therefore sandbox
-    // state, not ACP agent state; proxy them to the same helper the desktop reads. MCP is NOT
-    // proxied here: ACP agent MCP state has its own route and must never come from the helper.
-    // Outside a sandbox (TUI/normal service) they stay native — the TUI must not need a helper.
+    // ★ Shared machine-local capabilities (reference search and websearch) may be proxied to the
+    // helper. opencode's own configuration state (config/plugins/MCP) is deliberately NOT in this
+    // family: it must stay the bridge's synthetic/agent-derived answer, never the helper's state.
+    // In a `desktop --root` sandbox the helper shares the sandbox config directory, but only
+    // these public capabilities are proxied; config/plugin/MCP routes stay native above.
     if (this.isSandboxConfigRoute(path, method)) {
       const helper = await this.webProxyBase();
       if (helper) {
-        if (path === '/api/config' && method === 'GET') {
-          // Read + merge: the helper's config document carries the sandbox's theme/plugins/etc., but
-          // its `info.model` is an opencode model; the desktop would then send that model to OUR
-          // bridge. Keep everything else, replace/omit the model with the ACP catalog's.
-          if (await this.proxySandboxConfig(helper, res)) return;
-        } else {
-          await this.proxyLocal(req, res, helper);
-          return;
-        }
+        await this.proxyLocal(req, res, helper);
+        return;
       }
-      // No helper (or it failed): fall through to the native/empty answers below.
+      // No helper: fall through to the native/empty answers below.
     }
 
     const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
@@ -2175,70 +2168,17 @@ export class BridgeServer {
   ].join('\n');
 
   /**
-   * Local opencode features that belong to the sandbox when one is active. Config/plugin/MCP
-   * are deliberately NOT here: they are opencode's own runtime state, not the ACP agent's, and
-   * must not masquerade as agent state. reference/websearch remain proxyable machine-local
-   * capabilities.
+   * Shared machine-local capabilities that may be proxied to the helper when one is active:
+   * reference search and websearch. opencode's own config/plugin/MCP state is deliberately NOT
+   * proxied — those routes stay the bridge's native/ACP-derived answers.
    */
   private isSandboxConfigRoute(path: string, method: string): boolean {
     if (!process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']) return false;
     return (
-      (path === '/api/config' && method === 'GET') ||
-      (path === '/api/config/shell' && method === 'GET') ||
-      (path === '/api/experimental/config' && method === 'PATCH') ||
-      (path === '/api/plugin' && method === 'GET') ||
-      (path === '/api/plugin/check' && method === 'POST') ||
-      (path === '/api/plugin/gui' && method === 'GET') ||
-      (path === '/api/plugin/update' && method === 'POST') ||
       (path === '/api/reference' && method === 'GET') ||
       (path === '/api/websearch' && method === 'POST') ||
       (path === '/api/websearch/provider' && method === 'GET')
     );
-  }
-
-  /**
-   * Proxy `GET /api/config`, keeping the sandbox document but replacing its model with ours.
-   *
-   * Returns false when the helper did not answer, so the caller falls back to the native document.
-   */
-  private async proxySandboxConfig(helper: string, res: http.ServerResponse): Promise<boolean> {
-    try {
-      const target = new URL('/api/config', helper);
-      const authorization = BridgeServer.helperAuthorization(target);
-      target.username = '';
-      target.password = '';
-      const upstream = await fetch(target, {
-        ...(authorization ? { headers: { authorization } } : {}),
-      });
-      if (!upstream.ok) return false;
-      const data = (await upstream.json()) as unknown;
-      const models = this.modelCatalog().models.filter((model) => this.isRealModel(model));
-      const first = models[0];
-      const patched = Array.isArray(data)
-        ? data.map((entry) => {
-            if (!entry || typeof entry !== 'object') return entry;
-            const document = entry as { type?: unknown; info?: unknown };
-            if (document.type !== 'document' || !document.info || typeof document.info !== 'object') {
-              return entry;
-            }
-            const info = { ...(document.info as Record<string, unknown>) };
-            delete info['model'];
-            if (first) {
-              info['model'] = {
-                providerID: String(first['providerID']),
-                model: String(first['modelID'] ?? first['id']),
-              };
-            }
-            return { ...document, info };
-          })
-        : data;
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(patched));
-      return true;
-    } catch (error) {
-      this.log(`[local-proxy] GET /api/config -> ${String(error)}`);
-      return false;
-    }
   }
 
   /** Paths whose state is the MACHINE, not this bridge's sessions: safe to hand to opencode's server. */
