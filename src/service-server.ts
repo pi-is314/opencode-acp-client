@@ -1085,6 +1085,45 @@ export async function ensureService(options: {
   const config = readServiceConfig();
   // One password, in the configuration: `service get password`, `pair` and the bridges must agree.
   const password = options.webPassword ?? config.password ?? ensureServicePassword();
+  // Windows: upstream Service.ensure can leave a second contender running when the first service
+  // takes >5s to become ready. The second contender later overwrites service.json with a new pid
+  // and port (measured on the VM: the record changed from one pid to another while both services
+  // were alive). That breaks idempotent service start and makes `pair` race against a missing
+  // record. On Windows the record file is our single supervisor: reuse a live same-version record,
+  // stop a different-version one, and spawn exactly one detached service ourselves.
+  if (process.platform === 'win32') {
+    const existing = findService();
+    if (existing) {
+      if (existing.record.version === options.version) return existing.record;
+      await stopService(existing.record, 'version mismatch');
+    }
+    const env = {
+      ...process.env,
+      ...(config.env ?? {}),
+      ...(options.opencodeBinary ? { OPENCODE_BIN: options.opencodeBinary } : {}),
+    };
+    const child = spawn(
+      process.execPath,
+      [
+        process.argv[1] ?? '',
+        'serve',
+        '--service',
+        '--web-password',
+        password,
+        ...(options.opencodeBinary ? ['--opencode-bin', options.opencodeBinary] : []),
+      ],
+      { detached: true, windowsHide: true, stdio: 'ignore', env },
+    );
+    child.unref();
+    options.onLog?.('[service] starting');
+    const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+    while (Date.now() < deadline) {
+      const maybe = findService();
+      if (maybe && maybe.record.pid === child.pid) return maybe.record;
+      await new Promise((done) => setTimeout(done, 100));
+    }
+    throw new Error('the service did not come up; run `oc-acp-client service start` to see why');
+  }
   const command = [
     process.execPath,
     process.argv[1] ?? '',

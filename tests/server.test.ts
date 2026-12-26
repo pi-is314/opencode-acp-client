@@ -915,7 +915,7 @@ describe('out-of-turn wakeups', () => {
         FAKE_ACP_OUT_OF_TURN_TEXT: 'TIMER_TICK_DONE',
       },
       undefined,
-      { outOfTurnIdleMs: 60 },
+      { outOfTurnIdleMs: process.platform === 'win32' ? 200 : 60 },
     );
     const session = await createSession(url);
     const stream = openStream(url);

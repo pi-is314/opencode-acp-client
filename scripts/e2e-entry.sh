@@ -153,7 +153,7 @@ for _ in $(seq 1 80); do
   sleep 0.25
 done
 sleep 1
-kill -TERM "$BRIDGE_PID"
+kill -TERM "$BRIDGE_PID" 2>/dev/null || true
 EXIT_CODE=0
 wait "$BRIDGE_PID" || EXIT_CODE=$?
 BRIDGE_PID=""

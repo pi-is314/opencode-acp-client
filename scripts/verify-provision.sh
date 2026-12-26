@@ -319,15 +319,24 @@ for id in $WANT_INSTALLERS; do
       fi ;;
     kiro)
       if [ "$PLATFORM" = "win32" ]; then
-        [ -x "$PREFIX/kiro/bin/kiro-cli" ] && { say "kiro already installed"; continue; }
+        # A previous Windows install may have left a broken kiro-cli wrapper in bin/ instead of
+        # the real executable. Reuse only a working command; otherwise repair from the installed
+        # copy under AppData or let the vendor installer put it there.
+        if [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ -x "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
+          say "kiro already installed"; continue
+        fi
         say "installing kiro (Windows PowerShell installer)"
         windows_vendor_install kiro
         [ -x "$PREFIX/kiro/bin/kiro-cli" ] || {
           found="$(find "$PREFIX/kiro" -type f -name 'kiro-cli.exe' 2>/dev/null | head -1)"
-          if [ -n "$found" ]; then
+          if [ -z "$found" ] && [ -x "$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe" ]; then
+            found="$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe"
+          fi
+          if [ -n "$found" ] && [ "$found" != "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
             mkdir -p "$PREFIX/kiro/bin"
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$found" >"$PREFIX/kiro/bin/kiro-cli"
             chmod +x "$PREFIX/kiro/bin/kiro-cli"
+            rm -f "$PREFIX/kiro/bin/kiro-cli.exe" 2>/dev/null || true
           fi
         }
         continue

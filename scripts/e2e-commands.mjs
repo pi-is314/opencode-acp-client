@@ -64,6 +64,12 @@ function run(args, timeout = 30_000) {
     timeout,
     env: process.env,
     cwd: WORK,
+    // On Windows the command starts a detached service whose stdout/stderr inherit these pipes.
+    // spawnSync only returns when every holder closes them, so a successful `service start` can
+    // look like it hung and the next command sees no service (the previous instance was killed
+    // by the timeout). Pipes capture only this short CLI invocation; poll the state file for the
+    // service itself (the checks below already do that).
+    stdio: process.platform === 'win32' ? [ 'ignore', 'pipe', 'pipe' ] : 'pipe',
   });
   return {
     code: result.status,
