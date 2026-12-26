@@ -319,6 +319,8 @@ async function startLocalWebHelperOnce(explicitBinary?: string): Promise<string>
   const helperRoot = helperStateRoot('standalone');
   const helperEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    OPENCODE_BIN: binary,
+    OPENCODE_ACP_CLIENT_HELPER_ACTIVE: '1',
     OPENCODE_PASSWORD: password,
     XDG_STATE_HOME: join(helperRoot, 'state'),
     XDG_DATA_HOME: join(helperRoot, 'data'),
@@ -895,6 +897,11 @@ export class Service {
     const helperRoot = helperStateRoot('service');
     const helperEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      // The helper must be the real opencode server, never a test stand-in inherited from the
+      // launcher's environment (e2e sets OPENCODE_BIN=…/fake-opencode-tui.mjs for the TUI; the
+      // helper is a separate process and must not answer the TUI's argv assertions with serve flags).
+      OPENCODE_BIN: binary,
+      OPENCODE_ACP_CLIENT_HELPER_ACTIVE: '1',
       XDG_STATE_HOME: join(helperRoot, 'state'),
       XDG_DATA_HOME: join(helperRoot, 'data'),
       XDG_CACHE_HOME: join(helperRoot, 'cache'),
