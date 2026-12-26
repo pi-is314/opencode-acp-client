@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { removeDirSync } from './remove-dir.js';
 
 import { parseArgs, prepareTuiEnv, resolveBridgePid } from '../src/index.js';
 import { Service } from '../src/service-server.js';
@@ -27,7 +28,7 @@ const originalMap = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
 
 afterEach(async () => {
   while (services.length > 0) await services.pop()?.shutdown('test cleanup');
-  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  while (tempDirs.length > 0) removeDirSync(tempDirs.pop()!);
   if (originalState === undefined) delete process.env['OPENCODE_ACP_CLIENT_STATE'];
   else process.env['OPENCODE_ACP_CLIENT_STATE'] = originalState;
   if (originalMap === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
