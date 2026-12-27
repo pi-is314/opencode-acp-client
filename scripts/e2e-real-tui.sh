@@ -3156,6 +3156,9 @@ print(next((i for i, s in enumerate(rows) if s.get("title") == "explore"), 0))
   wait_for_pane 'PARENT_SUBAGENT_DONE' 'parent transcript after Back-to-parent' 20 \
     && ok "Back-to-parent returned to parent transcript" \
     || fail "Back-to-parent never returned to parent transcript"
+  # The interrupted child's status can arrive after the parent pane is painted (opencode v2.6.7
+  # repaints asynchronously); wait for the card caption before asserting on the final snapshot.
+  wait_for_pane 'Slow Background Worker.*interrupted' 'interrupted background subagent card' 15 || true
   PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
   save_pane subagent-back-to-parent "$PANE_BACK"
   if printf '%s' "$PANE_BACK" | grep -E 'Slow Background Worker.*interrupted' >/dev/null; then
