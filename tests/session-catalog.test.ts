@@ -124,7 +124,17 @@ describe('per-session catalogs on one connection', () => {
     expect(modelOptions).toHaveLength(1);
 
     await client.setConfig(session.sessionId, 'model', 'qwen-like-2');
-    expect(logs.some((line) => line.includes('[fake] set_model=qwen-like-2'))).toBe(true);
+    // The fixture writes its stderr line independently of the RPC response, so waiting for the
+    // the RPC alone races the log delivery (the same race the sibling test above documents).
+    const sawSetModel = async (): Promise<boolean> => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        if (logs.some((line) => line.includes('[fake] set_model=qwen-like-2'))) return true;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return false;
+    };
+    expect(await sawSetModel()).toBe(true);
     expect(logs.some((line) => line.includes('[fake] set_config_option model='))).toBe(false);
   });
 });
