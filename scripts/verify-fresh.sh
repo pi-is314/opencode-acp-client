@@ -188,6 +188,7 @@ while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
     break
   fi
   say "attempt $attempt failed (exit $status); see $log"
+  tail -20 "$log" >&2 || true
   attempt=$((attempt + 1))
 done
 

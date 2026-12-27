@@ -194,6 +194,12 @@ else
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
     version="$(resolve_version "$pkg")"
+    # pi-acp is only the ACP adapter; it spawns the separate `pi` coding-agent CLI. Keep both in
+    # the private prefix so a fresh run never silently borrows a globally installed `pi`.
+    if [ "$id" = "pi" ]; then
+      pi_version="$(resolve_version @earendil-works/pi-coding-agent)"
+      PKGS+=("@earendil-works/pi-coding-agent@$pi_version")
+    fi
     # Copilot 1.0.128 ships a native darwin-x64 image that aborts under macOS's
     # 4GB thread-local limit on Intel/Rosetta hosts in this harness. 1.0.127 is the last
     # verified working build; keep the override explicit and local to that package.
@@ -420,6 +426,15 @@ EOF
         printf '#!/bin/sh\nexec node "%s/node_modules/hermes-agent/bin/hermes.js" "$@"\n' "$PREFIX" >"$PREFIX/hermes/bin/hermes"
         chmod +x "$PREFIX/hermes/bin/hermes"
         continue
+      fi
+      if ! command -v uv >/dev/null 2>&1; then
+        say "uv not found; installing it privately under $CACHE/uv"
+        mkdir -p "$CACHE/uv"
+        if ! curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR="$CACHE/uv" sh >"$PREFIX/uv-install.log" 2>&1; then
+          tail -20 "$PREFIX/uv-install.log" >&2
+          die "could not install uv for hermes (https://docs.astral.sh/uv/)"
+        fi
+        PATH="$CACHE/uv:$PATH"
       fi
       command -v uv >/dev/null 2>&1 ||
         die "uv is required to install hermes privately (https://docs.astral.sh/uv/)"

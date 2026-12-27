@@ -176,6 +176,14 @@ for id in $WANT; do
   # shellcheck disable=SC2086
   wrapper "$name" $cmd '"$@"'
   PRIVATE_NAMES="$PRIVATE_NAMES $name"
+  if [ "$id" = "pi" ]; then
+    # pi-acp spawns the `pi` CLI by name; point that name at the copy installed in this private
+    # prefix instead of letting a fresh run borrow ~/.nvm or an operator's global install.
+    pi_cli="$PREFIX/node_modules/.bin/pi"
+    [ -x "$pi_cli" ] || die "pi-acp is installed but the private pi CLI is missing ($pi_cli)"
+    wrapper pi "$pi_cli" '"$@"'
+    PRIVATE_NAMES="$PRIVATE_NAMES pi"
+  fi
 done
 
 # ★ Global-only agents that are NOT in `WANT` (the default): the matrices still name them, so a
