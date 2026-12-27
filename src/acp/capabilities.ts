@@ -338,6 +338,8 @@ export function effectiveCapabilitiesV2(result: V2InitializeResponse | undefined
     embeddedContext: prompt.embeddedContext !== undefined && prompt.embeddedContext !== null,
     reported: result.capabilities !== undefined,
     childSessionUpdates: true,
+    qwenMcpStatus:
+      result.info?.name === 'qwen' || /qwen/i.test(String(result.info?.name ?? result.info?.title ?? '')),
     agentName: displayName(result.info),
     ...(result.info?.name ? { agentId: result.info.name } : {}),
     v2: true,
