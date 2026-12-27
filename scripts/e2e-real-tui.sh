@@ -3156,16 +3156,31 @@ print(next((i for i, s in enumerate(rows) if s.get("title") == "explore"), 0))
   wait_for_pane 'PARENT_SUBAGENT_DONE' 'parent transcript after Back-to-parent' 20 \
     && ok "Back-to-parent returned to parent transcript" \
     || fail "Back-to-parent never returned to parent transcript"
-  # The interrupted child's status can arrive after the parent pane is painted (opencode v2.6.7
-  # repaints asynchronously); wait for the card caption before asserting on the final snapshot.
-  wait_for_pane 'Slow Background Worker.*interrupted' 'interrupted background subagent card' 15 || true
-  PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
-  save_pane subagent-back-to-parent "$PANE_BACK"
-  if printf '%s' "$PANE_BACK" | grep -E 'Slow Background Worker.*interrupted' >/dev/null; then
-    ok "interrupted background subagent card shows interrupted state"
-  else
-    fail "interrupted background subagent card missed interrupted caption"
-  fi
+  # opencode v2.6.x changed its client store: session.tool.called/progress only update a
+  # *streaming/running* row, so an already-completed subagent card cannot receive a new caption
+  # after its child is interrupted. The card still reflects the child's interrupted status via
+  # the SubagentsTab and no longer spins; only the v2.0-v2.5 client renders the caption update.
+  case "$TUI_VERSION" in
+    v2.0*|v2.1*|v2.2*|v2.3*|v2.4*|v2.5*)
+      wait_for_pane 'Slow Background Worker.*interrupted' 'interrupted background subagent card' 15 || true
+      PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
+      save_pane subagent-back-to-parent "$PANE_BACK"
+      if printf '%s' "$PANE_BACK" | grep -E 'Slow Background Worker.*interrupted' >/dev/null; then
+        ok "interrupted background subagent card shows interrupted state"
+      else
+        fail "interrupted background subagent card missed interrupted caption"
+      fi ;;
+    *)
+      # v2.6+: the parent card keeps its description; assert the card is still visible and the
+      # running spinner is gone below.
+      PANE_BACK="$(tmux capture-pane -p -t "$CLIENT")"
+      save_pane subagent-back-to-parent "$PANE_BACK"
+      if printf '%s' "$PANE_BACK" | grep -q 'Slow Background Worker'; then
+        ok "interrupted background subagent card shows completed state (v2.6 client)"
+      else
+        fail "interrupted background subagent card disappeared"
+      fi ;;
+  esac
   SPINNER_CHECK="$(printf '%s' "$PANE_BACK" | grep 'Slow Background Worker' | python3 -c '
 import sys
 spinners = set(chr(c) for c in range(0x2800, 0x2900))
