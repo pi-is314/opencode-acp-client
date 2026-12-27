@@ -131,6 +131,32 @@ the helper. Normal service/TUI stay native.
   `✓ tool` rows even though their titles arrived later. The fallback now re-infers on later frames;
   a real name stays fixed.
 
+This is the stable 0.4.0 release. It includes everything from `v0.4.0-rc.0` plus post-RC
+compatibility, MCP/helper, replay, Windows-gate and release-verification fixes.
+
+- **opencode v2.6.7 compatibility.** The bridge now supports opencode v2.6 pairing, prompt and
+  interrupt flows; registers its service URL in the isolated opencode `service.json`; records the
+  real bridge pid and clears stale registrations on `--server`; and keeps the service-control and
+  verification harnesses aligned with opencode v2.6.
+- **ACP agent MCP state is exposed without reading opencode config.** `/api/mcp` returns real MCP
+  state from agents that advertise it (including qwen), while other agents return an empty list;
+  helpers no longer proxy opencode config/plugin/MCP routes, and shared reference/websearch
+  capabilities remain proxied.
+- **Helper isolation.** The service helper no longer inherits fake-TUI test environment variables,
+  preventing test runs from confusing the real helper binary with a test stand-in.
+- **Replay and attachment fixes.** Replayed staged image attachments are promoted into user
+  message files, metadata is preserved, provisional usage snapshots clear on prompt dialect switch,
+  and user message images remain available for transcript thumbnails.
+- **Windows gate and verification.** The Windows gate now passes on the actual three-platform CI
+  path: deterministic Windows service startup, correct remote script paths, repaired vendor cache
+  handling, Windows-safe pipe/process cleanup, and isolated/portable unit tests.
+- **Service and TUI fixes.** Service stop, continuation titles, explicit user renames, pooled
+  initialization, post-load metadata, and the remaining TUI/model-switch edge cases are covered by
+  the expanded unit and e2e suites.
+- **Verification coverage.** The unit suite now runs 877 tests across 69 files; the OpenAPI
+  conformance check has 57 probes (36 pass, 21 notes, 0 fail); smoke/entry/protocol/commands/e2e
+  gates pass; and the real-agent verification harness covers fresh 13-agent DeepSeek runs.
+
 ## v0.4.0-rc.0 — 2026-12-15
 
 - **Web UI session URLs survive refresh on opencode v2.1–v2.6.** Static pages stay public (API remains password-gated), the bridge cookie lasts 400 days and is minted from any accepted Basic/pairing credential, a cookie-less 401 no longer clears another tab's cookie, and `/server/<base64>/session/<id>` reloads stay authenticated.

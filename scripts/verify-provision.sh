@@ -194,6 +194,12 @@ else
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
     version="$(resolve_version "$pkg")"
+    # pi-acp is only the ACP adapter; it spawns the separate `pi` coding-agent CLI. Keep both in
+    # the private prefix so a fresh run never silently borrows a globally installed `pi`.
+    if [ "$id" = "pi" ]; then
+      pi_version="$(resolve_version @earendil-works/pi-coding-agent)"
+      PKGS+=("@earendil-works/pi-coding-agent@$pi_version")
+    fi
     # Copilot 1.0.128 ships a native darwin-x64 image that aborts under macOS's
     # 4GB thread-local limit on Intel/Rosetta hosts in this harness. 1.0.127 is the last
     # verified working build; keep the override explicit and local to that package.
@@ -319,15 +325,24 @@ for id in $WANT_INSTALLERS; do
       fi ;;
     kiro)
       if [ "$PLATFORM" = "win32" ]; then
-        [ -x "$PREFIX/kiro/bin/kiro-cli" ] && { say "kiro already installed"; continue; }
+        # A previous Windows install may have left a broken kiro-cli wrapper in bin/ instead of
+        # the real executable. Reuse only a working command; otherwise repair from the installed
+        # copy under AppData or let the vendor installer put it there.
+        if [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ -x "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
+          say "kiro already installed"; continue
+        fi
         say "installing kiro (Windows PowerShell installer)"
         windows_vendor_install kiro
         [ -x "$PREFIX/kiro/bin/kiro-cli" ] || {
           found="$(find "$PREFIX/kiro" -type f -name 'kiro-cli.exe' 2>/dev/null | head -1)"
-          if [ -n "$found" ]; then
+          if [ -z "$found" ] && [ -x "$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe" ]; then
+            found="$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe"
+          fi
+          if [ -n "$found" ] && [ "$found" != "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
             mkdir -p "$PREFIX/kiro/bin"
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$found" >"$PREFIX/kiro/bin/kiro-cli"
             chmod +x "$PREFIX/kiro/bin/kiro-cli"
+            rm -f "$PREFIX/kiro/bin/kiro-cli.exe" 2>/dev/null || true
           fi
         }
         continue
@@ -411,6 +426,15 @@ EOF
         printf '#!/bin/sh\nexec node "%s/node_modules/hermes-agent/bin/hermes.js" "$@"\n' "$PREFIX" >"$PREFIX/hermes/bin/hermes"
         chmod +x "$PREFIX/hermes/bin/hermes"
         continue
+      fi
+      if ! command -v uv >/dev/null 2>&1; then
+        say "uv not found; installing it privately under $CACHE/uv"
+        mkdir -p "$CACHE/uv"
+        if ! curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR="$CACHE/uv" sh >"$PREFIX/uv-install.log" 2>&1; then
+          tail -20 "$PREFIX/uv-install.log" >&2
+          die "could not install uv for hermes (https://docs.astral.sh/uv/)"
+        fi
+        PATH="$CACHE/uv:$PATH"
       fi
       command -v uv >/dev/null 2>&1 ||
         die "uv is required to install hermes privately (https://docs.astral.sh/uv/)"

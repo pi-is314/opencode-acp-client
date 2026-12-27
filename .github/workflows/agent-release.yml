@@ -38,7 +38,7 @@ jobs:
       matrix: ${{ steps.select.outputs.matrix }}
       has_items: ${{ steps.select.outputs.has_items }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Resolve changed agents
         id: select
         shell: bash
@@ -80,14 +80,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 11.7.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: latest
       - run: pnpm install --frozen-lockfile
       - name: Configure DeepSeek provider secrets
         shell: bash
@@ -115,6 +118,7 @@ jobs:
             printf 'CODEX_MODEL=deepseek-flash\n'
             printf 'PI_PROVIDER=deepseek\n'
             printf 'PI_MODEL=deepseek-flash\n'
+            printf 'QWEN_MODEL=deepseek-flash\n'
             printf 'KIMI_MODEL=deepseek-flash\n'
             printf 'QODER_MODEL=deepseek-flash\n'
             printf 'HERMES_MODEL=deepseek-flash\n'
@@ -125,6 +129,18 @@ jobs:
             printf 'COPILOT_PROVIDER_API_KEY=${OPENAI_API_KEY}\n'
             printf 'COPILOT_MODEL=deepseek-flash\n'
           } > scripts/local/agents.env
+      - name: Configure Qoder account identity
+        if: matrix.agent == 'qoder'
+        shell: bash
+        env:
+          QODER_AUTH_USER: ${{ secrets.QODER_AUTH_USER }}
+          QODER_AUTH_MACHINE_ID: ${{ secrets.QODER_AUTH_MACHINE_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "${QODER_AUTH_USER:-}" ] && [ -n "${QODER_AUTH_MACHINE_ID:-}" ] || { echo 'QODER_AUTH_USER and QODER_AUTH_MACHINE_ID secrets are required for qoder' >&2; exit 1; }
+          mkdir -p scripts/local/configs/qoder/auth
+          printf '%s' "$QODER_AUTH_USER" > scripts/local/configs/qoder/auth/user
+          printf '%s' "$QODER_AUTH_MACHINE_ID" > scripts/local/configs/qoder/auth/machine_id
       - name: Run real agent matrix for ${{ matrix.agent }}
         env:
           AGENT: ${{ matrix.agent }}
@@ -132,18 +148,18 @@ jobs:
         run: bash scripts/verify-real-agents.sh "$AGENT"
       - name: Keep matrix evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: real-agent-${{ matrix.agent }}
           path: .artifacts/matrix-real/
           if-no-files-found: ignore
 
   mark-seen:
-    needs: real-agent
+    needs: [select, real-agent]
     if: success()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Record verified agent releases
         shell: bash
         env:

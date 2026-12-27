@@ -109,8 +109,13 @@ run_windows() {
   if ! WIN_SSH="$WIN_SSH" WIN_PORT="$WIN_PORT" WIN_DIR="$WIN_DIR" bash "$ROOT/scripts/sync-to-remote.sh" windows >/tmp/oac-sync-windows.log 2>&1; then
     tail -8 /tmp/oac-sync-windows.log; RESULTS+=("windows|FAIL|sync"); line windows FAIL "sync"; return; fi
   remote_script "$WIN_DIR" "$SUITE" > /tmp/oac-remote-windows.sh
-  "${scpcmd[@]}" -q /tmp/oac-remote-windows.sh "$WIN_SSH:C:/Users/$(whoami)/oac-remote.sh" || { RESULTS+=("windows|FAIL|scp"); line windows FAIL "scp"; return; }
-  if "${sshcmd[@]}" "$WIN_SSH" "\"C:\\Program Files\\Git\\bin\\bash.exe\" -lc \"bash /c/Users/$(whoami)/oac-remote.sh '$WIN_DIR' '$SUITE'\"" > /tmp/oac-$SUITE-windows.log 2>&1; then
+  # On Windows the remote login is the SSH account (WIN_SSH may be poet@127.0.0.1), not the
+  # macOS account running this loop. Use the SSH user for the profile path; `whoami` here is
+  # the local host user and made every Windows run fail with "C:/Users/<mac-user>" scp.
+  win_user="${WIN_SSH%@*}"
+  [ -n "$win_user" ] || win_user="$(whoami)"
+  "${scpcmd[@]}" -q /tmp/oac-remote-windows.sh "$WIN_SSH:C:/Users/$win_user/oac-remote.sh" || { RESULTS+=("windows|FAIL|scp"); line windows FAIL "scp"; return; }
+  if "${sshcmd[@]}" "$WIN_SSH" "\"C:\\Program Files\\Git\\bin\\bash.exe\" -lc \"bash /c/Users/$win_user/oac-remote.sh '$WIN_DIR' '$SUITE'\"" > /tmp/oac-$SUITE-windows.log 2>&1; then
     RESULTS+=("windows|PASS|"); line windows PASS "$SUITE"
   else
     tail -12 /tmp/oac-$SUITE-windows.log 2>/dev/null

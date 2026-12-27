@@ -490,7 +490,7 @@ describe('attachments', () => {
         attachments: [],
       });
       // And the agent still received the `Attached file: ...` path in its prompt text.
-      expect(JSON.stringify(listed.data)).toContain(stagedPath);
+      expect(JSON.stringify(listed.data)).toContain(JSON.stringify(stagedPath).slice(1, -1));
     } finally {
       deferredRemovals.push(dir);
     }

@@ -49,8 +49,9 @@ describe('a tool call whose ACP id looks like a content part', () => {
 
     const items = await messages(url, session);
     // `rich-turn` also emits its own tool, so select the adversarial one by name rather than by
-    // assuming it is the only row.
-    const tools = toolsOf(items).filter((row) => row.name === 'bash');
+    // assuming it is the only row. The bridge normalizes ACP `bash` to opencode's `shell` name so
+    // the TUI/Web/Desktop tool registries all render the Shell card.
+    const tools = toolsOf(items).filter((row) => row.name === 'shell');
     expect(tools).toHaveLength(1);
     const tool = tools[0]!;
     expect(tool.state.status).toBe('completed');

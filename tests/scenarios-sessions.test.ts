@@ -1638,22 +1638,33 @@ describe('continue-mode with nothing to continue', () => {
     // (or lists none for this directory) the launcher resolves nothing and the
     // client's own `-c` lands on an empty record; unmarked, it looks like a
     // continuation whose history silently vanished.
-    const server = new BridgeServer({
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      directory: process.cwd(),
-      port: 0,
-      env: { FAKE_ACP_MODELS: '1' },
-      continueMode: true,
-      onLog: (line) => logs.push(line),
-    });
-    servers.push(server);
-    const { host, port } = await server.listen();
-    const listed = (await (await fetch(`http://${host}:${port}/api/session`)).json()) as {
-      data: Array<{ title?: string }>;
-    };
-    expect(listed.data[0]?.title).toMatch(/^\[new conversation\] /);
-    expect(logs.some((line) => line.includes('nothing to continue'))).toBe(true);
+    // Isolate the map: earlier tests in this file share the suite map and their rows can carry a
+    // newer timestamp, which made the first list row a remembered id instead of this fresh record.
+    const mapDir = mkdtempSync(join(tmpdir(), 'oac-continue-map-'));
+    const previousMap = process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = join(mapDir, 'sessions.json');
+    try {
+      const server = new BridgeServer({
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        directory: process.cwd(),
+        port: 0,
+        env: { FAKE_ACP_MODELS: '1' },
+        continueMode: true,
+        onLog: (line) => logs.push(line),
+      });
+      servers.push(server);
+      const { host, port } = await server.listen();
+      const listed = (await (await fetch(`http://${host}:${port}/api/session`)).json()) as {
+        data: Array<{ title?: string }>;
+      };
+      expect(listed.data[0]?.title).toMatch(/^\[new conversation\] /);
+      expect(logs.some((line) => line.includes('nothing to continue'))).toBe(true);
+    } finally {
+      if (previousMap === undefined) delete process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'];
+      else process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = previousMap;
+      removeDirSync(mapDir);
+    }
   });
 });
 
