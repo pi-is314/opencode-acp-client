@@ -33,6 +33,7 @@
  *                                    session's own model — it can differ from session/new's)
  *   FAKE_ACP_CAPS_IMAGES=1           advertise image prompts
  *   FAKE_ACP_REPLY="hello"           text to stream back per prompt
+ *   FAKE_ACP_AGENT_NAME=qwen         agentInfo.name; qwen exposes its MCP status extension
  *   FAKE_ACP_CHUNKS="hel,lo"         stream in these chunks instead
  *   FAKE_ACP_THINKING=1              emit a reasoning chunk first
  *   FAKE_ACP_TOOL=1                  emit a tool_call + tool_call_update
@@ -2295,6 +2296,19 @@ async function onMessage(msg) {
         hangingPrompts.delete(sessionId)
         settle()
       }
+      return
+    }
+    case 'qwen/status/workspace/mcp': {
+      respond(msg.id, {
+        v: 1,
+        workspaceCwd: msg.params?.cwd ?? process.cwd(),
+        servers: [
+          { name: 'gcp', mcpStatus: 'connected', transport: 'http' },
+          { name: 'offline', mcpStatus: 'disconnected', error: 'connection refused' },
+          { name: 'auth', mcpStatus: 'disconnected', requiresAuth: true },
+          { name: 'disabled', mcpStatus: 'disabled', disabled: true },
+        ],
+      })
       return
     }
     default:

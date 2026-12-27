@@ -450,17 +450,26 @@ export function opencodeTarget() {
 /** Spawn the real TUI on a pseudo-terminal and keep its screen model up to date. */
 export function startTui(pty, { url, work, configDir, tag = 'tui', env = {} }) {
   const { given, target } = opencodeTarget();
+  const mergedEnv = {
+    ...process.env,
+    OPENCODE_DISABLE_AUTOUPDATE: '1',
+    OPENCODE_CONFIG_DIR: configDir,
+    ...env,
+  };
+  if (mergedEnv['XDG_STATE_HOME']) {
+    const stateOpencodeDir = join(mergedEnv['XDG_STATE_HOME'], 'opencode');
+    mkdirSync(stateOpencodeDir, { recursive: true });
+    writeFileSync(
+      join(stateOpencodeDir, 'service.json'),
+      `${JSON.stringify({ url: String(url).replace(/\/+$/, ''), pid: process.pid })}\n`,
+    );
+  }
   const term = pty.spawn(target, ['--server', url], {
     name: 'xterm-256color',
     cols: COLS,
     rows: ROWS,
     cwd: work,
-    env: {
-      ...process.env,
-      OPENCODE_DISABLE_AUTOUPDATE: '1',
-      OPENCODE_CONFIG_DIR: configDir,
-      ...env,
-    },
+    env: mergedEnv,
   });
   const screen = new Screen();
   term.onData((data) => screen.write(data));

@@ -56,7 +56,16 @@ describe('forwarding a static asset', () => {
     // origin, not that the helper is opencode.
     const helper = createServer((request, response) => {
       if (request.url === '/') {
-        response.writeHead(200, { 'content-type': 'text/html', etag: '"abc"' });
+        if (request.headers['if-none-match'] === '"abc"') {
+          response.writeHead(304, { etag: '"abc"' });
+          response.end();
+          return;
+        }
+        response.writeHead(200, {
+          'content-type': 'text/html',
+          etag: '"abc"',
+          ...(request.headers['accept-encoding']?.includes('br') ? { 'content-encoding': 'br' } : {}),
+        });
         response.end('<html>page</html>');
         return;
       }
@@ -73,6 +82,14 @@ describe('forwarding a static asset', () => {
       // cache advice is the only caching that should apply.
       expect(headers.etag).toBe('"abc"');
       expect(body).toBe('<html>page</html>');
+
+      const cached = await get('/', {
+        base: `http://127.0.0.1:${port}`,
+        headers: { 'if-none-match': '"abc"', 'accept-encoding': 'br, gzip' },
+      });
+      expect(cached.status).toBe(304);
+      expect(cached.headers.etag).toBe('"abc"');
+      expect(cached.body).toBe('');
     } finally {
       helper.close();
     }
@@ -91,7 +108,7 @@ describe('forwarding a static asset', () => {
 /** Drive one request through `forwardStatic` against a throwaway bridge-side server. */
 async function get(
   path: string,
-  options: { base: string },
+  options: { base: string; headers?: Record<string, string> },
 ): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   const server = createServer((request, response) => {
     void forwardStatic(request, response, options).catch(() => {
@@ -102,7 +119,7 @@ async function get(
   const port = (server.address() as AddressInfo).port;
   try {
     return await new Promise((resolve, reject) => {
-      const request = http.get(`http://127.0.0.1:${port}${path}`, (response) => {
+      const request = http.get(`http://127.0.0.1:${port}${path}`, { headers: options.headers }, (response) => {
         const chunks: Buffer[] = [];
         response.on('data', (chunk: Buffer) => chunks.push(chunk));
         response.on('end', () =>

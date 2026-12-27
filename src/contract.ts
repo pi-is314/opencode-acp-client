@@ -203,6 +203,8 @@ export interface Message {
   role: 'user' | 'assistant';
   /** User attachments; projected as `Session.Message.User.files` so clients can render thumbnails/files. */
   files?: UserFileAttachment[];
+  /** Client presentation metadata (`Session.Message.User.metadata`: `displayText`, `attachments`, `comments`). */
+  metadata?: Record<string, unknown>;
   parentID?: string;
   time: { created: number; completed?: number };
   error?: { name: string; message: string };

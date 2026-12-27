@@ -90,14 +90,14 @@ PRIVATE_AGENTS="claude codex qwen dsh gemini copilot pi"
 # because the first provision downloads another ~1.5 GB, and because an installer that decides to
 # write outside its flag would be the one thing this harness exists to prevent — the snapshot
 # check catches it.
-INSTALLER_AGENTS="kimi agy qoder kiro hermes"
+INSTALLER_AGENTS="kimi agy qoder kiro hermes kit"
 WANT_INSTALLERS="${OAC_VERIFY_INSTALLER_AGENTS:-kimi agy qoder kiro hermes}"
 # Same normalisation as `WANT`: a comma is what a script passes, a space is what a person types.
 WANT_INSTALLERS="${WANT_INSTALLERS//,/ }"
 # Fallback list: these can be installed privately when opted in above, but a run may also use the
 # machine's own CLI with OAC_VERIFY_ALLOW_GLOBAL=1. The matrices skip them when neither is true, and
 # always isolate their runtime state (`HERMES_HOME` / `KIRO_HOME`).
-GLOBAL_ONLY_AGENTS="qoder kimi agy hermes kiro"
+GLOBAL_ONLY_AGENTS="qoder kimi agy hermes kiro kit"
 
 ALL_THIRTEEN="claude codex qwen dsh gemini copilot pi kimi agy qoder kiro hermes"
 WANT="${OAC_VERIFY_AGENTS:-$PRIVATE_AGENTS}"
@@ -194,6 +194,12 @@ else
     pkg="$(package_for "$id")"
     [ -n "$pkg" ] || die "unknown agent '$id' (private ones: $PRIVATE_AGENTS)"
     version="$(resolve_version "$pkg")"
+    # pi-acp is only the ACP adapter; it spawns the separate `pi` coding-agent CLI. Keep both in
+    # the private prefix so a fresh run never silently borrows a globally installed `pi`.
+    if [ "$id" = "pi" ]; then
+      pi_version="$(resolve_version @earendil-works/pi-coding-agent)"
+      PKGS+=("@earendil-works/pi-coding-agent@$pi_version")
+    fi
     # Copilot 1.0.128 ships a native darwin-x64 image that aborts under macOS's
     # 4GB thread-local limit on Intel/Rosetta hosts in this harness. 1.0.127 is the last
     # verified working build; keep the override explicit and local to that package.
@@ -319,15 +325,24 @@ for id in $WANT_INSTALLERS; do
       fi ;;
     kiro)
       if [ "$PLATFORM" = "win32" ]; then
-        [ -x "$PREFIX/kiro/bin/kiro-cli" ] && { say "kiro already installed"; continue; }
+        # A previous Windows install may have left a broken kiro-cli wrapper in bin/ instead of
+        # the real executable. Reuse only a working command; otherwise repair from the installed
+        # copy under AppData or let the vendor installer put it there.
+        if [ -x "$PREFIX/kiro/bin/kiro-cli" ] || [ -x "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
+          say "kiro already installed"; continue
+        fi
         say "installing kiro (Windows PowerShell installer)"
         windows_vendor_install kiro
         [ -x "$PREFIX/kiro/bin/kiro-cli" ] || {
           found="$(find "$PREFIX/kiro" -type f -name 'kiro-cli.exe' 2>/dev/null | head -1)"
-          if [ -n "$found" ]; then
+          if [ -z "$found" ] && [ -x "$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe" ]; then
+            found="$HOME/AppData/Local/Kiro-Cli/kiro-cli.exe"
+          fi
+          if [ -n "$found" ] && [ "$found" != "$PREFIX/kiro/bin/kiro-cli.exe" ]; then
             mkdir -p "$PREFIX/kiro/bin"
             printf '#!/bin/sh\nexec "%s" "$@"\n' "$found" >"$PREFIX/kiro/bin/kiro-cli"
             chmod +x "$PREFIX/kiro/bin/kiro-cli"
+            rm -f "$PREFIX/kiro/bin/kiro-cli.exe" 2>/dev/null || true
           fi
         }
         continue
@@ -386,6 +401,20 @@ EOF
       [ -n "$KIRO_SRC" ] && [ -x "$KIRO_SRC" ] || die "the kiro installer produced no kiro-cli"
       { printf '#!/bin/sh\n'; printf 'exec "%s" "$@"\n' "$KIRO_SRC"; } >"$PREFIX/kiro/bin/kiro-cli"
       chmod +x "$PREFIX/kiro/bin/kiro-cli" ;;
+    kit)
+      [ -x "$PREFIX/kit/bin/kit" ] && { say "kit already installed"; continue; }
+      # Kit publishes prebuilt binaries for macOS arm64 and Linux x64/arm64; there is no Windows
+      # or Intel-macOS release. Do not fail a whole provision on a platform Kit does not support.
+      case "$PLATFORM/$ARCH" in
+        darwin/arm64|linux/x64|linux/arm64) ;;
+        *) say "kit: no prebuilt for $PLATFORM/$ARCH; skipped"; continue ;;
+      esac
+      say "installing kit (KIT_INSTALL_DIR=$PREFIX/kit)"
+      curl -fsSL --max-time 60 https://raw.githubusercontent.com/speakeasy-api/kit/main/install.sh -o "$PREFIX/kit-install.sh" ||
+        die "could not download the kit installer"
+      KIT_INSTALL_DIR="$PREFIX/kit" bash "$PREFIX/kit-install.sh" >"$PREFIX/kit-install.log" 2>&1 ||
+        { tail -20 "$PREFIX/kit-install.log" >&2; die "the kit installer failed"; }
+      [ -x "$PREFIX/kit/bin/kit" ] || die "the kit installer produced no kit binary" ;;
     hermes)
       [ -x "$PREFIX/hermes/bin/hermes" ] && { say "hermes already installed"; continue; }
       if [ "$PLATFORM" = "win32" ]; then
@@ -397,6 +426,15 @@ EOF
         printf '#!/bin/sh\nexec node "%s/node_modules/hermes-agent/bin/hermes.js" "$@"\n' "$PREFIX" >"$PREFIX/hermes/bin/hermes"
         chmod +x "$PREFIX/hermes/bin/hermes"
         continue
+      fi
+      if ! command -v uv >/dev/null 2>&1; then
+        say "uv not found; installing it privately under $CACHE/uv"
+        mkdir -p "$CACHE/uv"
+        if ! curl -LsSf https://astral.sh/uv/install.sh | UV_INSTALL_DIR="$CACHE/uv" sh >"$PREFIX/uv-install.log" 2>&1; then
+          tail -20 "$PREFIX/uv-install.log" >&2
+          die "could not install uv for hermes (https://docs.astral.sh/uv/)"
+        fi
+        PATH="$CACHE/uv:$PATH"
       fi
       command -v uv >/dev/null 2>&1 ||
         die "uv is required to install hermes privately (https://docs.astral.sh/uv/)"
@@ -476,6 +514,7 @@ for id in $WANT_INSTALLERS; do
     qoder) bin="$(ls -1 "$PREFIX/qoder/home/.qoder-cn/bin/qoderclicn"/qoderclicn-* 2>/dev/null | tail -1)" ;;
     kiro) bin="$PREFIX/kiro/bin/kiro-cli" ;;
     hermes) bin="$PREFIX/hermes/bin/hermes" ;;
+    kit) bin="$PREFIX/kit/bin/kit" ;;
   esac
   if [ -n "${bin:-}" ] && [ -x "$bin" ]; then
     say "$id: $bin ($("$bin" --version 2>/dev/null | head -1))"

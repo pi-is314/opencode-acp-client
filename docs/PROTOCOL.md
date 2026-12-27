@@ -271,9 +271,11 @@ becomes `cancel`. `decline` has no control in this UI, so it is never sent.
 
 ### Not implemented (404 + logged)
 
-pty, `/api/mcp` (the MCP server list), mcp connect/auth, provider oauth,
+pty, mcp connect/auth, provider oauth,
 `/session/:id/{revert,unrevert,share,init,summarize,fork,command}`,
 most `/tui/*`, `/log`, `/auth/:id`, `/find*`, `/file*`, `/experimental/tool*`.
+`/api/mcp` itself is agent-derived: empty unless the ACP agent exposes a compatible extension
+(qwen-code's `qwen/status/workspace/mcp`); `/api/mcp/resource` answers empty.
 
 Unknown `/api/*` reads answer a well-formed empty envelope rather than 404,
 because the client dereferences `.location` off response bodies unconditionally.
@@ -309,7 +311,7 @@ not opencode v2's own daemon. Screen-level evidence is the `scripts/e2e-real-tui
 | Fork | ❌ no stable ACP method; the unstable `session/fork` is not called (see ACP-MATRIX) | `/session/:id/fork` is not implemented |
 | Compact / undo / redo / `btw` side question | ❌ with a **readable refusal** (declared 409/503), never `UnexpectedStatus` | `MODE=unsupported-verb` |
 | Integrated terminal | ❌ `/terminal` answers an empty envelope; the TUI does not offer the panel in this context | patrol skips `/terminal` |
-| MCP panel | ❌ this is not an MCP host; `/api/mcp` and the connect/auth routes are not implemented | [ACP-COMPAT.md](ACP-COMPAT.md) |
+| MCP panel | ⚠️ `/api/mcp` is empty unless the agent exposes an extension (`qwen/status/workspace/mcp` for qwen-code); connect/auth routes are not implemented | [ACP-COMPAT.md](ACP-COMPAT.md) |
 | Share | ❌ opencode v2 removed session sharing; the route is not implemented | PROTOCOL "Not implemented" |
 | Provider / model list | 📖 **read-only** — projected from the agent's catalog (`GET /api/provider`, `/api/model`); the TUI cannot **create**, edit, or log in to a provider: providers belong to the agent's configuration | `modelCatalog`; `/api/integration` is empty |
 | Provider login / oauth, `find`/`file` search, most `/tui/*` | ❌ not implemented; authentication belongs to the agent (its own `authMethods`) | same list |

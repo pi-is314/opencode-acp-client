@@ -52,7 +52,9 @@ SUBCOMMANDS
   process.exit(0);
 }
 
-if (process.env.FAKE_TUI_ARGS) {
+// Only the TUI records its argv. The web-UI helper is spawned as `opencode serve` from the same
+// environment and must not overwrite the TUI's assertion file with helper flags.
+if (process.env.FAKE_TUI_ARGS && process.env.OPENCODE_ACP_CLIENT_HELPER_ACTIVE !== '1') {
   try {
     writeFileSync(process.env.FAKE_TUI_ARGS, JSON.stringify(process.argv.slice(2), null, 2));
   } catch {

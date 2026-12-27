@@ -8,6 +8,30 @@
 ---
 ---
 
+## v0.4.0 — 2026-12-27
+
+这是 0.4.0 正式版。包含 `v0.4.0-rc.0` 的全部内容，以及 RC 之后的兼容性、MCP/helper、回放、
+Windows gate 和发布验证修复。
+
+- **opencode v2.6.7 兼容。** bridge 支持 opencode v2.6 的 pairing、prompt 和 interrupt 流程；
+  在隔离的 opencode `service.json` 中登记服务 URL；记录真实 bridge pid，并在 `--server` 时
+  清理过期登记；同时保持 service 控制与验证 harness 与 opencode v2.6 对齐。
+- **暴露 ACP agent 的 MCP 状态，不再读取 opencode 配置。** `/api/mcp` 返回支持该能力的
+  agent（包括 qwen）的真实 MCP 状态，其他 agent 返回空列表；helper 不再代理 opencode
+  config/plugin/MCP 路由，共享的 reference/websearch 能力仍然代理。
+- **helper 隔离。** service helper 不再继承 fake-TUI 测试环境变量，避免测试运行把真实 helper
+  误认为测试替身。
+- **回放与附件修复。** 回放中的 staged 图片附件会提升为用户消息文件并保留元数据；prompt
+  dialect 切换时清理 provisional usage 快照；用户消息图片保留用于 transcript 缩略图。
+- **Windows gate 与验证。** Windows gate 现在能在正式三平台验证路径上通过：Windows service
+  启动确定化、修正远程脚本路径、修复 vendor 缓存处理、Windows 安全的 pipe/进程清理，以及
+  隔离且可移植的单元测试。
+- **Service 与 TUI 修复。** 覆盖 service stop、continue 标题、显式用户重命名、pooled
+  初始化、load 后元数据，以及剩余的 TUI/模型切换边界情况。
+- **验证覆盖。** 单元测试为 69 个文件、877 个测试；OpenAPI 一致性检查为 57 个探针
+  （36 pass、21 note、0 fail）；smoke/entry/protocol/commands/e2e gate 全部通过；real-agent
+  验证 harness 支持 fresh 13-agent DeepSeek 运行。
+
 ## v0.4.0-rc.0 — 2026-12-15
 
 - **ACP v2（Preview）作为 v1 的 opt-in 同时支持。** `--acp-v2`（或

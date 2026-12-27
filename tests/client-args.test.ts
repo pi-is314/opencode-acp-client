@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { removeDirSync } from './remove-dir.js';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -6,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { parseArgs, parseServiceConfigInvocation, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
+import { parseArgs, parseServiceConfigInvocation, clientArgs, findExecutable, resumeCommand, isolatedTuiRoots, prepareTuiEnv, writeTuiServiceRegistration, clearTuiServiceRegistration, resolveBridgePid, resolveSessionId, epilogueSessionId, firstResolvableSessionId, epilogueLine, epilogueWordmark, newestContinueEntry, printHelp } from '../src/index.js';
 
 function parsed(extra: string[]): ReturnType<typeof parseArgs> {
   return parseArgs([...extra, '--', 'some-agent', '--flag']);
@@ -447,6 +448,146 @@ describe('TUI state isolation from a native opencode install', () => {
     const isolated = withEnv({ OPENCODE_ACP_CLIENT_ISOLATED_CONFIG: '1' }, () => isolatedTuiRoots());
     expect(isolated!['OPENCODE_CONFIG_DIR']).toMatch(/\.opencode-acp-client[/\\]opencode[/\\]config-root$/);
     expect(withEnv({ OPENCODE_ACP_CLIENT_SHARED_STATE: '1' }, () => isolatedTuiRoots())).toBeUndefined();
+  });
+
+  it('writes opencode service.json in the isolated state root so v2.6+ keeps using tabs.json across port changes', () => {
+    const stateHome = mkdtempSync(join(tmpdir(), 'oac-tui-svc-'));
+    try {
+      const daemonPid = process.pid + 10_000;
+      const file = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:36969/', { env: {}, pid: daemonPid });
+      expect(file).toBe(join(stateHome, 'opencode', 'service.json'));
+      const first = JSON.parse(readFileSync(file, 'utf8')) as { url: string; pid: number };
+      expect(first.url).toBe('http://127.0.0.1:36969');
+      expect(first.pid).toBe(daemonPid);
+      if (process.platform !== 'win32') {
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+
+      // A bridge restart on a new port updates the registration in place; omitted/invalid pid falls back to process.pid.
+      writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', { env: {} });
+      const second = JSON.parse(readFileSync(file, 'utf8')) as { url: string; pid: number };
+      expect(second.url).toBe('http://127.0.0.1:41234');
+      expect(second.pid).toBe(process.pid);
+
+      writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', { env: {}, pid: 0 });
+      expect((JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid).toBe(process.pid);
+
+      // Custom OPENCODE_TUI_CHANNEL (including "") matches opencode's ServiceConfig.filename.
+      const custom = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', {
+        env: { OPENCODE_TUI_CHANNEL: 'preview/a' },
+        pid: daemonPid,
+      });
+      expect(custom).toBe(join(stateHome, 'opencode', 'service-preview-a.json'));
+      expect(JSON.parse(readFileSync(custom, 'utf8'))).toEqual({ url: 'http://127.0.0.1:41234', pid: daemonPid });
+
+      const blank = writeTuiServiceRegistration(stateHome, 'http://127.0.0.1:41234', {
+        env: { OPENCODE_TUI_CHANNEL: '' },
+      });
+      expect(blank).toBe(join(stateHome, 'opencode', 'service-.json'));
+
+      // clearTuiServiceRegistration removes only the matching channel file and is a no-op when absent.
+      clearTuiServiceRegistration(stateHome, { OPENCODE_TUI_CHANNEL: 'preview/a' });
+      expect(existsSync(custom)).toBe(false);
+      expect(existsSync(file)).toBe(true);
+      clearTuiServiceRegistration(stateHome, { OPENCODE_TUI_CHANNEL: 'preview/a' });
+    } finally {
+      rmSync(stateHome, { recursive: true, force: true });
+    }
+  });
+
+  it('prepareTuiEnv writes bridge pid for agent launches, clears stale registration on --server, and never touches shared state', () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'oac-tui-env-'));
+    const sharedXdg = mkdtempSync(join(tmpdir(), 'oac-shared-xdg-'));
+    try {
+      const daemonPid = process.pid + 20_000;
+      const baseEnv = {
+        ...process.env,
+        OPENCODE_ACP_CLIENT_STATE: stateDir,
+        XDG_STATE_HOME: sharedXdg,
+      };
+      const agentArgs = parseArgs(['--', 'agy', 'acp']);
+      const env = prepareTuiEnv(agentArgs, 'opencode', 'http://127.0.0.1:36969', {
+        env: baseEnv,
+        pid: daemonPid,
+      });
+      expect(env).toBeDefined();
+      const isolatedReg = join(env!['XDG_STATE_HOME']!, 'opencode', 'service.json');
+      expect(JSON.parse(readFileSync(isolatedReg, 'utf8'))).toEqual({
+        url: 'http://127.0.0.1:36969',
+        pid: daemonPid,
+      });
+
+      // Explicit --server with the SAME isolated state root (e.g. backfilled agentCommand) and
+      // even the SAME URL must clear the stale service.json so v2.6+ preserves per-server scoping.
+      const serverSameAgent = { ...agentArgs, serverUrl: 'http://127.0.0.1:36969' };
+      const serverSameAgentEnv = prepareTuiEnv(serverSameAgent, 'opencode', 'http://127.0.0.1:36969', {
+        env: baseEnv,
+      });
+      expect(serverSameAgentEnv).toBeDefined();
+      expect(serverSameAgentEnv!['XDG_STATE_HOME']).toBe(env!['XDG_STATE_HOME']);
+      expect(existsSync(isolatedReg)).toBe(false);
+
+      // Same stale-cleanup behavior for custom OPENCODE_TUI_CHANNEL.
+      const channelEnv = { ...baseEnv, OPENCODE_TUI_CHANNEL: 'preview/a' };
+      const customEnv = prepareTuiEnv(agentArgs, 'opencode', 'http://127.0.0.1:36969', {
+        env: channelEnv,
+        pid: daemonPid,
+      });
+      const customReg = join(customEnv!['XDG_STATE_HOME']!, 'opencode', 'service-preview-a.json');
+      expect(existsSync(customReg)).toBe(true);
+      prepareTuiEnv(serverSameAgent, 'opencode', 'http://127.0.0.1:36969', { env: channelEnv });
+      expect(existsSync(customReg)).toBe(false);
+
+      // Explicit --server with no agentCommand never creates service.json.
+      const serverArgs = parseArgs(['--server', 'http://127.0.0.1:5000']);
+      const serverEnv = prepareTuiEnv(serverArgs, 'opencode', 'http://127.0.0.1:5000', { env: baseEnv });
+      expect(serverEnv).toBeDefined();
+      expect(existsSync(join(serverEnv!['XDG_STATE_HOME']!, 'opencode', 'service.json'))).toBe(false);
+
+      // Shared state must never create OR delete the user's native ~/.local/state/opencode/service.json.
+      const sharedReg = join(sharedXdg, 'opencode', 'service.json');
+      mkdirSync(dirname(sharedReg), { recursive: true });
+      writeFileSync(sharedReg, '{"url":"http://127.0.0.1:9999","pid":123}\n');
+      const sharedEnv = prepareTuiEnv(agentArgs, 'opencode', 'http://127.0.0.1:36969', {
+        env: { ...baseEnv, OPENCODE_ACP_CLIENT_SHARED_STATE: '1' },
+        pid: daemonPid,
+      });
+      expect(sharedEnv).toBeUndefined();
+      const sharedServerEnv = prepareTuiEnv(serverSameAgent, 'opencode', 'http://127.0.0.1:36969', {
+        env: { ...baseEnv, OPENCODE_ACP_CLIENT_SHARED_STATE: '1' },
+      });
+      expect(sharedServerEnv).toBeUndefined();
+      expect(JSON.parse(readFileSync(sharedReg, 'utf8'))).toEqual({
+        url: 'http://127.0.0.1:9999',
+        pid: 123,
+      });
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(sharedXdg, { recursive: true, force: true });
+    }
+  });
+
+  it('resolveBridgePid prefers explicit attachPid and falls back to /api/info pid', async () => {
+    const remotePid = process.pid + 30_000;
+    const server = createServer((req, res) => {
+      if (req.url === '/api/info') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ pid: remotePid }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('unexpected server address');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      expect(await resolveBridgePid(url, 77777)).toBe(77777);
+      expect(await resolveBridgePid(url, undefined)).toBe(remotePid);
+      expect(await resolveBridgePid(undefined, undefined)).toBe(process.pid);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

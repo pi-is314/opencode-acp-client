@@ -50,9 +50,29 @@ describe('a 401 must not raise the browser\'s login dialog', () => {
     if (address) {
       expect(response.status).toBe(401);
       expect(response.headers.get('www-authenticate')).toBeNull();
+      const body = (await response.json()) as { _tag?: string; error?: string };
+      expect(body._tag).toBe('UnauthorizedError');
+      expect(body.error).toBe('authentication required');
     } else {
       expect(response.status).toBe(200);
     }
+  });
+
+  it('answers 403 ForbiddenError JSON for a disallowed cross-site origin and serves empty session asset page', async () => {
+    const { port } = await start('secret');
+    const forbidden = await fetch(`http://127.0.0.1:${port}/api/info`, {
+      headers: { origin: 'https://evil.example' },
+    });
+    expect(forbidden.status).toBe(403);
+    expect(await forbidden.json()).toMatchObject({ _tag: 'ForbiddenError' });
+
+    const asset = await fetch(`http://127.0.0.1:${port}/api/experimental/session/ses_1/asset`);
+    expect(asset.status).toBe(200);
+    expect(await asset.json()).toMatchObject({
+      data: [],
+      counts: { image: 0, video: 0, audio: 0, document: 0 },
+      cursor: { next: null },
+    });
   });
 });
 

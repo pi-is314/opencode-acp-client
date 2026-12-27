@@ -1,1 +1,12 @@
-{}
+{
+  "claude": "v0.120.1",
+  "codex": "v2.18.0",
+  "qwen": "v0.32.0",
+  "dsh": "dsh-v0.4.0-rc.1",
+  "copilot": "v1.0.130-12",
+  "pi": "v0.0.36",
+  "kimi": "@moonshot-ai/kimi-code@2.11.0",
+  "qoder": "v1.2.6",
+  "hermes": "canary.20261227T064431Z-v1.1.1",
+  "opencode": "v2.6.7"
+}

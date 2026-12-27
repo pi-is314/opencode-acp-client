@@ -15,16 +15,11 @@
  * shape change degrades instead of producing `undefined/[...]` model ids.
  */
 /**
- * The TUI's MCP panel reads `/api/mcp`; ACP has no agent→client MCP list, so the
- * bridge reports the servers configured in the same opencode config the agent
- * reads. This is display metadata only (the agent owns the actual connection):
- * `disabled` is read from the config, everything else is shown as connected.
+ * Where opencode's own config lives, for the few UI-shape routes (`/api/config`) that need a
+ * document path. ACP agent MCP configuration is deliberately not read here: the TUI's MCP
+ * panel must reflect the agent's own state, or be empty, never an unrelated opencode config.
  */
 function opencodeConfigBase(): string {
-  // ★ In a `desktop --root` sandbox, the desktop and the helper read this config directory
-  // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`), so the bridge's own config-reading routes must read the
-  // SAME one. Without this, `/api/mcp` reported the user's real opencode servers inside the
-  // sandbox — a leak that contradicts the profile isolation.
   const sandbox = process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'];
   if (sandbox) return join(sandbox, 'opencode');
   return process.env.XDG_CONFIG_HOME
@@ -32,23 +27,46 @@ function opencodeConfigBase(): string {
     : join(homedir(), '.config', 'opencode');
 }
 
-function configuredMcpServers(): Array<{ name: string; status: { status: 'connected' | 'disabled' } }> {
-  const base = opencodeConfigBase();
-  const file = process.env.OPENCODE_CONFIG ?? join(base, 'opencode.json');
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as {
-      mcp?: Record<string, { disabled?: unknown } | null>;
-    };
-    return Object.entries(raw.mcp ?? {}).flatMap(([name, entry]) => {
-      if (!entry || typeof entry !== 'object') return [];
-      return [{ name, status: { status: entry.disabled === true ? 'disabled' : 'connected' } }];
-    });
-  } catch {
-    return [];
-  }
+const CONTEXT_WINDOW_FALLBACK = 1_000_000;
+
+function mapQwenMcpStatus(payload: unknown): McpServerLike[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const servers = (payload as { servers?: unknown }).servers;
+  if (!Array.isArray(servers)) return [];
+  const failed = (error: unknown): string => (typeof error === 'string' && error ? error : 'MCP server failed');
+  return servers.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const server = entry as Record<string, unknown>;
+    if (typeof server['name'] !== 'string' || !server['name']) return [];
+    const rawStatus = typeof server['mcpStatus'] === 'string'
+      ? server['mcpStatus']
+      : typeof server['status'] === 'string'
+        ? server['status']
+        : '';
+    const disabled = server['disabled'] === true || rawStatus === 'disabled' || rawStatus === 'disabled' && server['disabledReason'] === 'config';
+    const status: McpServerLike['status'] = disabled
+      ? { status: 'disabled' }
+      : rawStatus === 'connected' || rawStatus === 'ok'
+        ? { status: 'connected' }
+        : rawStatus === 'connecting' || rawStatus === 'pending' || rawStatus === 'warning'
+          ? { status: 'pending' }
+          : rawStatus === 'needs_auth' || server['requiresAuth'] === true
+            ? { status: 'needs_auth', error: failed(server['authenticationError'] ?? server['error']) }
+            : { status: 'failed', error: failed(server['error'] ?? server['hint'] ?? server['disabledReason']) };
+    return [{ name: server['name'], status }];
+  });
 }
 
-const CONTEXT_WINDOW_FALLBACK = 1_000_000;
+type McpServerLike = {
+  name: string;
+  status:
+    | { status: 'connected' }
+    | { status: 'pending' }
+    | { status: 'disabled' }
+    | { status: 'failed'; error: string }
+    | { status: 'needs_auth'; error: string };
+  title?: string;
+};
 
 /** Exported for the tests: the accepted spellings are the contract with agents. */
 export function modelValueParts(value: string): { providerID?: string; modelID: string } {
@@ -460,6 +478,7 @@ export class BridgeServer {
   >();
   /** Serialized empty-inbox turn-end config reconciliation promises per session id. */
   private readonly pendingTurnEndFlush = new Map<string, Promise<void>>();
+  private readonly mcpStatusCache = new Map<string, { expires: number; value: McpServerLike[] }>();
   /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
@@ -834,8 +853,14 @@ export class BridgeServer {
     const corsOrigins = this.options.corsOrigins;
     if (!isAllowedRequestOrigin(requestOrigin, req.headers.host, corsOrigins)) {
       this.log(`[bridge] refused a cross-site request from ${requestOrigin} (${method} ${path})`);
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('cross-site request refused');
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          _tag: 'ForbiddenError',
+          message: 'Cross-site requests to the API are not allowed',
+          error: 'cross-site request refused',
+        }),
+      );
       return;
     }
     if (requestOrigin && isAllowedCorsOrigin(requestOrigin, corsOrigins)) {
@@ -905,12 +930,22 @@ export class BridgeServer {
         // with the link's token valid — the browser was presenting an old value. Clearing it here
         // makes the next click on the pairing link self-heal instead of 401ing until the user finds
         // the site data by hand.
-        res.writeHead(401, {
-          'content-type': 'application/json',
-          'set-cookie': `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`,
-        });
-        res.end(JSON.stringify({ error: 'authentication required' }));
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (hasOurs) {
+          headers['set-cookie'] = `${AUTH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict`;
+        }
+        res.writeHead(401, headers);
+        res.end(
+          JSON.stringify({
+            _tag: 'UnauthorizedError',
+            message: 'Authentication required',
+            error: 'authentication required',
+          }),
+        );
         return;
+      }
+      if (this.options.webPassword && !cookieMatches(req, this.cookieSecret())) {
+        res.setHeader('set-cookie', authCookieHeader(req, cookieValue(this.cookieSecret())));
       }
     }
 
@@ -940,24 +975,18 @@ export class BridgeServer {
       return;
     }
 
-    // ★ In a `desktop --root` sandbox, the desktop and the helper share ONE config directory
-    // (`OPENCODE_ACP_CLIENT_HELPER_CONFIG`). Config and plugin management are therefore sandbox
-    // state, not agent state: proxy them to the same helper the desktop reads. Outside a sandbox
-    // (TUI/normal service) they stay native — the TUI must not need a helper to start.
+    // ★ Shared machine-local capabilities (reference search and websearch) may be proxied to the
+    // helper. opencode's own configuration state (config/plugins/MCP) is deliberately NOT in this
+    // family: it must stay the bridge's synthetic/agent-derived answer, never the helper's state.
+    // In a `desktop --root` sandbox the helper shares the sandbox config directory, but only
+    // these public capabilities are proxied; config/plugin/MCP routes stay native above.
     if (this.isSandboxConfigRoute(path, method)) {
       const helper = await this.webProxyBase();
       if (helper) {
-        if (path === '/api/config' && method === 'GET') {
-          // Read + merge: the helper's config document carries the sandbox's theme/plugins/etc., but
-          // its `info.model` is an opencode model; the desktop would then send that model to OUR
-          // bridge. Keep everything else, replace/omit the model with the ACP catalog's.
-          if (await this.proxySandboxConfig(helper, res)) return;
-        } else {
-          await this.proxyLocal(req, res, helper);
-          return;
-        }
+        await this.proxyLocal(req, res, helper);
+        return;
       }
-      // No helper (or it failed): fall through to the native/empty answers below.
+      // No helper: fall through to the native/empty answers below.
     }
 
     const body = method === 'POST' || method === 'PATCH' ? await readJson(req) : undefined;
@@ -1299,6 +1328,17 @@ export class BridgeServer {
     // `/export` fetch the whole transcript through it. Routed through the session handler
     // so it can serve the merged view instead of the generic array fallback (an array made
     // the client dereference `transcript.info` on an Array and fail every copy).
+    const assetMatch = /^\/api\/experimental\/session\/([^/]+)\/asset$/.exec(path);
+    if (assetMatch && method === 'GET') {
+      json({
+        location: { directory: envelopeDirectory },
+        data: [],
+        counts: { image: 0, video: 0, audio: 0, document: 0 },
+        cursor: { next: null },
+      });
+      return;
+    }
+
     const exportMatch = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
     if (exportMatch && method === 'GET') {
       await this.handleSessionRoute(
@@ -1878,13 +1918,15 @@ export class BridgeServer {
       located([]);
       return;
     }
-    // v2.1's TUI reads the MCP list during startup (v2.0 used `/mcp`). An empty
-    // list is honest — the bridge runs no MCP — and an unhandled route here makes
-    // the startup burst look incomplete.
+    // v2.1's TUI reads the MCP list during startup (v2.0 used `/mcp`). ACP has no standard
+    // agent→client MCP list, so the only truthful sources are agent-specific extensions we
+    // know (currently qwen's `qwen/status/workspace/mcp`); otherwise the list is empty — never
+    // the user's unrelated opencode config.
     if (path === '/api/mcp') {
-      located(configuredMcpServers());
+      located(await this.mcpServersForDirectory(envelopeDirectory));
       return;
     }
+
     if (path === '/api/mcp/resource') {
       located({ resources: [], templates: [] });
       return;
@@ -2132,72 +2174,17 @@ export class BridgeServer {
   ].join('\n');
 
   /**
-   * Local opencode features that belong to the sandbox when one is active: config/plugins, MCP,
-   * reference search and websearch. They read/write the same sandbox profile the desktop and the
-   * helper use. Agent/session/model/project routes are deliberately absent — they are this bridge's.
+   * Shared machine-local capabilities that may be proxied to the helper when one is active:
+   * reference search and websearch. opencode's own config/plugin/MCP state is deliberately NOT
+   * proxied — those routes stay the bridge's native/ACP-derived answers.
    */
   private isSandboxConfigRoute(path: string, method: string): boolean {
     if (!process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']) return false;
     return (
-      (path === '/api/config' && method === 'GET') ||
-      (path === '/api/config/shell' && method === 'GET') ||
-      (path === '/api/experimental/config' && method === 'PATCH') ||
-      (path === '/api/plugin' && method === 'GET') ||
-      (path === '/api/plugin/check' && method === 'POST') ||
-      (path === '/api/plugin/gui' && method === 'GET') ||
-      (path === '/api/plugin/update' && method === 'POST') ||
-      (path === '/api/mcp' && method === 'GET') ||
-      (path === '/api/mcp/resource' && method === 'GET') ||
-      /^\/api\/experimental\/mcp\/[^/]+(?:\/(?:connect|disconnect|app\/call|app\/resource))?$/.test(path) ||
       (path === '/api/reference' && method === 'GET') ||
       (path === '/api/websearch' && method === 'POST') ||
       (path === '/api/websearch/provider' && method === 'GET')
     );
-  }
-
-  /**
-   * Proxy `GET /api/config`, keeping the sandbox document but replacing its model with ours.
-   *
-   * Returns false when the helper did not answer, so the caller falls back to the native document.
-   */
-  private async proxySandboxConfig(helper: string, res: http.ServerResponse): Promise<boolean> {
-    try {
-      const target = new URL('/api/config', helper);
-      const authorization = BridgeServer.helperAuthorization(target);
-      target.username = '';
-      target.password = '';
-      const upstream = await fetch(target, {
-        ...(authorization ? { headers: { authorization } } : {}),
-      });
-      if (!upstream.ok) return false;
-      const data = (await upstream.json()) as unknown;
-      const models = this.modelCatalog().models.filter((model) => this.isRealModel(model));
-      const first = models[0];
-      const patched = Array.isArray(data)
-        ? data.map((entry) => {
-            if (!entry || typeof entry !== 'object') return entry;
-            const document = entry as { type?: unknown; info?: unknown };
-            if (document.type !== 'document' || !document.info || typeof document.info !== 'object') {
-              return entry;
-            }
-            const info = { ...(document.info as Record<string, unknown>) };
-            delete info['model'];
-            if (first) {
-              info['model'] = {
-                providerID: String(first['providerID']),
-                model: String(first['modelID'] ?? first['id']),
-              };
-            }
-            return { ...document, info };
-          })
-        : data;
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(patched));
-      return true;
-    } catch (error) {
-      this.log(`[local-proxy] GET /api/config -> ${String(error)}`);
-      return false;
-    }
   }
 
   /** Paths whose state is the MACHINE, not this bridge's sessions: safe to hand to opencode's server. */
@@ -2430,32 +2417,10 @@ export class BridgeServer {
       return;
     }
 
-    const password = this.options.webPassword;
-    const isPage = path === '/' || path === '/index.html';
-    // The worker script is how a stale client gets UNSTUCK, so it must never need a credential.
-    const isWorker = path === '/sw.js';
-    if (password && !isLoopback(req) && !isWorker) {
-      if (!passwordAccepted(req, password) && !cookieMatches(req, this.cookieSecret())) {
-        // ★ Say WHICH credential was missing, without ever printing one. "no password" could not
-        // distinguish "the browser sent nothing" from "it sent a cookie the browser then replaced"
-        // — and that difference is the whole question when a token link 401s.
-        const said = {
-          cookie: req.headers.cookie ? 'yes' : 'no',
-          referer: typeof req.headers.referer === 'string' ? (/auth_token=/.test(req.headers.referer) ? 'token' : 'plain') : 'none',
-          basic: req.headers.authorization ? 'yes' : 'no',
-          query: (req.url ?? '').includes('auth_token=') ? 'yes' : 'no',
-        };
-        this.log(
-          `[web] 401 ${method} ${path} (no password from ${req.socket.remoteAddress ?? '?'}; ` +
-            `query=${said.query} cookie=${said.cookie} referer=${said.referer} basic=${said.basic})`,
-        );
-        // Same reasoning as the `/api/*` gate above: no Basic challenge, so a browser cannot raise
-        // the native login dialog. The page's own text is the whole answer.
-        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Authentication required\n');
-        return;
-      }
-    }
+    // Static assets and the SPA page are public, exactly as on a real opencode server and per
+    // docs/WEB-UI.md §4.2: every `/api/*` route is already password-gated above, and a browser
+    // must be able to paint its own sign-in screen / recover from a stored pairing token after a
+    // reloaded `/server/<server>/session/<id>` URL.
     // Credentials in the helper URL are for `/api/*`; the page's static bytes are public, and a
     // URL with userinfo would make `fetch` reject the request.
     let staticBase = proxy;
@@ -2469,7 +2434,7 @@ export class BridgeServer {
     }
     const status = await forwardStatic(req, res, { base: staticBase });
     // One line per asset is noise; the page itself and anything that failed is worth seeing.
-    if (isPage || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
+    if (path === '/' || path === '/index.html' || status >= 400) this.log(`[web] ${status} ${method} ${path}`);
   }
 
   private async handleSessionRoute(
@@ -4782,9 +4747,12 @@ export class BridgeServer {
       .filter((b) => b.type === 'text' && typeof b.text === 'string')
       .map((b) => String(b.text))
       .join('');
+    const { files: storedFiles, promotedPaths } = resolveUserAttachments(payload);
+    const displayPromptText = stripPromotedAttachmentLines(promptText, promotedPaths);
+    const userMetadata = normalizeUserMetadata(payload.metadata, promotedPaths);
     // Name the session after what the user actually asked. The agent's own title
     // wins if it ever arrives; a rename in the client wins immediately.
-    this.deriveTitle(record, promptText);
+    this.deriveTitle(record, displayPromptText || promptText);
     const requested = payload.delivery === 'queue' ? 'queue' : 'steer';
     // ACP has no "steer into the running turn": the only truthful reading of a
     // follow-up sent mid-turn is "after this one". The TUI sends `delivery: "steer"`
@@ -4795,11 +4763,11 @@ export class BridgeServer {
     const busy = record.busy || this.promptsInFlight.has(record.session.id);
     const delivery = busy ? 'queue' : requested;
     const inboxPayload = {
-      text: promptText,
-      ...(payload.files && payload.files.length > 0 ? { files: payload.files } : {}),
+      text: displayPromptText,
+      ...(storedFiles.length > 0 ? { files: storedFiles } : {}),
       ...(payload.agents && payload.agents.length > 0 ? { agents: payload.agents } : {}),
       ...(payload.skills && payload.skills.length > 0 ? { skills: payload.skills } : {}),
-      ...(payload.metadata !== undefined ? { metadata: payload.metadata } : {}),
+      ...(userMetadata !== undefined ? { metadata: userMetadata } : {}),
     };
     const inboxUser = (created: number) => ({
       id: userId,
@@ -4818,7 +4786,7 @@ export class BridgeServer {
       data: {
         sessionID: record.session.id,
         inboxID: userId,
-        item: { type: 'user', payload: { text: promptText }, delivery },
+        item: { type: 'user', payload: inboxPayload, delivery },
       },
       location: this.location,
     });
@@ -4830,12 +4798,12 @@ export class BridgeServer {
       answer(inboxUser((existingUser as { time?: { created?: number } }).time?.created ?? Date.now()));
       return;
     }
-    const storedFiles = storedUserFiles(payload);
     const userMessage = {
       id: userId,
       sessionID: record.session.id,
       role: 'user' as const,
       ...(storedFiles.length > 0 ? { files: storedFiles } : {}),
+      ...(userMetadata !== undefined ? { metadata: userMetadata } : {}),
       time: { created: Date.now(), completed: Date.now() },
     };
     this.state.addMessage(record, userMessage);
@@ -4851,7 +4819,7 @@ export class BridgeServer {
         sessionID: record.session.id,
         messageID: userId,
         type: 'text',
-        text: block.text,
+        text: stripPromotedAttachmentLines(block.text, promotedPaths),
         time: { start: Date.now(), end: Date.now() },
       };
       // Store it as well as stream it. A client reading the transcript gets no
@@ -6462,6 +6430,52 @@ export class BridgeServer {
       await this.ensureAgent(pending);
     } catch (err) {
       this.log(`[bridge] could not resolve ${reason}: ${String(err)}`);
+    }
+  }
+
+  /**
+   * The opencode `/api/mcp` list. ACP has no standard query — only agent-specific extensions
+   * do, so this is a compatibility layer, never a fallback to the user's opencode config.
+   * Currently supported: qwen-code's `qwen/status/workspace/mcp`.
+   */
+  private async mcpServersForDirectory(directory: string): Promise<McpServerLike[]> {
+    const records = this.state
+      .all()
+      .filter((candidate) => (candidate.directory ?? this.options.directory) === directory);
+    let entry: { record: SessionRecord; agent: AcpClient } | undefined;
+    for (const record of records) {
+      const agent = this.agents.get(record.session.id);
+      if (agent) {
+        entry = { record, agent };
+        break;
+      }
+    }
+    if (!entry) {
+      // Match `/api/command`: a location whose session exists but has not started yet would
+      // otherwise show an empty MCP panel forever. Start ONE session, never every remembered tab.
+      const starter = records.find((candidate) => !candidate.acpSessionId) ?? records[0];
+      if (starter) {
+        try {
+          const started = await this.ensureAgent(starter);
+          entry = { record: starter, agent: started.agent };
+        } catch (error) {
+          this.log(`[bridge] could not start the agent for its MCP list: ${String(error)}`);
+        }
+      }
+    }
+    if (!entry || !entry.agent.capabilities.qwenMcpStatus) return [];
+
+    const cacheKey = `${directory}\u0000${agentBindingKey(entry.record.agent ?? this.agentBinding())}`;
+    const cached = this.mcpStatusCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    try {
+      const status = await entry.agent.qwenWorkspaceMcpStatus(directory);
+      const value = mapQwenMcpStatus(status);
+      this.mcpStatusCache.set(cacheKey, { expires: Date.now() + 5_000, value });
+      return value;
+    } catch (error) {
+      this.log(`[bridge] MCP status probe failed (${entry.agent.capabilities.agentName}): ${String(error)}`);
+      return [];
     }
   }
 
@@ -8706,7 +8720,15 @@ export function toSessionMessage(
   defaultModel?: { providerID: string; modelID: string },
 ): Record<string, unknown> {
   if (entry.role === 'user') {
-    return { id: specMessageId(entry.id), type: 'user', text: entry.text, time: { created: entry.created } };
+    const { files, promotedPaths } = resolveUserAttachments({ text: entry.text });
+    const text = stripPromotedAttachmentLines(entry.text, promotedPaths);
+    return {
+      id: specMessageId(entry.id),
+      type: 'user',
+      text,
+      ...(files.length > 0 ? { files } : {}),
+      time: { created: entry.created },
+    };
   }
   const chosen = entry.model ?? record.model ?? defaultModel;
   const model = chosen
@@ -9324,26 +9346,49 @@ export function unsupportedAttachments(payload: PromptBody): string[] {
     .map((file) => file.name ?? file.mime ?? 'attachment');
 }
 
+function parseImageDataUri(
+  uri: string,
+  inputMime = '',
+  name = 'attachment',
+): { data: string; mime: string } | undefined {
+  if (!uri.startsWith('data:')) return undefined;
+  const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(uri);
+  if (!match) return undefined;
+  const mime = inputMime || match[1] || guessImageMime(name);
+  if (!/^image\//i.test(mime)) return undefined;
+  const payload = match[3] ?? '';
+  const data = match[2] ? payload : Buffer.from(decodeURIComponent(payload)).toString('base64');
+  return data ? { data, mime } : undefined;
+}
+
 /** Does this attachment have a route to the agent? (see unsupportedAttachments) */
 function isForwardableAttachment(file: { data?: string; uri?: string; mime?: string; name?: string }): boolean {
   const mime = file.mime ?? '';
   if (typeof file.data === 'string' && file.data && /^image\//i.test(mime)) return true;
+  if (typeof file.uri === 'string' && parseImageDataUri(file.uri, mime, file.name)) return true;
   if (typeof file.uri === 'string' && file.uri.startsWith('file://')) return true;
   return false;
 }
 
 /**
  * Canonical user attachments stored on a user message and projected back as
- * `Session.Message.User.files`. The TUI/Web UI use that field for image
- * thumbnails and attachment cards; keeping only the text lines leaves the
- * "Attached file: /tmp/…" path visible after every reload.
+ * `Session.Message.User.files`, plus the local image paths promoted from
+ * `metadata.attachments` / `Attached file: \`/tmp/uploads/…\`` lines so the
+ * TUI and Web UI render image thumbnails instead of raw temporary file paths.
  */
-export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
+export function resolveUserAttachments(payload: PromptBody): {
+  files: UserFileAttachment[];
+  promotedPaths: Set<string>;
+} {
   const result: UserFileAttachment[] = [];
+  const promotedPaths = new Set<string>();
   for (const file of payload.files ?? []) {
     const name = file.name ?? file.mime ?? 'attachment';
     const inputMime = file.mime ?? '';
-    const makeSource = (): UserFileAttachment['source'] => ({ type: 'inline' });
+    const makeSource = (): UserFileAttachment['source'] =>
+      file.source?.type === 'uri' && typeof file.source.uri === 'string' && file.source.uri
+        ? { type: 'uri', uri: file.source.uri }
+        : { type: 'inline' };
     try {
       if (typeof file.data === 'string' && file.data) {
         result.push({
@@ -9357,13 +9402,11 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
         continue;
       }
       if (typeof file.uri === 'string' && file.uri.startsWith('data:')) {
-        const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(file.uri);
-        if (match) {
-          const mime = inputMime || match[1] || guessImageMime(name);
-          const data = match[2] ? match[3]! : Buffer.from(decodeURIComponent(match[3]!)).toString('base64');
+        const parsed = parseImageDataUri(file.uri, inputMime, name);
+        if (parsed) {
           result.push({
-            data,
-            mime,
+            data: parsed.data,
+            mime: parsed.mime,
             source: makeSource(),
             name: file.name,
             ...(file.description !== undefined ? { description: file.description } : {}),
@@ -9380,7 +9423,7 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
           result.push({
             data: bytes.toString('base64'),
             mime: inputMime || guessImageMime(name),
-            source: makeSource(),
+            source: { type: 'inline' },
             name: file.name,
             ...(file.description !== undefined ? { description: file.description } : {}),
             ...(file.mention !== undefined ? { mention: file.mention } : {}),
@@ -9402,7 +9445,87 @@ export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
       // An unreadable attachment must not fail the prompt; promptParts already logs it.
     }
   }
-  return result;
+
+  const tryPromoteImagePath = (rawPath: string, rawName?: string, rawMime?: string): void => {
+    if (!rawPath || promotedPaths.has(rawPath) || !isAbsolute(rawPath)) return;
+    const name = rawName && rawName.length > 0 ? rawName : basename(rawPath);
+    const inputMime = rawMime ?? '';
+    const looksImage = /^image\//i.test(inputMime) || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name || rawPath);
+    if (!looksImage) return;
+    try {
+      const bytes = readFileSync(rawPath);
+      result.push({
+        data: bytes.toString('base64'),
+        mime: inputMime || guessImageMime(name || rawPath),
+        source: { type: 'inline' },
+        name,
+      });
+      promotedPaths.add(rawPath);
+    } catch {
+      // Leave unreadable or remote paths untouched in text/metadata.
+    }
+  };
+
+  const metaAttachments = payload.metadata?.['attachments'];
+  if (Array.isArray(metaAttachments)) {
+    for (const item of metaAttachments) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as { path?: unknown; name?: unknown; mime?: unknown };
+      if (typeof entry.path !== 'string') continue;
+      tryPromoteImagePath(
+        entry.path,
+        typeof entry.name === 'string' ? entry.name : undefined,
+        typeof entry.mime === 'string' ? entry.mime : undefined,
+      );
+    }
+  }
+
+  const rawTexts = [
+    ...(typeof payload.text === 'string' ? [payload.text] : []),
+    ...(Array.isArray(payload.parts)
+      ? payload.parts.map((part) => (typeof part.text === 'string' ? part.text : ''))
+      : []),
+  ];
+  for (const text of rawTexts) {
+    for (const match of text.matchAll(/^Attached file(?:\s*\([^)]*\))?:\s*`([^`\r\n]+)`\s*$/gm)) {
+      if (match[1]) tryPromoteImagePath(match[1]);
+    }
+  }
+
+  return { files: result, promotedPaths };
+}
+
+export function storedUserFiles(payload: PromptBody): UserFileAttachment[] {
+  return resolveUserAttachments(payload).files;
+}
+
+function stripPromotedAttachmentLines(text: string, promotedPaths: ReadonlySet<string>): string {
+  if (promotedPaths.size === 0 || !text) return text;
+  const kept = text.split('\n').filter((line) => {
+    const match = /^Attached file(?:\s*\([^)]*\))?:\s*`([^`\r\n]+)`\s*$/.exec(line.trim());
+    return !(match?.[1] && promotedPaths.has(match[1]));
+  });
+  return kept.join('\n').replace(/\n+$/, '');
+}
+
+function normalizeUserMetadata(
+  metadata: Record<string, unknown> | undefined,
+  promotedPaths: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  if (promotedPaths.size === 0) return metadata;
+  const next: Record<string, unknown> = { ...metadata };
+  if (typeof next['displayText'] === 'string') {
+    next['displayText'] = stripPromotedAttachmentLines(next['displayText'], promotedPaths);
+  }
+  if (Array.isArray(next['attachments'])) {
+    next['attachments'] = next['attachments'].filter((item) => {
+      if (!item || typeof item !== 'object') return true;
+      const path = (item as { path?: unknown }).path;
+      return !(typeof path === 'string' && promotedPaths.has(path));
+    });
+  }
+  return next;
 }
 
 /** Accept the `parts` array, a bare `text` field, and the TUI's `files`. */
@@ -9423,6 +9546,13 @@ export function promptParts(payload: PromptBody): Array<{ type: string; text?: s
     if (typeof file.data === 'string' && file.data && /^image\//i.test(mime)) {
       blocks.push({ type: 'image', data: file.data, mimeType: mime });
       continue;
+    }
+    if (typeof file.uri === 'string' && file.uri.startsWith('data:')) {
+      const parsed = parseImageDataUri(file.uri, mime, file.name);
+      if (parsed) {
+        blocks.push({ type: 'image', data: parsed.data, mimeType: parsed.mime });
+        continue;
+      }
     }
     // The real TUI's `@file` picker sends a file:// URI (measured v2.0.30):
     // images are read and inlined as base64 ACP image blocks; non-image files
