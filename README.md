@@ -161,6 +161,85 @@ A second launch for the same agent reuses the port it already has instead of sta
 and `/opt/homebrew/bin/qwen --acp` are one agent; `--name` settles the cases no rule can (a wrapper
 script and its target). See [docs/DAEMON.md](docs/DAEMON.md).
 
+## Web UI and desktop
+
+The bridge serves opencode v2's **Web UI** and accepts **opencode desktop** as clients. In everyday
+use you can think of this as opencode v2's usage model: the interface, session, project, permission,
+model and agent semantics are the same. The extra rule is the same one as with the TUI — this product
+has no built-in agent, so a bridge needs your ACP agent at the end of its command.
+
+### Web UI
+
+The Web UI is opencode v2's browser interface; the bridge reuses the page bundle from a real
+`opencode serve` and serves it from the bridge's own origin. It is available through **`serve`**
+(and through the per-agent bridge managed by the service), not through the terminal TUI:
+
+```bash
+# Start the API + Web UI with an ACP agent
+oc-acp-client serve --port 8765 ~/project -- qwen --acp
+# Open http://127.0.0.1:8765/ in a browser
+```
+
+You can also browse an agent that is already running under the service. `oc-acp-client service status`
+prints each agent's URL; `oc-acp-client pair -- <agent>` prints a ready-to-open, authenticated link
+(with `?auth_token=`) for that agent's bridge. In both cases the page's `/api/*` calls go to **our
+bridge**, not to the helper opencode process.
+
+The Web UI is the same interface as opencode v2's web UI, but there are a few product-specific
+points to remember:
+
+- **One agent per bridge.** ACP has one connection per agent program, so a bridge serves one agent.
+  Run another bridge on another port for a second agent (or use its service URL from `service status`).
+- **The bridge owns authentication.** Keep the default `127.0.0.1` for same-machine use. If the port
+  must be reached from another machine, use an SSH tunnel or put a reverse proxy in front; if you use
+  `serve --hostname`, set `--web-password` (or `OPENCODE_WEB_PASSWORD`) as required. A
+  `?auth_token=` link from `pair` is the browser login form of the same password.
+- **The page needs opencode v2.** The helper must be a real opencode v2 binary; a v1 `opencode` is
+  rejected with its version in the error instead of showing a blank page.
+- The bridge does **not** implement opencode's own service/data commands such as `models`, `api`,
+  `mcp`, `plugin`, `debug`, `auth`, or `session delete|export|import`; they are refused by name when
+  their meaning would be opencode's server instead of the ACP agent.
+
+### Desktop
+
+opencode desktop speaks the same HTTP/SSE surface as the TUI, so the usage model is the same:
+start a bridge, point the desktop at its URL, and use the desktop's own project, session, model,
+agent and permission UI as usual.
+
+```bash
+# Persistent bridge for the desktop (or simply use `service status` to find an existing one)
+oc-acp-client serve --port 8765 ~/project -- qwen --acp
+```
+
+For an **isolated sandbox desktop**, use the bridge's desktop command instead of the original app:
+
+```bash
+oc-acp-client desktop [--root <dir>] [--no-open] -- <agent>
+```
+
+It launches the same opencode desktop binary with an isolated profile (userData and XDG state/data/
+config/cache are under `~/.opencode-acp-client/desktop` by default), starts the agent's bridge, and
+prints the URL to add once in **Settings → Servers**. Double-clicking the original OpenCode app still
+opens the normal desktop and is not touched. Within the sandbox, the bridge and desktop share the
+config directory, while the bridge owns the ACP session state.
+
+The points that differ from the original opencode v2 usage are:
+
+- **A bridge is per agent, not per opencode server.** `serve -- <agent>` serves one ACP agent;
+  a second agent needs a second bridge/port. `oc-acp-client desktop -- <agent>` starts the service
+  and the matching bridge for you.
+- **The sandbox is opt-in.** `oc-acp-client desktop` is the isolated profile. Adding a server in the
+  desktop is desktop's own UI; the bridge prints the exact URL to use and starts the service it needs.
+- **Authentication is the bridge's password rule**, not opencode's local service rule. Loopback is
+  password-free; a non-loopback desktop needs the password in the add-server dialog, an SSH tunnel,
+  or a pairing link from `oc-acp-client pair`.
+- **Stopping is explicit.** A bridge does not exit when the desktop window closes; use
+  `oc-acp-client service status` / `service stop` (or stop the specific PID/agent) to end it and its
+  agent.
+
+For the complete contracts, see [docs/WEB-UI.md](docs/WEB-UI.md),
+[docs/DESKTOP.md](docs/DESKTOP.md) and [docs/DESKTOP-ISOLATION.md](docs/DESKTOP-ISOLATION.md).
+
 ## Common options
 
 | Option | Meaning |
@@ -235,6 +314,9 @@ its TUI is not measured (no tmux). Sixteen releases are recorded one row each in
 - [docs/ACP-MATRIX.md](docs/ACP-MATRIX.md) — the ACP method matrix, event variants, deliberate deviations
 - [docs/ACP-COMPAT.md](docs/ACP-COMPAT.md) — the runtime capability degradation rules
 - [docs/COMPAT-OPENCODE.md](docs/COMPAT-OPENCODE.md) — version policy and the per-release record
+- [docs/WEB-UI.md](docs/WEB-UI.md) — how the bridge serves the opencode web UI
+- [docs/DESKTOP.md](docs/DESKTOP.md) — using opencode desktop with the bridge
+- [docs/DESKTOP-ISOLATION.md](docs/DESKTOP-ISOLATION.md) — the isolated desktop sandbox
 - [docs/SESSION-LIFECYCLE.md](docs/SESSION-LIFECYCLE.md) — sessions, the map, the resume paths
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — development notes and the traps
 - [AGENTS.md](AGENTS.md) — the entry point for developing this repository

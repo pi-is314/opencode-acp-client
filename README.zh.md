@@ -147,6 +147,75 @@ oc-acp-client service stop           # 停掉 service 和它里面的所有 agen
 但先做解析，所以 `qwen --acp` 和 `/opt/homebrew/bin/qwen --acp` 是同一个 agent；任何规则都判不了的
 情况（一个 wrapper 和它包住的程序）用 `--name`。详见 [docs/DAEMON.zh.md](docs/DAEMON.zh.md)。
 
+## Web UI 和 desktop
+
+这个桥提供 opencode v2 的 **Web UI**，也接受 **opencode desktop** 作为客户端。日常使用时，可以把它理解成
+opencode v2 的用法模型：界面、会话、项目、权限、模型和 agent 的语义都和原版一致。额外规则也和 TUI 一样
+—— 这里没有内建 agent，所以启动桥时需要在命令末尾指定你的 ACP agent。
+
+### Web UI
+
+Web UI 就是 opencode v2 的浏览器界面。桥从真实的 `opencode serve` 借用页面 bundle，再在自己的 origin 上
+提供页面；它由 **`serve`** 提供（也可以访问 service 管理的每个 agent bridge），不通过终端 TUI 提供：
+
+```bash
+# 启动 API + Web UI，并指定 ACP agent
+oc-acp-client serve --port 8765 ~/project -- qwen --acp
+# 在浏览器中打开 http://127.0.0.1:8765/
+```
+
+已经由 service 启动的 agent 也可以直接访问。`oc-acp-client service status` 会列出每个 agent 的 URL；
+`oc-acp-client pair -- <agent>` 会打印该 agent bridge 的带 `?auth_token=` 的认证链接。不管是哪种方式，
+页面发往 `/api/*` 的请求都由**我们的桥**处理，而不是由 helper 里的 opencode 进程处理。
+
+Web UI 和 opencode v2 的 Web UI 是同一套界面，但有几个本产品特有的要点：
+
+- **一个 bridge 只服务一个 agent。** ACP 是每个 agent 程序一条连接，所以一个 bridge 对应一个 agent；
+  第二个 agent 需要另一个 bridge/端口（或者使用 `service status` 中它的 URL）。
+- **认证由桥负责。** 同一台机器上保持默认的 `127.0.0.1` 即可；如果端口需要从其他机器访问，使用 SSH 隧道
+  或反向代理；如果使用 `serve --hostname`，按需设置 `--web-password`（或 `OPENCODE_WEB_PASSWORD`）。
+  `pair` 打印的 `?auth_token=` 链接就是同一密码的浏览器登录形式。
+- **页面需要 opencode v2。** helper 必须是真实的 opencode v2 二进制；如果 `opencode` 是 v1，桥会直接
+  在错误中说明版本，而不是给出一个空白页面。
+- 桥**不实现** opencode 自己的服务/数据命令，如 `models`、`api`、`mcp`、`plugin`、`debug`、`auth`、
+  `session delete|export|import`；这些命令如果会变成 opencode 自己服务器的语义，会被按名字拒绝并说明原因。
+
+### Desktop
+
+opencode desktop 和 TUI 使用同一套 HTTP/SSE 接口，所以用法模型也一样：启动一个 bridge，把 desktop 指向
+它的 URL，然后照常使用 desktop 自己的项目、会话、模型、agent 和权限界面。
+
+```bash
+# 为 desktop 启动常驻 bridge（也可以直接用 service status 找到已有的 bridge）
+oc-acp-client serve --port 8765 ~/project -- qwen --acp
+```
+
+如果要使用**隔离的 sandbox desktop**，用桥提供的 desktop 命令，而不是原版桌面：
+
+```bash
+oc-acp-client desktop [--root <dir>] [--no-open] -- <agent>
+```
+
+它会用隔离 profile 启动同一个 opencode desktop 二进制（默认 userData 和 XDG state/data/config/cache 位于
+`~/.opencode-acp-client/desktop`），启动该 agent 的 bridge，并打印需要在 **Settings → Servers** 中添加
+一次的 URL。直接双击原来的 OpenCode 应用仍然打开普通 desktop，不会受影响。sandbox 内 bridge 和 desktop
+共享 config 目录，但 ACP 会话状态由 bridge 管理。
+
+和 opencode v2 原版用法不同的地方：
+
+- **bridge 是按 agent 分的，不是按 opencode server 分的。** `serve -- <agent>` 服务一个 ACP agent；
+  第二个 agent 需要第二个 bridge/端口。`oc-acp-client desktop -- <agent>` 会自动启动 service 和对应的
+  bridge。
+- **sandbox 是显式启用的。** `oc-acp-client desktop` 才会使用隔离 profile；在 desktop 里添加服务器是 desktop
+  自己的 UI，桥会打印准确的 URL，并启动它需要的 service。
+- **认证遵循桥的密码规则**，不是 opencode 本地 service 的规则。回环地址不需要密码；非回环 desktop 需要在
+  “添加服务器”对话框中填写密码、使用 SSH 隧道，或使用 `oc-acp-client pair` 输出的配对链接。
+- **停止是显式的。** desktop 窗口关闭不会结束 bridge；使用 `oc-acp-client service status` / `service stop`
+  （或停掉指定 PID/agent）来结束它和它的 agent。
+
+完整契约见 [docs/WEB-UI.zh.md](docs/WEB-UI.zh.md)、
+[docs/DESKTOP.zh.md](docs/DESKTOP.zh.md) 和 [docs/DESKTOP-ISOLATION.zh.md](docs/DESKTOP-ISOLATION.zh.md)。
+
 ## 常用参数
 
 | 参数 | 含义 |
@@ -218,6 +287,9 @@ macOS 上另有 v2.2.7 等中间版本。Windows 上跑 typecheck 与单测，TU
 - [docs/ACP-MATRIX.zh.md](docs/ACP-MATRIX.zh.md) —— ACP 方法矩阵、事件变体、故意偏离
 - [docs/ACP-COMPAT.zh.md](docs/ACP-COMPAT.zh.md) —— 运行时能力降级规则
 - [docs/COMPAT-OPENCODE.zh.md](docs/COMPAT-OPENCODE.zh.md) —— 版本策略与逐版本实测记录
+- [docs/WEB-UI.zh.md](docs/WEB-UI.zh.md) —— 桥如何提供 opencode web UI
+- [docs/DESKTOP.zh.md](docs/DESKTOP.zh.md) —— 用 opencode desktop 驱动桥
+- [docs/DESKTOP-ISOLATION.zh.md](docs/DESKTOP-ISOLATION.zh.md) —— 隔离 desktop sandbox 的契约
 - [docs/SESSION-LIFECYCLE.zh.md](docs/SESSION-LIFECYCLE.zh.md) —— 会话、映射表、恢复链路
 - [docs/DEVELOPMENT.zh.md](docs/DEVELOPMENT.zh.md) —— 开发笔记与坑
 - [AGENTS.zh.md](AGENTS.zh.md) —— 开发本仓的入口
