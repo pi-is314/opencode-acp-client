@@ -571,7 +571,7 @@ async function main() {
       // same origin and verify live SSE + reload persistence without panic recovery.
       const projects = await fetch(`${bridgeUrl}/api/project`).then((r) => r.json()).catch(() => ({}));
       const projectList = Array.isArray(projects) ? projects : (projects.data ?? []);
-      projectList.some((p) => String(p.directory ?? p.worktree ?? '').includes(basename(workDir)))
+      projectList.some((p) => String(p.directory ?? p.worktree ?? p.canonical ?? '').includes(basename(workDir)))
         ? ok('the project the bridge exposes is in the page')
         : bad(`project row missing in /api/project: ${JSON.stringify(projectList)}`);
 
@@ -647,7 +647,7 @@ async function main() {
       const projects = await fetch(`${bridgeUrl}/api/project`).then((r) => r.json()).catch(() => []);
       console.log(`    [debug] workDir = ${workDir}`);
       console.log(`    [debug] looking for = ${basename(workDir)}`);
-      console.log(`    [debug] bridge projects = ${JSON.stringify(projects.map((p) => p.directory))}`);
+      console.log(`    [debug] bridge projects = ${JSON.stringify(projects.map((p) => p.directory ?? p.canonical))}`);
       const rows = await cdp.evaluate(
         'return [...document.querySelectorAll("a,button,[role=button]")].map((e) => (e.innerText || "").slice(0, 40)).filter(Boolean).slice(0, 12);',
       );

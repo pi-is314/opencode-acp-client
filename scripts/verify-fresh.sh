@@ -168,7 +168,11 @@ while [ "$attempt" -le "$MAX_ATTEMPTS" ]; do
     # run-time cache lookup pointed at that exact directory. The old path was the outer
     # cache-$attempt directory, which made the matrix fail with "not provisioned".
     export OAC_VERIFY_CACHE="$attempt_root"
-    bash "$ROOT/scripts/verify-run.sh" matrix >"$OAC_VERIFY_RUN/matrix-$attempt.log" 2>&1 || status=$?
+    # verify-run.sh removes its RUN at exit unless OAC_VERIFY_KEEP=1. The fresh wrapper still
+    # needs matrix-$attempt.log and the per-attempt run directory after that exit (and a failed
+    # attempt may be retried), so keep the matrix run long enough to read its result; the outer
+    # runner removes the whole RUN below when the caller did not ask to keep it.
+    OAC_VERIFY_KEEP=1 bash "$ROOT/scripts/verify-run.sh" matrix >"$OAC_VERIFY_RUN/matrix-$attempt.log" 2>&1 || status=$?
     cat "$OAC_VERIFY_RUN/matrix-$attempt.log" >>"$log"
   fi
   if [ "$status" -eq 0 ]; then
