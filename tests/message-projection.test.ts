@@ -250,4 +250,37 @@ describe('projectMessage', () => {
       state: { status: 'completed', input: { path: '/repo/src/a.ts' }, metadata: { files } },
     });
   });
+
+  it('forwards native.acp.turnTokens on assistant messages without aliasing stored objects', () => {
+    const native = {
+      acp: {
+        turnTokens: { input: 120_000, output: 5_601, reasoning: 0, cache: { read: 1_700_000, write: 0 } },
+      },
+    };
+    const plain = projectMessage(message('assistant'), [text('hi')], context);
+    expect(plain).not.toHaveProperty('native');
+
+    const stored = message('assistant', { native });
+    const projected = projectMessage(stored, [text('hi')], context);
+    expect(projected.native).toEqual(native);
+
+    projected.native!.acp.turnTokens.cache.read = 999;
+    expect(stored.native!.acp.turnTokens.cache.read).toBe(1_700_000);
+
+    // Non-assistant rows must omit native even if present on input.
+    const user = projectMessage(message('user', { native }), [text('q')], context);
+    const system = projectMessage(
+      message('assistant', { notice: { text: 'notice' }, native }),
+      [],
+      context,
+    );
+    const shell = projectMessage(
+      message('assistant', { shell: { shellID: 'sh_1', command: 'ls', status: 'exited' }, native }),
+      [],
+      context,
+    );
+    for (const row of [user, system, shell]) {
+      expect(row).not.toHaveProperty('native');
+    }
+  });
 });

@@ -125,6 +125,26 @@ export interface TokenUsageInfo {
   cache: { read: number; write: number };
 }
 
+/** OpenCode v2 `Session.Message.Native` envelope carrying per-turn ACP billing tokens. */
+export interface MessageNative {
+  acp: { turnTokens: TokenUsageInfo };
+}
+
+/** Return a deep-isolated copy of a `MessageNative` envelope. */
+export function cloneMessageNative(native: MessageNative): MessageNative {
+  const { turnTokens } = native.acp;
+  return {
+    acp: {
+      turnTokens: {
+        input: turnTokens.input,
+        output: turnTokens.output,
+        reasoning: turnTokens.reasoning,
+        cache: { read: turnTokens.cache.read, write: turnTokens.cache.write },
+      },
+    },
+  };
+}
+
 /** INFERRED: mirrors the backend-oc's `streamPart` shape. */
 export interface TextPart {
   id: string;
@@ -207,6 +227,8 @@ export interface Message {
   metadata?: Record<string, unknown>;
   parentID?: string;
   time: { created: number; completed?: number };
+  /** Dual-reporting ACP extension carrying full per-turn billing tokens. */
+  native?: MessageNative;
   error?: { name: string; message: string };
   /**
    * A non-conversation notice shown in the transcript, modelled on the client's
