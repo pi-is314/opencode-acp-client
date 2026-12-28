@@ -270,6 +270,8 @@ function waitForHelperUrl(child: ChildProcess, timeoutMs = 60_000): Promise<URL>
   });
 }
 
+type HelperKind = 'service' | 'standalone';
+
 /**
  * The helper's own opencode XDG root, keyed by its owner.
  *
@@ -278,8 +280,103 @@ function waitForHelperUrl(child: ChildProcess, timeoutMs = 60_000): Promise<URL>
  * `opencode.db`, locks, auth, model cache or plugin caches. The TUI's per-agent roots are siblings
  * under `<state>/opencode/<agent>`, so `service` / `standalone-<pid>` cannot collide with them.
  */
-function helperStateRoot(kind: 'service' | 'standalone'): string {
+function helperStateRoot(kind: HelperKind): string {
   return join(serviceDir(), 'opencode', kind === 'service' ? 'service' : `standalone-${process.pid}`);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Default `experimental.location_idle_timeout` injected into the helper's `OPENCODE_CONFIG_CONTENT`.
+ *
+ * `opencode serve` evicts idle Locations after 60 minutes without a `SessionEvent.Durable`.
+ * Because ACP conversations never run on the helper, `/api/fs/find` and `/api/fs/list` never
+ * refresh that timer, so the helper destroys its `fff` index and watcher every hour.
+ *
+ * Note: opencode loads `OPENCODE_CONFIG_CONTENT` after file-based configs (`opencode.json`), so
+ * this default overrides a file-based `experimental.location_idle_timeout`; an explicit value in
+ * `OPENCODE_CONFIG_CONTENT` is preserved verbatim. Added in opencode v2.1.2.
+ */
+const HELPER_IDLE_TIMEOUT: Record<HelperKind, string | false> = {
+  // Standalone helpers die with one TUI/launcher, so keeping its Location loaded cannot leak.
+  standalone: false,
+  // The service helper is shared across workspaces and days; keep active repos warm without pinning forgotten ones forever.
+  service: '24 hours',
+};
+
+export function mergeHelperConfigContent(
+  existing: string | undefined,
+  kind: HelperKind,
+  onLog?: (line: string) => void,
+): string {
+  const defaultTimeout = HELPER_IDLE_TIMEOUT[kind];
+  if (existing === undefined || existing.trim() === '') {
+    return JSON.stringify({ experimental: { location_idle_timeout: defaultTimeout } });
+  }
+  const warnSkipped = (reason: string): void => {
+    onLog?.(
+      `[helper] ${reason}; leaving it untouched without injecting experimental.location_idle_timeout`,
+    );
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(existing);
+  } catch {
+    warnSkipped('OPENCODE_CONFIG_CONTENT is not strict JSON (e.g. malformed or JSONC)');
+    return existing;
+  }
+  if (!isPlainObject(parsed)) {
+    warnSkipped('OPENCODE_CONFIG_CONTENT is not a JSON object');
+    return existing;
+  }
+  const rawExperimental = parsed['experimental'];
+  if (rawExperimental !== undefined && !isPlainObject(rawExperimental)) {
+    warnSkipped('OPENCODE_CONFIG_CONTENT.experimental is not a JSON object');
+    return existing;
+  }
+  const experimental = rawExperimental ?? {};
+  if (Object.hasOwn(experimental, 'location_idle_timeout')) return existing;
+  return JSON.stringify({
+    ...parsed,
+    experimental: {
+      ...experimental,
+      location_idle_timeout: defaultTimeout,
+    },
+  });
+}
+
+export function buildHelperEnv(
+  kind: HelperKind,
+  binary: string,
+  password: string,
+  onLog?: (line: string) => void,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const helperRoot = helperStateRoot(kind);
+  return {
+    ...baseEnv,
+    // The helper must be the real opencode server, never a test stand-in inherited from the
+    // launcher's environment (e2e sets OPENCODE_BIN=…/fake-opencode-tui.mjs for the TUI; the
+    // helper is a separate process and must not answer the TUI's argv assertions with serve flags).
+    OPENCODE_BIN: binary,
+    OPENCODE_ACP_CLIENT_HELPER_ACTIVE: '1',
+    XDG_STATE_HOME: join(helperRoot, 'state'),
+    XDG_DATA_HOME: join(helperRoot, 'data'),
+    XDG_CACHE_HOME: join(helperRoot, 'cache'),
+    // ★ `oc-acp-client desktop` starts the service with this pointing at the sandbox profile's
+    // config directory, which is the SAME directory the isolated desktop reads. Config and
+    // plugins then mean one thing in both processes, while state/data/cache stay separate (two
+    // opencode servers sharing one SQLite database would fight over it).
+    ...(kind === 'service' && baseEnv['OPENCODE_ACP_CLIENT_HELPER_CONFIG']
+      ? { XDG_CONFIG_HOME: baseEnv['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] }
+      : {}),
+    OPENCODE_CONFIG_CONTENT: mergeHelperConfigContent(baseEnv['OPENCODE_CONFIG_CONTENT'], kind, onLog),
+    // The helper requires Basic auth on its `/api/*` even on loopback. Bridges proxy file/MCP
+    // routes to it, so give it a known password and keep it in a 0600 file beside the state.
+    OPENCODE_PASSWORD: password,
+  };
 }
 
 /**
@@ -290,9 +387,12 @@ function helperStateRoot(kind: 'service' | 'standalone'): string {
  */
 let localHelperStart: Promise<string> | undefined;
 
-export function startLocalWebHelper(explicitBinary?: string): Promise<string> {
+export function startLocalWebHelper(
+  explicitBinary?: string,
+  onLog?: (line: string) => void,
+): Promise<string> {
   if (!localHelperStart) {
-    localHelperStart = startLocalWebHelperOnce(explicitBinary).catch((error: unknown) => {
+    localHelperStart = startLocalWebHelperOnce(explicitBinary, onLog).catch((error: unknown) => {
       localHelperStart = undefined;
       throw error;
     });
@@ -300,7 +400,10 @@ export function startLocalWebHelper(explicitBinary?: string): Promise<string> {
   return localHelperStart;
 }
 
-async function startLocalWebHelperOnce(explicitBinary?: string): Promise<string> {
+async function startLocalWebHelperOnce(
+  explicitBinary?: string,
+  onLog?: (line: string) => void,
+): Promise<string> {
   const binary = explicitBinary ?? resolveOpenCodeBinary().path;
   if (!binary) throw new Error('no opencode binary is known; the web UI needs one for its files');
   const helperVersion = await readHelperVersion(binary);
@@ -316,16 +419,7 @@ async function startLocalWebHelperOnce(explicitBinary?: string): Promise<string>
   // state/data/cache under our state root too: otherwise it would open the user's real
   // `~/.local/share/opencode/opencode.db` while a global opencode server may have it — two servers,
   // one SQLite database. Config stays shared (the page and the TUI read the same config).
-  const helperRoot = helperStateRoot('standalone');
-  const helperEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    OPENCODE_BIN: binary,
-    OPENCODE_ACP_CLIENT_HELPER_ACTIVE: '1',
-    OPENCODE_PASSWORD: password,
-    XDG_STATE_HOME: join(helperRoot, 'state'),
-    XDG_DATA_HOME: join(helperRoot, 'data'),
-    XDG_CACHE_HOME: join(helperRoot, 'cache'),
-  };
+  const helperEnv = buildHelperEnv('standalone', binary, password, onLog);
   for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
     mkdirSync(dir!, { recursive: true });
   }
@@ -894,28 +988,7 @@ export class Service {
     // is the owner's native data) and its cache into `~/.cache`. State/data/cache are ours; CONFIG
     // stays shared on purpose — the TUI reads the same `~/.config/opencode`, and settings/plugins
     // are meant to be the user's, not a private copy (see docs/WEB-UI.md).
-    const helperRoot = helperStateRoot('service');
-    const helperEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      // The helper must be the real opencode server, never a test stand-in inherited from the
-      // launcher's environment (e2e sets OPENCODE_BIN=…/fake-opencode-tui.mjs for the TUI; the
-      // helper is a separate process and must not answer the TUI's argv assertions with serve flags).
-      OPENCODE_BIN: binary,
-      OPENCODE_ACP_CLIENT_HELPER_ACTIVE: '1',
-      XDG_STATE_HOME: join(helperRoot, 'state'),
-      XDG_DATA_HOME: join(helperRoot, 'data'),
-      XDG_CACHE_HOME: join(helperRoot, 'cache'),
-      // ★ `oc-acp-client desktop` starts the service with this pointing at the sandbox profile's
-      // config directory, which is the SAME directory the isolated desktop reads. Config and
-      // plugins then mean one thing in both processes, while state/data/cache stay separate (two
-      // opencode servers sharing one SQLite database would fight over it).
-      ...(process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG']
-        ? { XDG_CONFIG_HOME: process.env['OPENCODE_ACP_CLIENT_HELPER_CONFIG'] }
-        : {}),
-      // The helper requires Basic auth on its `/api/*` even on loopback. Bridges proxy file/MCP
-      // routes to it, so give it a known password and keep it in a 0600 file beside the state.
-      OPENCODE_PASSWORD: this.#helperPassword,
-    };
+    const helperEnv = buildHelperEnv('service', binary, this.#helperPassword, (line) => this.log(line));
     for (const dir of [helperEnv['XDG_STATE_HOME'], helperEnv['XDG_DATA_HOME'], helperEnv['XDG_CACHE_HOME']]) {
       mkdirSync(dir!, { recursive: true });
     }

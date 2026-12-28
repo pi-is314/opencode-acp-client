@@ -3483,7 +3483,7 @@ async function main(options: { attachTo?: string; attachPid?: number } = {}): Pr
   // Its page still has to come from somewhere, and opencode is the only place it can:
   // start one here, borrow its bytes, and let this process's shutdown take it away.
   const { startLocalWebHelper } = await import('./service-server.js');
-  return await startLocalWebHelper(args.opencodeBin);
+  return await startLocalWebHelper(args.opencodeBin, log);
   };
 
   const server = new BridgeServer({
