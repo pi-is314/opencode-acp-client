@@ -151,7 +151,7 @@ jobs:
           if-no-files-found: ignore
 
   report:
-    needs: gate
+    needs: [resolve, gate]
     if: failure()
     runs-on: ubuntu-latest
     steps:
@@ -176,3 +176,26 @@ jobs:
             '```' \
             "" \
             "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")"
+
+  close-issues:
+    needs: [resolve, gate]
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Close resolved release gate issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version || github.event.client_payload.version || github.event.inputs.version || 'latest-v2' }}"
+          TITLE="opencode release gate failed: $VERSION"
+          issues="$(gh issue list --state open --search "$TITLE in:title" --json number,title | python3 -c 'import json,sys; title=sys.argv[1]; print(" ".join(str(e["number"]) for e in json.load(sys.stdin) if e.get("title")==title))' "$TITLE")"
+          if [ -z "$issues" ]; then
+            echo "no open issue for $VERSION"
+            exit 0
+          fi
+          for number in $issues; do
+            gh issue close "$number" --comment "The three-platform gate passed against opencode $VERSION in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
+            echo "closed issue #$number for $VERSION"
+          done
