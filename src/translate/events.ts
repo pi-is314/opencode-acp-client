@@ -867,7 +867,7 @@ export class AcpTranslator {
     // `used` is tokens in context; `size` is the window the percentage is drawn
     // against. The TUI reads the window off the model's `limit.context`, so it is
     // kept per session for `modelCatalog()` to serve.
-    if (typeof update.size === 'number' && update.size > 0) {
+    if (typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0) {
       this.lastContextSize.set(record.session.id, update.size);
     }
     // ★ A context count cannot exceed its window. opencode's ACP adapter sends
@@ -932,6 +932,11 @@ export class AcpTranslator {
   /** The context window the agent reported for this session, if it sent one. */
   contextWindowFor(sessionId: string): number | undefined {
     return this.lastContextSize.get(sessionId);
+  }
+
+  /** Clear the cached context window when the session switches to a different model. */
+  clearContextWindow(sessionId: string): void {
+    this.lastContextSize.delete(sessionId);
   }
 
   /** Read-only snapshot of an active tool call for permission linkage (`source`, input, metadata). */

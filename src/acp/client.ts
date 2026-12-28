@@ -949,7 +949,14 @@ export class AcpClient extends EventEmitter<AcpEvents> {
       // `[`, which is the model's identity on both sides.
       const wanted = this.resolveStandardModelId({ standardModels: standard }, modelId) ?? modelId;
       await this.request('session/set_model', { sessionId, modelId: wanted });
-      if (state.standardModels) state.standardModels.currentModelId = wanted;
+      if (state.standardModels) state.standardModels = { ...state.standardModels, currentModelId: wanted };
+      state.configOptions = state.configOptions.map((option) => {
+        if (!isModelOption(option)) return option;
+        const matchedChoice = modelChoicesOf(option).find(
+          (choice) => parseModelValue(choice.value).modelID === wanted,
+        );
+        return { ...option, currentValue: matchedChoice?.value ?? JSON.stringify([wanted, wanted]) };
+      });
       return state.configOptions;
     }
     // ★ `session/set_mode` wins whenever the agent advertises `modes`, EVEN IF it also carries a
