@@ -171,6 +171,8 @@ opencode v2 **只发**这个 unstable 的结果字段，从不发 `usage_update`
 这是**客户端侧的兼容读取**：不向 agent 发送任何非规范字段、不宣告任何能力，字段是
 可选的——agent 不再发它时丢的只是用量表，不是会话。因此记录在这里，而不当作稳定协议保证。
 
+**含思考 `outputTokens` 归一化前提：** `totalTokens === input + cache.read + cache.write + outputTokens`（且 `thoughtTokens > 0`、`outputTokens >= thoughtTokens`）的判定假设：当 `outputTokens` 与 `thoughtTokens` 分离上报时 `totalTokens` 不会遗漏 `thoughtTokens`，且 `cachedReadTokens` / `cachedWriteTokens` 与 `inputTokens` 是相加关系（若某 agent 把缓存读取计入 `inputTokens`，等式会失败并保守保留原始 `outputTokens`）。
+
 **明确取舍（桥不单独维护用量账本）：** `PromptResponse.usage` 会原样透传到
 `session.step.ended`（单回合），并累加进 `record.session.tokens` 通过
 `session.usage.updated` / `GET /api/session/:id` 上报——即便多步工具调用回合的总量超过

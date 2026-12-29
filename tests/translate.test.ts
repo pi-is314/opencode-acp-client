@@ -1779,6 +1779,25 @@ describe('prompt usage accounting', () => {
       reasoning: 200,
       cache: { read: 0, write: 0 },
     });
+
+    // Case 4: outputTokens < thoughtTokens even when totalTokens matches -> guard prevents negative output
+    const guard = harness();
+    guard.translator.beginTurn(guard.record);
+    guard.translator.recordPromptUsage(guard.record, {
+      inputTokens: 10,
+      outputTokens: 5,
+      thoughtTokens: 8,
+      totalTokens: 15,
+    });
+    guard.translator.endTurn(guard.record);
+
+    const guardSteps = guard.events.filter((e) => e.type === 'session.step.ended');
+    expect((guardSteps[0]?.data as { tokens?: unknown })?.tokens).toEqual({
+      input: 10,
+      output: 5,
+      reasoning: 8,
+      cache: { read: 0, write: 0 },
+    });
   });
 });
 

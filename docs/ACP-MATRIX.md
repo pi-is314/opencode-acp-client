@@ -267,6 +267,8 @@ no capability is claimed, and the field is optional — an agent that stops send
 loses the meter, not the session. It is recorded here rather than treated as a
 stable-protocol guarantee.
 
+**Inclusive `outputTokens` normalization assumption:** The `totalTokens === input + cache.read + cache.write + outputTokens` check (with `thoughtTokens > 0` and `outputTokens >= thoughtTokens`) assumes `totalTokens` does not omit `thoughtTokens` when `outputTokens` is disjoint, and that `cachedReadTokens` / `cachedWriteTokens` are additive to `inputTokens` (if an agent includes cache reads inside `inputTokens`, the equality fails closed and preserves raw `outputTokens`).
+
 **Deliberate tradeoff (no bridge usage ledger):** `PromptResponse.usage` is forwarded
 unfiltered on `session.step.ended` (per-turn) and accumulated into `record.session.tokens`
 on `session.usage.updated` / `GET /api/session/:id`, even when a multi-step agentic turn's
