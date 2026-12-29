@@ -250,4 +250,36 @@ describe('projectMessage', () => {
       state: { status: 'completed', input: { path: '/repo/src/a.ts' }, metadata: { files } },
     });
   });
+
+  it('forwards cost and tokens on assistant messages without aliasing stored objects', () => {
+    const tokens = { input: 180_000, output: 1_200, reasoning: 300, cache: { read: 50_000, write: 0 } };
+    const plain = projectMessage(message('assistant'), [text('hi')], context);
+    expect(plain).not.toHaveProperty('cost');
+    expect(plain).not.toHaveProperty('tokens');
+
+    const stored = message('assistant', { cost: 0.42, tokens });
+    const projected = projectMessage(stored, [text('hi')], context);
+    expect(projected.cost).toBe(0.42);
+    expect(projected.tokens).toEqual(tokens);
+
+    projected.tokens!.cache.read = 999;
+    expect(stored.tokens!.cache.read).toBe(50_000);
+
+    // Non-assistant rows must omit usage fields even if present on input.
+    const user = projectMessage(message('user', { cost: 1, tokens }), [text('q')], context);
+    const system = projectMessage(
+      message('assistant', { notice: { text: 'notice' }, cost: 1, tokens }),
+      [],
+      context,
+    );
+    const shell = projectMessage(
+      message('assistant', { shell: { shellID: 'sh_1', command: 'ls', status: 'exited' }, cost: 1, tokens }),
+      [],
+      context,
+    );
+    for (const row of [user, system, shell]) {
+      expect(row).not.toHaveProperty('cost');
+      expect(row).not.toHaveProperty('tokens');
+    }
+  });
 });

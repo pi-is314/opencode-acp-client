@@ -1193,11 +1193,82 @@ describe('prompt usage accounting', () => {
     translator.endTurn(record);
 
     const step = events.find((e) => e.type === 'session.step.ended');
-    expect((step?.data as { tokens?: unknown })?.tokens).toEqual({
+    const data = step?.data as { assistantMessageID?: string; tokens?: unknown; cost?: number } | undefined;
+    expect(data?.tokens).toEqual({
       input: 120_000,
       output: 5_601,
       reasoning: 0,
       cache: { read: 1_700_000, write: 0 },
+    });
+    const storedMessage = record.messages.find((m) => m.id === data?.assistantMessageID);
+    expect(storedMessage?.tokens).toEqual(data?.tokens);
+    expect(storedMessage?.cost).toBe(0);
+    // Stored message must not alias the translator's internal snapshots (including nested cache).
+    if (storedMessage?.tokens) {
+      storedMessage.tokens.input = 0;
+      storedMessage.tokens.cache.read = 999;
+    }
+    expect(data?.tokens).toEqual({
+      input: 120_000,
+      output: 5_601,
+      reasoning: 0,
+      cache: { read: 1_700_000, write: 0 },
+    });
+  });
+
+  it('omits stored cost and tokens on errored turns and persists cost on normal turns', () => {
+    const errH = harness();
+    errH.translator.beginTurn(errH.record);
+    errH.translator.endTurn(errH.record, { error: 'boom' });
+    const errMsg = errH.record.messages.find((m) => m.role === 'assistant');
+    expect(errMsg).not.toHaveProperty('cost');
+    expect(errMsg).not.toHaveProperty('tokens');
+
+    const okH = harness();
+    okH.translator.beginTurn(okH.record);
+    okH.translator.apply(okH.record, {
+      sessionUpdate: 'usage_update',
+      used: 4_000,
+      size: 200_000,
+      cost: { amount: 0.15, currency: 'USD' },
+    });
+    okH.translator.recordPromptUsage(okH.record, {
+      inputTokens: 100,
+      outputTokens: 20,
+      thoughtTokens: 0,
+      cachedReadTokens: 50,
+      cachedWriteTokens: 0,
+    });
+    okH.translator.endTurn(okH.record);
+    const okMsg = okH.record.messages.find((m) => m.role === 'assistant');
+    expect(okMsg?.cost).toBe(0.15);
+    expect(okMsg?.tokens).toEqual({
+      input: 100,
+      output: 20,
+      reasoning: 0,
+      cache: { read: 50, write: 0 },
+    });
+
+    // Context-dialect stepEnded payloads must also be cloned so mutating Turn 1's event
+    // cannot leak into Turn 2's persisted Message.tokens.
+    const ctxH = harness();
+    ctxH.translator.beginTurn(ctxH.record);
+    ctxH.translator.apply(ctxH.record, { sessionUpdate: 'usage_update', used: 500, size: 100_000 });
+    ctxH.translator.endTurn(ctxH.record);
+    const step1 = ctxH.events.find((e) => e.type === 'session.step.ended');
+    const step1Tokens = (step1?.data as { tokens?: { input: number; cache: { read: number } } })?.tokens;
+    if (step1Tokens) {
+      step1Tokens.input = 999_999;
+      step1Tokens.cache.read = 888;
+    }
+    ctxH.translator.beginTurn(ctxH.record);
+    ctxH.translator.endTurn(ctxH.record);
+    const ctxMsgs = ctxH.record.messages.filter((m) => m.role === 'assistant');
+    expect(ctxMsgs[1]?.tokens).toEqual({
+      input: 500,
+      output: 0,
+      reasoning: 0,
+      cache: { read: 0, write: 0 },
     });
   });
 

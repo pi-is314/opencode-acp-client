@@ -125,6 +125,16 @@ export interface TokenUsageInfo {
   cache: { read: number; write: number };
 }
 
+/** Return a deep-isolated copy of a `TokenUsageInfo` snapshot. */
+export function cloneTokenUsage(tokens: TokenUsageInfo): TokenUsageInfo {
+  return {
+    input: tokens.input,
+    output: tokens.output,
+    reasoning: tokens.reasoning,
+    cache: { read: tokens.cache.read, write: tokens.cache.write },
+  };
+}
+
 /** INFERRED: mirrors the backend-oc's `streamPart` shape. */
 export interface TextPart {
   id: string;
@@ -207,6 +217,9 @@ export interface Message {
   metadata?: Record<string, unknown>;
   parentID?: string;
   time: { created: number; completed?: number };
+  cost?: number;
+  /** Per-step token usage matching the turn's `session.step.ended` payload. */
+  tokens?: TokenUsageInfo;
   error?: { name: string; message: string };
   /**
    * A non-conversation notice shown in the transcript, modelled on the client's

@@ -20,7 +20,13 @@
  *    nearest one it does (see `toolState`).
  */
 
-import type { Message, Part, ToolPart } from './contract.js';
+import {
+  cloneTokenUsage,
+  type Message,
+  type Part,
+  type TokenUsageInfo,
+  type ToolPart,
+} from './contract.js';
 
 /**
  * What a message needs from its session to be projectable.
@@ -46,6 +52,8 @@ export interface ProjectedMessage {
   agent?: string;
   model?: { id: string; providerID: string };
   content?: Array<Record<string, unknown>>;
+  cost?: number;
+  tokens?: TokenUsageInfo;
   error?: { type: string; message: string };
   /** The bridge's raw parts, kept for our own readers. */
   parts: Part[];
@@ -266,6 +274,8 @@ export function projectMessage(
       message.time.completed === undefined
         ? { created: message.time.created }
         : { created: message.time.created, completed: message.time.completed },
+    ...(message.cost === undefined ? {} : { cost: message.cost }),
+    ...(message.tokens === undefined ? {} : { tokens: cloneTokenUsage(message.tokens) }),
     // `finish` is the schema's "how did this end", and it is written on BOTH outcomes.
     //
     // ★ It used to be written only for an error. A turn that ended normally therefore carried
