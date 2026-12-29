@@ -27,7 +27,7 @@
  */
 
 import type { BridgeEvent, Location, Part, Message, TokenUsageInfo } from '../contract.js';
-import { EVENT } from '../contract.js';
+import { cloneTokenUsage, EVENT } from '../contract.js';
 import type { BridgeState, SessionRecord } from '../state.js';
 import { UPDATE, type SessionUpdate } from '../acp/types.js';
 import {
@@ -598,14 +598,21 @@ export class AcpTranslator {
           this.usageDialect.set(record.session.id, 'context');
         }
         const tokens = this.resolveStepTokens(record.session.id, promptTokens);
+        const cost = this.lastCost.get(record.session.id) ?? 0;
+        // Persist on the stored message so History API projection (`projectMessage`) matches
+        // the live `session.step.ended` payload after TUI reload or tab switches.
+        if (finishing) {
+          finishing.cost = cost;
+          finishing.tokens = cloneTokenUsage(tokens);
+        }
         this.sink.emit({
           type: EVENT.stepEnded,
           data: {
             sessionID: record.session.id,
             assistantMessageID: messageId,
             finish: 'stop',
-            cost: this.lastCost.get(record.session.id) ?? 0,
-            tokens,
+            cost,
+            tokens: cloneTokenUsage(tokens),
           },
           location: this.location,
         });
@@ -903,12 +910,7 @@ export class AcpTranslator {
     // cumulative totals on `session.usage.updated` instead of letting a mid-turn
     // context snapshot (`used`, with `output`/`cache` zeroed) wipe `session.tokens`.
     if (this.usageDialect.get(record.session.id) !== 'prompt') {
-      record.session.tokens = {
-        input: tokens.input,
-        output: tokens.output,
-        reasoning: tokens.reasoning,
-        cache: { read: tokens.cache.read, write: tokens.cache.write },
-      };
+      record.session.tokens = cloneTokenUsage(tokens);
     }
     this.emitSessionUsage(record.session.id, record.session.tokens);
   }
@@ -1064,12 +1066,7 @@ export class AcpTranslator {
       data: {
         sessionID: sessionId,
         cost: this.lastCost.get(sessionId) ?? 0,
-        tokens: {
-          input: tokens.input,
-          output: tokens.output,
-          reasoning: tokens.reasoning,
-          cache: { read: tokens.cache.read, write: tokens.cache.write },
-        },
+        tokens: cloneTokenUsage(tokens),
       },
       location: this.location,
     });
