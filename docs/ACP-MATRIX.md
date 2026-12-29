@@ -256,16 +256,18 @@ opencode v2 sends **only** the unstable result field and never a `usage_update`
 | `usage_update` | `size` | model `limit.context` (the percentage's denominator) |
 | `usage_update` | `cost` | `cost`, USD only (another currency is not carried) |
 | `PromptResponse.usage` | `inputTokens` | `input` |
-| `PromptResponse.usage` | `outputTokens` | `output` |
+| `PromptResponse.usage` | `outputTokens` | `output` (normalized to `outputTokens - thoughtTokens` when `totalTokens` proves `outputTokens` includes `thoughtTokens`) |
 | `PromptResponse.usage` | `thoughtTokens` | `reasoning` |
 | `PromptResponse.usage` | `cachedReadTokens` | `cache.read` |
 | `PromptResponse.usage` | `cachedWriteTokens` | `cache.write` |
-| `PromptResponse.usage` | `totalTokens` | ignored (the client sums the parts) |
+| `PromptResponse.usage` | `totalTokens` | used to detect inclusive `outputTokens` vs disjoint `thoughtTokens`; not forwarded directly |
 
 This is a client-side compatibility read: nothing non-standard is sent to the agent,
 no capability is claimed, and the field is optional — an agent that stops sending it
 loses the meter, not the session. It is recorded here rather than treated as a
 stable-protocol guarantee.
+
+**Inclusive `outputTokens` normalization assumption:** The `totalTokens === input + cache.read + cache.write + outputTokens` check (with `thoughtTokens > 0` and `outputTokens >= thoughtTokens`) assumes `totalTokens` does not omit `thoughtTokens` when `outputTokens` is disjoint, and that `cachedReadTokens` / `cachedWriteTokens` are additive to `inputTokens` (if an agent includes cache reads inside `inputTokens`, the equality fails closed and preserves raw `outputTokens`).
 
 **Deliberate tradeoff (no bridge usage ledger):** `PromptResponse.usage` is forwarded
 unfiltered on `session.step.ended` (per-turn) and accumulated into `record.session.tokens`
