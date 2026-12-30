@@ -82,6 +82,43 @@ describe('launched client arguments', () => {
     expect(parseArgs(['serve', '--', 'agent']).serveCommand).toBe(true);
   });
 
+  it('parses session sync with filters and refuses unknown verbs', () => {
+    const parsedSync = parseArgs([
+      'session',
+      'sync',
+      '--dry-run',
+      '--match',
+      'chat',
+      '--exclude=implementer',
+      '--limit',
+      '10',
+      '--directory',
+      '/work',
+      '--json',
+      '--',
+      'sample-agent',
+      'acp',
+    ]);
+    expect(parsedSync.bridgeCommand).toBe('sessions');
+    expect(parsedSync.sessionSync).toBe(true);
+    expect(parsedSync.sessionSyncDryRun).toBe(true);
+    expect(parsedSync.sessionSyncMatch).toBe('chat');
+    expect(parsedSync.sessionSyncExclude).toBe('implementer');
+    expect(parsedSync.sessionSyncLimit).toBe(10);
+    expect(parsedSync.sessionsDirectory).toBe('/work');
+    expect(parsedSync.sessionsJson).toBe(true);
+    expect(parsedSync.agentCommand).toBe('sample-agent');
+    expect(parsedSync.agentArgs).toEqual(['acp']);
+    expect(parsedSync.sessionsUnknown).toEqual([]);
+
+    expect(() => parseArgs(['session', 'delete'])).toThrow(/session list.*session sync/);
+    expect(() => parseArgs(['session', 'sync', '--agent', 'foo', '--', 'agent'])).toThrow(/--agent is gone/);
+    expect(parseArgs(['session', 'sync', '--nope', '--', 'agent']).sessionsUnknown).toEqual(['--nope']);
+    expect(parseArgs(['session', 'sync', 'extra', '--', 'agent']).sessionsUnknown).toEqual(['extra']);
+    expect(parseArgs(['session', 'sync', '--directory', '', '--', 'agent']).sessionsDirectory).toBe('');
+    expect(parseArgs(['session', 'list', '--dry-run']).sessionsUnknown).toEqual(['--dry-run']);
+  });
+
   it('owns upgrade and update itself', () => {
     // The word that started this: it used to upgrade the opencode binary.
     expect(parseArgs(['upgrade']).bridgeCommand).toBe('upgrade');

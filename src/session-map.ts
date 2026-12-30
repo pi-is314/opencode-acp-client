@@ -480,6 +480,56 @@ export class SessionMap {
     this.dirty = true;
   }
 
+  /** True when this visible id has an unexpired tombstone and has not been re-created. */
+  isTombstoned(visibleId: string, now = Date.now()): boolean {
+    this.load();
+    const at = this.tombstones.get(visibleId);
+    if (at === undefined) return false;
+    return at >= now - TOMBSTONE_TTL_MS;
+  }
+
+  /**
+   * Insert a session discovered via `session/list` (or backfill a missing title on a matching row).
+   * Unlike `remember()`, this honours the agent's `updatedAt`, omits `createdAt` (never measured),
+   * and never overwrites an existing title or `updatedAt`.
+   */
+  rememberImported(
+    visibleId: string,
+    input: {
+      acpSessionId: string;
+      directory?: string;
+      title?: string;
+      agent: AgentBinding;
+      updatedAt: number;
+    },
+  ): void {
+    const data = this.load();
+    const trimmed = input.title?.trim() || undefined;
+    const existing = data[visibleId];
+    if (existing) {
+      if (existing.acpSessionId !== input.acpSessionId) return;
+      if (
+        existing.agent &&
+        agentBindingKey(existing.agent) !== agentBindingKey(input.agent)
+      ) {
+        return;
+      }
+      if (!existing.title && trimmed) {
+        existing.title = trimmed;
+        this.dirty = true;
+      }
+      return;
+    }
+    data[visibleId] = {
+      acpSessionId: input.acpSessionId,
+      ...(input.directory ? { directory: input.directory } : {}),
+      ...(trimmed ? { title: trimmed } : {}),
+      agent: input.agent,
+      updatedAt: input.updatedAt,
+    };
+    this.dirty = true;
+  }
+
   /** Forget a session the user deleted, so nothing can hand it back later. */
   forget(...ids: string[]): void {
     const data = this.load();

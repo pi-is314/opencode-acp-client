@@ -11,9 +11,17 @@
  * `--limit`/`--offset` page it; `--json` gives the raw rows.
  */
 
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
-import { agentBindingLabel, SessionMap, type SessionMapEntry } from './session-map.js';
+import {
+  agentBindingKey,
+  agentBindingLabel,
+  SessionMap,
+  type AgentBinding,
+  type SessionMapEntry,
+} from './session-map.js';
 
 /** The session's agent as one line, which is what both the table and the filter compare. */
 const agentOf = (entry: SessionMapEntry): string | undefined =>
@@ -248,6 +256,305 @@ export function renderSessions(rows: SessionRow[], options: RenderOptions = {}):
         truncateMiddle(row.title ?? '-', title),
       ].join(' '),
     );
+  }
+  return lines.join('\n');
+}
+
+export interface RemoteSessionEntry {
+  sessionId: string;
+  cwd?: string;
+  title?: string;
+  updatedAt?: string | null;
+}
+
+export interface SessionSyncOptions {
+  map: SessionMap;
+  agent: AgentBinding;
+  directory: string;
+  sessions: ReadonlyArray<RemoteSessionEntry>;
+  dryRun?: boolean;
+  match?: RegExp;
+  exclude?: RegExp;
+  limit?: number;
+  now?: number;
+}
+
+export type SessionSyncStatus = 'imported' | 'updated' | 'unchanged' | 'skipped';
+
+export interface SessionSyncItem {
+  status: SessionSyncStatus;
+  reason?: 'invalid' | 'untitled' | 'directory' | 'unmatched' | 'excluded' | 'limit' | 'deleted';
+  id?: string;
+  acpSessionId: string;
+  directory: string;
+  title?: string;
+  updatedAt?: number;
+}
+
+export interface SessionSyncResult {
+  directory: string;
+  agent: string;
+  dryRun: boolean;
+  imported: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  total: number;
+  entries: SessionSyncItem[];
+}
+
+function testRegex(pattern: RegExp, value: string): boolean {
+  if (pattern.global || pattern.sticky) pattern.lastIndex = 0;
+  return pattern.test(value);
+}
+
+function parseRemoteUpdatedAt(value: string | null | undefined): number | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function canonicalDirectory(dir: string): string {
+  const resolved = resolve(dir);
+  const normalize = (p: string) =>
+    process.platform === 'win32' ? p.replace(/^[a-z]:/, (d) => d.toUpperCase()) : p;
+  try {
+    return normalize(realpathSync(resolved));
+  } catch {
+    return normalize(resolved);
+  }
+}
+
+/** Deterministic `ses_acp_…` alias scoped to (agent, canonical directory, acpSessionId). */
+export function importedVisibleId(agent: AgentBinding, directory: string, acpSessionId: string): string {
+  const key = agentBindingKey(agent);
+  const canonical = canonicalDirectory(directory);
+  const slug = acpSessionId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 24) || 'session';
+  const hash = createHash('sha256').update(`${key}\0${canonical}\0${acpSessionId}`).digest('hex').slice(0, 8);
+  return `ses_acp_${slug}_${hash}`;
+}
+
+function findExistingEntry(
+  entries: ReadonlyArray<[string, SessionMapEntry]>,
+  agentKey: string,
+  acpSessionId: string,
+  directory: string,
+): [string, SessionMapEntry] | undefined {
+  const targetDir = canonicalDirectory(directory);
+  let fallback: [string, SessionMapEntry] | undefined;
+  for (const pair of entries) {
+    const [visibleId, entry] = pair;
+    if (!visibleId.startsWith('ses_')) continue;
+    if (entry.acpSessionId !== acpSessionId) continue;
+    if (!entry.agent || agentBindingKey(entry.agent) !== agentKey) continue;
+    if (entry.directory !== undefined && canonicalDirectory(entry.directory) === targetDir) return pair;
+    if (entry.directory === undefined && fallback === undefined) fallback = pair;
+  }
+  return fallback;
+}
+
+/**
+ * Sync remote `session/list` entries into `SessionMap`.
+ *
+ * Pure over the provided `sessions` list so tests do not need a spawned agent.
+ * Skips untitled entries (preventing empty agent shells from polluting the map),
+ * deduplicates remote entries before `--limit`, preserves existing titles and `updatedAt`
+ * timestamps (never disturbing `-c` ranking; undated new rows use `updatedAt: 0`), and
+ * skips unexpired tombstoned aliases.
+ */
+export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
+  const { map, agent, directory, sessions, dryRun = false, match, exclude, limit } = options;
+  const now = options.now ?? Date.now();
+  const baseDirectory = canonicalDirectory(directory);
+  const agentKey = agentBindingKey(agent);
+  const agentLabel = agentBindingLabel(agent);
+  const existingEntries = map.entries();
+  const items: SessionSyncItem[] = [];
+  const deduped = new Map<
+    string,
+    {
+      acpSessionId: string;
+      directory: string;
+      title: string;
+      updatedAt?: number;
+    }
+  >();
+
+  for (const remote of sessions) {
+    const acpSessionId = typeof remote.sessionId === 'string' ? remote.sessionId.trim() : '';
+    const entryDir =
+      typeof remote.cwd === 'string' && remote.cwd.trim()
+        ? canonicalDirectory(remote.cwd.trim())
+        : baseDirectory;
+    if (!acpSessionId) {
+      items.push({ status: 'skipped', reason: 'invalid', acpSessionId: '', directory: entryDir });
+      continue;
+    }
+    if (entryDir !== baseDirectory) {
+      items.push({
+        status: 'skipped',
+        reason: 'directory',
+        acpSessionId,
+        directory: entryDir,
+        ...(typeof remote.title === 'string' && remote.title.trim() ? { title: remote.title.trim() } : {}),
+      });
+      continue;
+    }
+    const title = typeof remote.title === 'string' ? remote.title.trim() : '';
+    if (!title) {
+      items.push({ status: 'skipped', reason: 'untitled', acpSessionId, directory: entryDir });
+      continue;
+    }
+    if (match && !testRegex(match, title)) {
+      items.push({ status: 'skipped', reason: 'unmatched', acpSessionId, directory: entryDir, title });
+      continue;
+    }
+    if (exclude && testRegex(exclude, title)) {
+      items.push({ status: 'skipped', reason: 'excluded', acpSessionId, directory: entryDir, title });
+      continue;
+    }
+    const updatedAt = parseRemoteUpdatedAt(remote.updatedAt);
+    const dedupeKey = `${acpSessionId}\0${entryDir}`;
+    const prev = deduped.get(dedupeKey);
+    if (!prev || (updatedAt ?? 0) > (prev.updatedAt ?? 0)) {
+      deduped.set(dedupeKey, { acpSessionId, directory: entryDir, title, updatedAt });
+    }
+  }
+
+  const candidates = [...deduped.values()];
+  candidates.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.acpSessionId.localeCompare(b.acpSessionId));
+  const selected = limit !== undefined && limit > 0 ? candidates.slice(0, limit) : candidates;
+  const deferred = limit !== undefined && limit > 0 ? candidates.slice(limit) : [];
+  for (const c of deferred) {
+    items.push({
+      status: 'skipped',
+      reason: 'limit',
+      acpSessionId: c.acpSessionId,
+      directory: c.directory,
+      title: c.title,
+      ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
+    });
+  }
+
+  let imported = 0;
+  let updated = 0;
+  let unchanged = 0;
+  const matchedVisibleIds = new Set<string>();
+
+  for (const c of selected) {
+    const existing = findExistingEntry(existingEntries, agentKey, c.acpSessionId, c.directory);
+    if (existing) {
+      const [visibleId, entry] = existing;
+      if (matchedVisibleIds.has(visibleId)) {
+        unchanged += 1;
+        items.push({
+          status: 'unchanged',
+          id: visibleId,
+          acpSessionId: c.acpSessionId,
+          directory: entry.directory ?? c.directory,
+          title: entry.title ?? c.title,
+          updatedAt: entry.updatedAt,
+        });
+        continue;
+      }
+      matchedVisibleIds.add(visibleId);
+      if (!entry.title && c.title) {
+        if (!dryRun) {
+          map.rememberImported(visibleId, {
+            acpSessionId: c.acpSessionId,
+            directory: entry.directory ?? c.directory,
+            title: c.title,
+            agent,
+            updatedAt: entry.updatedAt,
+          });
+        }
+        updated += 1;
+        items.push({
+          status: 'updated',
+          id: visibleId,
+          acpSessionId: c.acpSessionId,
+          directory: entry.directory ?? c.directory,
+          title: c.title,
+          updatedAt: entry.updatedAt,
+        });
+      } else {
+        unchanged += 1;
+        items.push({
+          status: 'unchanged',
+          id: visibleId,
+          acpSessionId: c.acpSessionId,
+          directory: entry.directory ?? c.directory,
+          title: entry.title ?? c.title,
+          updatedAt: entry.updatedAt,
+        });
+      }
+      continue;
+    }
+
+    const visibleId = importedVisibleId(agent, c.directory, c.acpSessionId);
+    if (map.isTombstoned(visibleId, now)) {
+      items.push({
+        status: 'skipped',
+        reason: 'deleted',
+        id: visibleId,
+        acpSessionId: c.acpSessionId,
+        directory: c.directory,
+        title: c.title,
+        ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
+      });
+      continue;
+    }
+    // Use 0 (unknown) rather than `now` when the agent omitted updatedAt, so undated old
+    // conversations never jump ahead of actively used sessions in `-c` / `/resume`.
+    const stamp = c.updatedAt ?? 0;
+    if (!dryRun) {
+      map.rememberImported(visibleId, {
+        acpSessionId: c.acpSessionId,
+        directory: c.directory,
+        title: c.title,
+        agent,
+        updatedAt: stamp,
+      });
+    }
+    imported += 1;
+    items.push({
+      status: 'imported',
+      id: visibleId,
+      acpSessionId: c.acpSessionId,
+      directory: c.directory,
+      title: c.title,
+      updatedAt: stamp,
+    });
+  }
+
+  const skipped = items.filter((item) => item.status === 'skipped').length;
+  return {
+    directory: baseDirectory,
+    agent: agentLabel,
+    dryRun,
+    imported,
+    updated,
+    unchanged,
+    skipped,
+    total: sessions.length,
+    entries: items,
+  };
+}
+
+export function renderSyncResult(result: SessionSyncResult, options: RenderOptions = {}): string {
+  const now = options.now ?? Date.now();
+  const lines: string[] = [];
+  const prefix = result.dryRun ? 'dry run: ' : '';
+  lines.push(
+    `  ${prefix}imported ${result.imported}, updated ${result.updated}, unchanged ${result.unchanged}, skipped ${result.skipped} (of ${result.total} listed by ${result.agent})`,
+  );
+  for (const item of result.entries) {
+    if (item.status === 'unchanged') continue;
+    const tag = item.status === 'skipped' ? `skip:${item.reason ?? 'other'}` : item.status;
+    const id = item.id ?? item.acpSessionId;
+    const when = item.updatedAt ? `  ${relativeTime(item.updatedAt, now).trim()}` : '';
+    const title = item.title ? truncateMiddle(item.title, 60) : '-';
+    lines.push(`    ${tag.padEnd(14)} ${id}${when}  ${title}`);
   }
   return lines.join('\n');
 }

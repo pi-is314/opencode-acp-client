@@ -3,11 +3,14 @@ import { describe, expect, it } from 'vitest';
 import {
   countSessions,
   DEFAULT_PAGE,
+  importedVisibleId,
   listSessions,
   matchesAgent,
   matchesDirectory,
   relativeTime,
   renderSessions,
+  renderSyncResult,
+  syncSessions,
   truncateMiddle,
 } from '../src/sessions-command.js';
 import type { SessionMap, SessionMapEntry } from '../src/session-map.js';
@@ -157,5 +160,230 @@ describe('the directory and agent filters', () => {
   it('normalises whitespace, because a hand-typed filter may not match argv', () => {
     expect(matchesAgent('kimi acp', 'kimi   acp')).toBe(true);
     expect(matchesAgent('kimi acp', '  kimi acp  ')).toBe(true);
+  });
+});
+
+describe('syncing remote sessions into the map', () => {
+  const sample = { command: 'sample-agent', args: ['acp'] };
+  const other = { command: 'dsh', args: ['--profile', 'acp'] };
+  const now = Date.parse('2026-12-30T10:00:00Z');
+  const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  const inMemoryMap = (
+    rows: Record<string, SessionMapEntry> = {},
+    tombstones: string[] = [],
+    tombstoneAt = now,
+  ) => {
+    const data = new Map(Object.entries(rows));
+    const dead = new Map(tombstones.map((id) => [id, tombstoneAt]));
+    return {
+      entries: () => [...data.entries()],
+      isTombstoned: (id: string, at = now) => {
+        const ts = dead.get(id);
+        return ts !== undefined && ts >= at - TOMBSTONE_TTL_MS;
+      },
+      rememberImported: (
+        visibleId: string,
+        input: {
+          acpSessionId: string;
+          directory?: string;
+          title?: string;
+          agent: { command: string; args: string[] };
+          updatedAt: number;
+        },
+      ) => {
+        const existing = data.get(visibleId);
+        if (existing) {
+          if (existing.acpSessionId !== input.acpSessionId) return;
+          if (
+            existing.agent &&
+            (existing.agent.command !== input.agent.command ||
+              JSON.stringify(existing.agent.args) !== JSON.stringify(input.agent.args))
+          ) {
+            return;
+          }
+          if (!existing.title && input.title) existing.title = input.title;
+          return;
+        }
+        data.set(visibleId, {
+          acpSessionId: input.acpSessionId,
+          ...(input.directory ? { directory: input.directory } : {}),
+          ...(input.title ? { title: input.title } : {}),
+          agent: input.agent,
+          updatedAt: input.updatedAt,
+        });
+      },
+      data,
+    };
+  };
+
+  it('mints deterministic, collision-free visible aliases per agent, directory, and session id', () => {
+    const a = importedVisibleId(sample, '/w', 'main');
+    const b = importedVisibleId(sample, '/w', 'main');
+    const c = importedVisibleId(other, '/w', 'main');
+    const d = importedVisibleId(sample, '/other', 'main');
+    expect(a).toMatch(/^ses_acp_main_[0-9a-f]{8}$/);
+    expect(a).toBe(b);
+    expect(c).not.toBe(a);
+    expect(d).not.toBe(a);
+  });
+
+  it('imports titled remote sessions newest-first with agent timestamps and skips untitled/filtered ones', () => {
+    const mem = inMemoryMap();
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      exclude: /careful implementer/i,
+      sessions: [
+        { sessionId: 'old', cwd: '/w', title: 'Old side chat', updatedAt: '2026-12-01T00:00:00Z' },
+        { sessionId: 'main', cwd: '/w', title: 'main chat', updatedAt: '2026-12-29T00:00:00Z' },
+        { sessionId: 'noise', cwd: '/w', title: 'You are a careful implementer.', updatedAt: '2026-12-30T00:00:00Z' },
+        { sessionId: 'blank', cwd: '/w', title: '   ', updatedAt: '2026-12-30T00:00:00Z' },
+      ],
+    });
+    expect(res.imported).toBe(2);
+    expect(res.updated).toBe(0);
+    expect(res.unchanged).toBe(0);
+    expect(res.skipped).toBe(2);
+    expect(mem.data.size).toBe(2);
+    const mainRow = [...mem.data.values()].find((r) => r.acpSessionId === 'main')!;
+    expect(mainRow.updatedAt).toBe(Date.parse('2026-12-29T00:00:00Z'));
+    expect(mainRow.createdAt).toBeUndefined();
+    expect(renderSyncResult(res)).toContain('imported 2');
+  });
+
+  it('supports --match, --limit, and --dry-run without mutating the map', () => {
+    const mem = inMemoryMap();
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      dryRun: true,
+      match: /chat/gi,
+      limit: 1,
+      sessions: [
+        { sessionId: 's1', cwd: '/w', title: 'Older chat', updatedAt: '2026-12-10T00:00:00Z' },
+        { sessionId: 's2', cwd: '/w', title: 'Newer chat', updatedAt: '2026-12-20T00:00:00Z' },
+        { sessionId: 's3', cwd: '/w', title: 'Unrelated note', updatedAt: '2026-12-25T00:00:00Z' },
+      ],
+    });
+    expect(res.dryRun).toBe(true);
+    expect(res.imported).toBe(1);
+    expect(res.entries.find((e) => e.status === 'imported')?.acpSessionId).toBe('s2');
+    expect(mem.data.size).toBe(0);
+    expect(renderSyncResult(res)).toContain('dry run');
+  });
+
+  it('skips entries from other directories even when the agent ignores cwd filtering', () => {
+    const mem = inMemoryMap();
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      sessions: [
+        { sessionId: 'mine', cwd: '/w', title: 'In workspace', updatedAt: '2026-12-29T00:00:00Z' },
+        { sessionId: 'other', cwd: '/elsewhere', title: 'Other workspace', updatedAt: '2026-12-30T00:00:00Z' },
+      ],
+    });
+    expect(res.imported).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(res.entries.find((e) => e.acpSessionId === 'other')?.reason).toBe('directory');
+  });
+
+  it('reuses existing visible ids for the same agent, ignores other agents with the same id, and skips tombstones', () => {
+    const tombId = importedVisibleId(sample, '/w', 'deleted-side');
+    const mem = inMemoryMap(
+      {
+        ses_existing: {
+          acpSessionId: 'main',
+          directory: '/w',
+          title: 'My renamed main',
+          agent: sample,
+          updatedAt: 1000,
+        },
+        ses_untitled: {
+          acpSessionId: 'side-1',
+          directory: '/w',
+          agent: sample,
+          updatedAt: 2000,
+        },
+        ses_other_agent: {
+          acpSessionId: 'side-2',
+          directory: '/w',
+          title: 'Other agent chat',
+          agent: other,
+          updatedAt: 3000,
+        },
+      },
+      [tombId],
+    );
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      sessions: [
+        { sessionId: 'main', cwd: '/w', title: 'main chat', updatedAt: '2026-12-29T00:00:00Z' },
+        { sessionId: 'side-1', cwd: '/w', title: 'Backfilled title', updatedAt: '2026-12-28T00:00:00Z' },
+        { sessionId: 'side-2', cwd: '/w', title: 'Sample side 2', updatedAt: '2026-12-27T00:00:00Z' },
+        { sessionId: 'deleted-side', cwd: '/w', title: 'Old deleted', updatedAt: '2026-12-26T00:00:00Z' },
+      ],
+    });
+    expect(res.unchanged).toBe(1);
+    expect(res.updated).toBe(1);
+    expect(res.imported).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(mem.data.get('ses_existing')?.title).toBe('My renamed main');
+    expect(mem.data.get('ses_existing')?.updatedAt).toBe(1000);
+    expect(mem.data.get('ses_untitled')?.title).toBe('Backfilled title');
+    expect(mem.data.get('ses_untitled')?.updatedAt).toBe(2000);
+    expect(mem.data.has(importedVisibleId(sample, '/w', 'side-2'))).toBe(true);
+    expect(mem.data.has(tombId)).toBe(false);
+  });
+
+  it('deduplicates duplicate remote ids before limit, uses updatedAt 0 for undated rows, and normalises trailing slashes', () => {
+    const mem = inMemoryMap({
+      ses_trail: {
+        acpSessionId: 'existing-1',
+        directory: '/w',
+        title: 'Existing',
+        agent: sample,
+        updatedAt: 5000,
+      },
+    });
+    expect(importedVisibleId(sample, '/w/', 'same')).toBe(importedVisibleId(sample, '/w', 'same'));
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w/',
+      now,
+      limit: 2,
+      sessions: [
+        { sessionId: 'dup', cwd: '/w/', title: 'Dup older', updatedAt: '2026-12-01T00:00:00Z' },
+        { sessionId: 'dup', cwd: '/w', title: 'Dup newer', updatedAt: '2026-12-20T00:00:00Z' },
+        { sessionId: 'existing-1', cwd: '/w/', title: 'Existing remote', updatedAt: '2026-12-10T00:00:00Z' },
+        { sessionId: 'undated', cwd: '/w', title: 'No timestamp' },
+      ],
+    });
+    expect(res.imported).toBe(1);
+    expect(res.unchanged).toBe(1);
+    expect(res.skipped).toBe(1);
+    expect(res.entries.find((e) => e.acpSessionId === 'dup')?.title).toBe('Dup newer');
+    expect(res.entries.find((e) => e.acpSessionId === 'undated')?.reason).toBe('limit');
+
+    const mem2 = inMemoryMap();
+    const res2 = syncSessions({
+      map: mem2 as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      sessions: [{ sessionId: 'undated', cwd: '/w', title: 'Undated chat' }],
+    });
+    expect(res2.imported).toBe(1);
+    expect([...mem2.data.values()][0]?.updatedAt).toBe(0);
   });
 });
