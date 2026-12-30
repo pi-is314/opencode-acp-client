@@ -751,6 +751,30 @@ describe('startup /api/model race and fallback catalog', () => {
     ).toBe(true);
   });
 
+  it('treats a non-placeholder provider/default model as real without re-emitting session.model.selected every turn', async () => {
+    const url = await startLaunched('rich-turn', {
+      FAKE_ACP_MODELS: 'provider-default',
+    });
+    const session = await createSession(url);
+    await runTurn(url, session, 'first');
+
+    const catalog = (await (await fetch(`${url}/api/model`)).json()) as {
+      data: Array<{ id?: string; providerID?: string }>;
+    };
+    expect(catalog.data.some((m) => m.providerID === 'custom' && m.id === 'default')).toBe(true);
+
+    const beforeLogs = logs.length;
+    const sse = await sseDuring(url, () => runTurn(url, session, 'second'));
+    expect(sse).not.toContain('session.model.selected');
+    expect(logs.slice(beforeLogs).join('\n')).not.toContain('adopted model custom/default');
+
+    const items = await messages(url, session);
+    const assistant = items.find((item) => item.type === 'assistant') as
+      | { model?: { providerID?: string; id?: string } }
+      | undefined;
+    expect(assistant?.model).toEqual({ providerID: 'custom', id: 'default' });
+  });
+
   it('GET /api/command does not eagerly session/load adopted sessions when commands are already known', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oac-cmd-noload-'));
     const mapPath = join(dir, 'sessions.json');

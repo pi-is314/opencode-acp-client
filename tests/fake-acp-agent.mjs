@@ -356,6 +356,7 @@ function modeOption(currentValue = 'default') {
 
 function advertisedModelValues() {
   if (process.env.FAKE_ACP_MODELS_SUFFIXED === '1') return ['suffixed-1', 'suffixed-2']
+  if (process.env.FAKE_ACP_MODELS === 'provider-default') return ['custom/default']
   if (process.env.FAKE_ACP_MODELS === 'bare' || process.env.FAKE_ACP_MODELS === 'grouped') {
     return ['bare-1', 'bare-2']
   }
@@ -389,6 +390,15 @@ function configOptionsFor(sessionId, overrides = {}) {
         { value: 'suffixed-1', name: 'Suffixed One' },
         { value: 'suffixed-2', name: 'Suffixed Two' },
       ],
+    })
+  } else if (process.env.FAKE_ACP_MODELS === 'provider-default') {
+    list.push({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: model,
+      options: [{ value: 'custom/default', name: 'Custom Default' }],
     })
   } else if (process.env.FAKE_ACP_MODELS === 'bare') {
     list.push({
