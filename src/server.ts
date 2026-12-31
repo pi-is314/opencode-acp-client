@@ -1764,7 +1764,7 @@ export class BridgeServer {
       this.log(
         `[bridge] /api/model: focused=${focused?.session.id ?? 'none'} ` +
           `models=${models.length} providers=${realProviders.length}` +
-          `${realProviders.length ? ` (${realProviders.slice(0, 3).join(', ')}${realProviders.length > 3 ? ', …' : ''})` : models.length > 1 || (models[0]?.['id'] ?? 'default') !== 'default' ? ' (single provider)' : ' (placeholder only)'}` +
+          `${realProviders.length ? ` (${realProviders.slice(0, 3).join(', ')}${realProviders.length > 3 ? ', …' : ''})` : models.some((m) => this.isRealModel(m)) ? ' (single provider)' : ' (placeholder only)'}` +
           ` sessions=${this.state.all().length} connected=${this.agents.size}`,
       );
       const types = new URL(req.url ?? '/', 'http://localhost').searchParams.getAll('types').flatMap((value) => value.split(','));
@@ -3634,7 +3634,7 @@ export class BridgeServer {
       // The placeholder `the backend/default` exists so the composer is never empty
       // before ACP is ready. It is not a model the backend knows, so forwarding it
       // fails with "Invalid params" and leaves the session unusable.
-      if (requested?.providerID === PLACEHOLDER_BACKEND && requested.modelID === 'default') {
+      if (requested && !this.isRealModel(requested)) {
         this.log('[bridge] /model: ignoring the pre-ACP placeholder selection');
         noContent();
         return;
@@ -4059,7 +4059,7 @@ export class BridgeServer {
     record: SessionRecord,
     model: { providerID: string; modelID: string },
   ): boolean {
-    if (model.providerID === PLACEHOLDER_BACKEND && model.modelID === 'default') return false;
+    if (!this.isRealModel(model)) return false;
     const own = this.modelCatalog(record).models;
     return (
       own.length === 0 ||
@@ -4090,10 +4090,11 @@ export class BridgeServer {
     }
   }
 
-  private isRealModel(model: Record<string, unknown>): boolean {
-    const id = String(model['modelID'] ?? model['id'] ?? '');
-    if (id === '' || id === 'default') return false;
-    return typeof model['modelID'] === 'string' || typeof model['id'] === 'string';
+  private isRealModel(model: { providerID?: unknown; modelID?: unknown; id?: unknown }): boolean {
+    const id = typeof model.modelID === 'string' ? model.modelID : typeof model.id === 'string' ? model.id : '';
+    if (id === '') return false;
+    const provider = typeof model.providerID === 'string' ? model.providerID : '';
+    return !((provider === '' || provider === PLACEHOLDER_BACKEND) && id === 'default');
   }
   /**
    * The model the agent's own config state names, if it advertises one.
@@ -4416,7 +4417,7 @@ export class BridgeServer {
   ): Promise<void> {
     const desired = record.pendingModel ?? record.model;
     record.pendingModel = undefined;
-    if (!desired || (desired.providerID === PLACEHOLDER_BACKEND && desired.modelID === 'default')) {
+    if (!desired || !this.isRealModel(desired)) {
       return;
     }
     const reported = this.reportedModelFor(record);
