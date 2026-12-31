@@ -29,7 +29,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -46,9 +46,11 @@ import {
   DEFAULT_PAGE,
   listSessions,
   renderSessions,
+  renderSyncResult,
+  syncSessions,
   type SessionListOptions,
 } from './sessions-command.js';
-import { launchSpec } from './acp/client.js';
+import { AcpClient, launchSpec } from './acp/client.js';
 import { isLoopbackHost } from './web-proxy.js';
 import { BridgeServer } from './server.js';
 import {
@@ -193,6 +195,11 @@ interface ParsedArgs {
   sessionsOffset: number;
   sessionsDirectory?: string;
   sessionsUnknown: string[];
+  sessionSync: boolean;
+  sessionSyncDryRun: boolean;
+  sessionSyncMatch?: string;
+  sessionSyncExclude?: string;
+  sessionSyncLimit?: number;
   refusedWord?: string;
   replacedFlags: string[];
   cliOnlyFlags: string[];
@@ -504,6 +511,11 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
   let sessionsLimit = DEFAULT_PAGE;
   let sessionsOffset = 0;
   let sessionsDirectory: string | undefined;
+  let sessionSync = false;
+  let sessionSyncDryRun = false;
+  let sessionSyncMatch: string | undefined;
+  let sessionSyncExclude: string | undefined;
+  let sessionSyncLimit: number | undefined;
   /** Explicit table width; `stdout.columns` is undefined when piped. */
   let sessionsWidth: number | undefined;
   /**
@@ -601,7 +613,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     // ★ `session list`. Claimed here, beside `service`'s action, because `!sawFirstBare` has
     // already consumed the command name — a second bare word never reaches that branch.
     if (bridgeCommand === 'sessions') {
-      if (arg === 'list') {
+      if (sawSessionWord && arg === 'list') {
+        sawSessionWord = false;
+        continue;
+      }
+      if (sawSessionWord && arg === 'sync') {
+        sessionSync = true;
         sawSessionWord = false;
         continue;
       }
@@ -609,9 +626,12 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
         // flags fall through to the sessions handlers below
       } else if (sawSessionWord) {
         throw new Error(
-          `session ${arg}: only \`session list\` is implemented here ` +
+          `session ${arg}: only \`session list\` and \`session sync\` are implemented here ` +
             `(opencode's session delete/export/import manage ITS store, not this bridge's)`,
         );
+      } else {
+        sessionsUnknown.push(arg);
+        continue;
       }
     }
     if (bridgeCommand === 'service' && (arg === 'start' || arg === 'stop' || arg === 'status' || arg === 'restart')) {
@@ -901,25 +921,42 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       continue;
     }
     if (bridgeCommand === 'sessions') {
+      const takeValue = (flag: string): string => {
+        const next = argv[index + 1];
+        if (next === undefined || next === '--') {
+          throw new Error(`\`${flag}\` requires a value`);
+        }
+        index += 1;
+        return next;
+      };
+      // ★ Removed on purpose, and refused LOUDLY rather than ignored. Checked before
+      // `if (sessionSync)` so both `session list` and `session sync` give the same error.
+      if (arg === '--agent' || arg === '-A' || arg.startsWith('--agent=')) {
+        const sub = sessionSync ? 'session sync' : 'session list';
+        throw new Error(
+          '--agent is gone: name the agent after `--`, exactly as you launch it ' +
+            `(e.g. \`oc-acp-client ${sub} -- kimi acp\`). For a partial match, pipe through grep: ` +
+            '`oc-acp-client session list | grep kimi`',
+        );
+      }
       if (arg === '--json') sessionsJson = true;
+      else if (arg === '--directory' || arg === '-C') sessionsDirectory = takeValue(arg);
+      else if (arg.startsWith('--directory=')) sessionsDirectory = arg.slice('--directory='.length);
+      else if (sessionSync) {
+        if (arg === '--dry-run') sessionSyncDryRun = true;
+        else if (arg === '--match') sessionSyncMatch = takeValue(arg);
+        else if (arg.startsWith('--match=')) sessionSyncMatch = arg.slice('--match='.length);
+        else if (arg === '--exclude') sessionSyncExclude = takeValue(arg);
+        else if (arg.startsWith('--exclude=')) sessionSyncExclude = arg.slice('--exclude='.length);
+        else if (arg === '--limit') sessionSyncLimit = Number(takeValue(arg));
+        else if (arg.startsWith('--limit=')) sessionSyncLimit = Number(arg.slice('--limit='.length));
+        else sessionsUnknown.push(arg);
+      }
       else if (arg === '--all') sessionsLimit = 0;
       else if (arg === '--limit') sessionsLimit = Number(argv[++index]) || DEFAULT_PAGE;
       else if (arg.startsWith('--limit=')) sessionsLimit = Number(arg.slice('--limit='.length)) || DEFAULT_PAGE;
       else if (arg === '--offset') sessionsOffset = Math.max(0, Number(argv[++index]) || 0);
       else if (arg.startsWith('--offset=')) sessionsOffset = Math.max(0, Number(arg.slice('--offset='.length)) || 0);
-      else if (arg === '--directory' || arg === '-C') sessionsDirectory = String(argv[++index] ?? '');
-      else if (arg.startsWith('--directory=')) sessionsDirectory = arg.slice('--directory='.length);
-      // ★ Removed on purpose, and refused LOUDLY rather than ignored. It used to accept a
-      // fragment (`--agent kimi` matching `kimi acp`), which was ambiguous; every filter that
-      // names an agent now takes `-- <agent>` and compares exactly. Swallowing the flag would
-      // turn "my filter stopped working" into "this command lists too much".
-      else if (arg === '--agent' || arg === '-A' || arg.startsWith('--agent=')) {
-        throw new Error(
-          '--agent is gone: name the agent after `--`, exactly as you launch it ' +
-            "(e.g. `oc-acp-client sessions -- kimi acp`). For a partial match, pipe through grep: " +
-            '`oc-acp-client sessions | grep kimi`',
-        );
-      }
       else if (arg === '--width') sessionsWidth = Number(argv[++index]) || undefined;
       else if (arg.startsWith('--width=')) sessionsWidth = Number(arg.slice('--width='.length)) || undefined;
       else if (arg === '--next') sessionsOffset = -1;
@@ -1094,8 +1131,13 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
     sessionsJson,
     sessionsLimit,
     sessionsOffset,
-    ...(sessionsDirectory ? { sessionsDirectory } : {}),
+    ...(sessionsDirectory !== undefined ? { sessionsDirectory } : {}),
     sessionsUnknown,
+    sessionSync,
+    sessionSyncDryRun,
+    ...(sessionSyncMatch !== undefined ? { sessionSyncMatch } : {}),
+    ...(sessionSyncExclude !== undefined ? { sessionSyncExclude } : {}),
+    ...(sessionSyncLimit !== undefined ? { sessionSyncLimit } : {}),
     ...(refusedWord ? { refusedWord } : {}),
     replacedFlags,
     cliOnlyFlags,
@@ -1369,6 +1411,7 @@ export function printHelp(): void {
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
         ['session list', 'History: conversations this tool remembers, newest first'],
+        ['session sync -- <agent>', 'Import titled remote sessions via ACP session/list (--dry-run, --match, --exclude, --limit)'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['service <a>', 'start | restart | stop | status the background server'],
         ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],
@@ -2168,6 +2211,124 @@ function runSessionsCommand(args: ParsedArgs): void {
     process.stdout.write(`  ${shown}  —  next page: --offset ${offset + rows.length}\n`);
   } else {
     process.stdout.write(`  ${shown}\n`);
+  }
+}
+
+/**
+ * `session sync -- <agent>` — explicitly import titled remote sessions from ACP `session/list`.
+ *
+ * Kept out of `GET /api/session` on purpose: some agents return internal/private sessions
+ * (e.g. system-prompted sub-runs), so batch import is an explicit command with preview and
+ * regex filters rather than silent startup adoption.
+ */
+async function runSessionSyncCommand(args: ParsedArgs): Promise<void> {
+  if (args.sessionsUnknown.length > 0) {
+    process.stderr.write(
+      `  unknown option${args.sessionsUnknown.length > 1 ? 's' : ''} for \`session sync\`: ` +
+        `${args.sessionsUnknown.join(' ')}\n` +
+        '  known: --dry-run, --match RE, --exclude RE, --limit N, --directory DIR, --json\n',
+    );
+    process.exitCode = 2;
+    return;
+  }
+  if (!args.agentCommand) {
+    process.stderr.write(
+      '  `session sync` needs an agent after `--` (e.g. `oc-acp-client session sync -- <agent>`).\n',
+    );
+    process.exitCode = 2;
+    return;
+  }
+  const compileRegex = (flag: string, pattern: string | undefined): RegExp | undefined | null => {
+    if (pattern === undefined) return undefined;
+    try {
+      return new RegExp(pattern, 'i');
+    } catch (error) {
+      process.stderr.write(`  invalid ${flag} regex: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 2;
+      return null;
+    }
+  };
+  const match = compileRegex('--match', args.sessionSyncMatch);
+  if (match === null) return;
+  const exclude = compileRegex('--exclude', args.sessionSyncExclude);
+  if (exclude === null) return;
+  if (
+    args.sessionSyncLimit !== undefined &&
+    (!Number.isInteger(args.sessionSyncLimit) || args.sessionSyncLimit <= 0)
+  ) {
+    process.stderr.write('  --limit must be a positive integer\n');
+    process.exitCode = 2;
+    return;
+  }
+
+  if (args.sessionsDirectory !== undefined && args.sessionsDirectory.trim() === '') {
+    process.stderr.write('  --directory must be a non-empty path\n');
+    process.exitCode = 2;
+    return;
+  }
+  const expandHome = (value: string): string => {
+    if (value === '~') return homedir();
+    if (value.startsWith('~/') || value.startsWith('~\\')) return join(homedir(), value.slice(2));
+    return value;
+  };
+  const directory = args.sessionsDirectory !== undefined ? resolve(expandHome(args.sessionsDirectory)) : process.cwd();
+  if (!existsSync(directory) || !statSync(directory).isDirectory()) {
+    process.stderr.write(`  --directory is not an existing directory: ${directory}\n`);
+    process.exitCode = 2;
+    return;
+  }
+  const agent = { command: args.agentCommand, args: args.agentArgs };
+  const client = new AcpClient({
+    command: agent.command,
+    args: agent.args,
+    cwd: directory,
+    onLog: (line) => {
+      if (process.env['OPENCODE_ACP_CLIENT_TRACE'] === '1') process.stderr.write(`${line}\n`);
+    },
+  });
+  try {
+    await client.initialize();
+    if (!client.capabilities.listSessions) {
+      process.stderr.write(
+        `  agent \`${agentBindingLabel(agent)}\` does not advertise sessionCapabilities.list; nothing to sync.\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const remote = await client.listSessions(directory);
+    const map = new SessionMap((line) => process.stderr.write(`${line}\n`));
+    const result = syncSessions({
+      map,
+      agent,
+      directory,
+      sessions: remote,
+      dryRun: args.sessionSyncDryRun,
+      ...(match ? { match } : {}),
+      ...(exclude ? { exclude } : {}),
+      ...(args.sessionSyncLimit !== undefined ? { limit: args.sessionSyncLimit } : {}),
+    });
+    if (!args.sessionSyncDryRun && (result.imported > 0 || result.updated > 0)) {
+      map.flush();
+      const persisted = new Set(new SessionMap(() => {}).entries().map(([id]) => id));
+      const evicted = result.entries.filter((item) => item.status === 'imported' && item.id && !persisted.has(item.id));
+      if (evicted.length > 0) {
+        process.stderr.write(
+          `  warning: ${evicted.length} imported session${evicted.length > 1 ? 's were' : ' was'} evicted by the session map cap (500 entries)\n`,
+        );
+      }
+    }
+    if (args.sessionsJson) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${renderSyncResult(result)}\n`);
+    }
+  } catch (error) {
+    process.stderr.write(
+      `  session sync failed: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  } finally {
+    await client.dispose().catch(() => undefined);
   }
 }
 
@@ -3227,7 +3388,11 @@ async function main(options: { attachTo?: string; attachPid?: number } = {}): Pr
     return;
   }
   if (args.bridgeCommand === 'sessions') {
-    runSessionsCommand(args);
+    if (args.sessionSync) {
+      await runSessionSyncCommand(args);
+    } else {
+      runSessionsCommand(args);
+    }
     return;
   }
   if (args.bridgeCommand === 'service') {

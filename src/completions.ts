@@ -64,7 +64,8 @@ const TOP_FLAGS = [
 ];
 const SHELL_CHOICES = ['bash', 'zsh', 'fish', 'powershell', 'sh', 'pwsh'];
 const LOG_LEVELS = ['all', 'trace', 'debug', 'info', 'warn', 'warning', 'error', 'fatal', 'none'];
-const SESSION_FLAGS = ['--json', '--all', '--limit', '--offset', '--directory', '--width', '--help'];
+const SESSION_LIST_FLAGS = ['--json', '--all', '--limit', '--offset', '--directory', '--width', '--help'];
+const SESSION_SYNC_FLAGS = ['--dry-run', '--match', '--exclude', '--limit', '--directory', '--json', '--help'];
 const SERVE_FLAGS = ['--port', '--hostname', '--cors', '--service', '--web-password', '--opencode-bin', '--help'];
 const PAIR_FLAGS = ['--remote', '--url', '--yes', '-y', '--help'];
 const UPGRADE_FLAGS = ['--check', '--help'];
@@ -100,7 +101,7 @@ _oc_acp_client() {
   case "$prev" in
     --completions) _oac_offer "${words(SHELL_CHOICES)}"; return 0 ;;
     --log-level) _oac_offer "${words(LOG_LEVELS)}"; return 0 ;;
-    --session|-s|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
+    --session|-s|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--match|--exclude|--url) return 0 ;;
   esac
 
   if [ "$first" = "service" ]; then
@@ -124,8 +125,11 @@ _oc_acp_client() {
   fi
 
   if [ "$first" = "session" ]; then
-    if [[ "$cur" == -* ]]; then _oac_offer "${words(SESSION_FLAGS)}"; return 0; fi
-    if [ "$COMP_CWORD" -eq 2 ]; then _oac_offer "list"; else _oac_offer "${words(SESSION_FLAGS)}"; fi
+    if [[ "$cur" == -* ]]; then
+      if [ "$second" = "sync" ]; then _oac_offer "${words(SESSION_SYNC_FLAGS)}"; else _oac_offer "${words(SESSION_LIST_FLAGS)}"; fi
+      return 0
+    fi
+    if [ "$COMP_CWORD" -eq 2 ]; then _oac_offer "list sync"; elif [ "$second" = "sync" ]; then _oac_offer "${words(SESSION_SYNC_FLAGS)}"; else _oac_offer "${words(SESSION_LIST_FLAGS)}"; fi
     return 0
   fi
 
@@ -158,12 +162,13 @@ function zshScript(): string {
 #   then add ~/.zsh/completions to your fpath
 #
 _oc_acp_client() {
-  local -a commands service_actions service_keys top_flags session_flags serve_flags pair_flags upgrade_flags service_flags shell_values log_values bool_values
+  local -a commands service_actions service_keys top_flags session_list_flags session_sync_flags serve_flags pair_flags upgrade_flags service_flags shell_values log_values bool_values
   commands=(${commands})
   service_actions=(${actions})
   service_keys=(${keys})
   top_flags=(${TOP_FLAGS.map((value) => `'${value}'`).join(' ')})
-  session_flags=(${SESSION_FLAGS.map((value) => `'${value}'`).join(' ')})
+  session_list_flags=(${SESSION_LIST_FLAGS.map((value) => `'${value}'`).join(' ')})
+  session_sync_flags=(${SESSION_SYNC_FLAGS.map((value) => `'${value}'`).join(' ')})
   serve_flags=(${SERVE_FLAGS.map((value) => `'${value}'`).join(' ')})
   pair_flags=(${PAIR_FLAGS.map((value) => `'${value}'`).join(' ')})
   upgrade_flags=(${UPGRADE_FLAGS.map((value) => `'${value}'`).join(' ')})
@@ -183,7 +188,7 @@ _oc_acp_client() {
   case "$prev" in
     --completions) _describe 'shell' shell_values; return 0 ;;
     --log-level) _describe 'level' log_values; return 0 ;;
-    --session|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--url) return 0 ;;
+    --session|--prompt|--server|--web-password|--opencode-bin|--port|--hostname|--limit|--offset|--directory|--width|--match|--exclude|--url) return 0 ;;
   esac
 
   if [[ "$first" == "service" ]]; then
@@ -198,8 +203,11 @@ _oc_acp_client() {
   fi
 
   if [[ "$first" == "session" ]]; then
-    if [[ "$cur" == -* ]]; then _describe 'flag' session_flags; return 0; fi
-    if [[ "$CURRENT" -eq 3 ]]; then _describe 'verb' 'list:list'; else _describe 'flag' session_flags; fi
+    if [[ "$cur" == -* ]]; then
+      if [[ "$second" == "sync" ]]; then _describe 'flag' session_sync_flags; else _describe 'flag' session_list_flags; fi
+      return 0
+    fi
+    if [[ "$CURRENT" -eq 3 ]]; then _describe 'verb' 'list:list sync:sync'; elif [[ "$second" == "sync" ]]; then _describe 'flag' session_sync_flags; else _describe 'flag' session_list_flags; fi
     return 0
   fi
 
@@ -233,9 +241,12 @@ function fishScript(): string {
   lines.push("  complete -c $cmd -n '__fish_seen_subcommand_from service; and not __fish_seen_subcommand_from start restart stop status get set unset' -a '" + SERVICE_ACTIONS.map(([name]) => name).join(' ') + "' -d 'service action'");
   lines.push("  complete -c $cmd -n '__fish_seen_subcommand_from service; and __fish_seen_subcommand_from get set unset' -a '" + SERVICE_KEYS.map(([name]) => name).join(' ') + "' -d 'service setting'");
   lines.push("  complete -c $cmd -n '__fish_seen_subcommand_from service; and __fish_seen_subcommand_from set; and __fish_seen_subcommand_from remote disabled' -a 'true false' -d 'boolean'");
-  lines.push("  complete -c $cmd -n '__fish_seen_subcommand_from session' -a 'list' -d 'list remembered sessions'");
-  for (const flag of SESSION_FLAGS) {
-    lines.push(`  complete -c $cmd -n '__fish_seen_subcommand_from session' -l ${flag.replace(/^--/, '')} -d 'session list flag'`);
+  lines.push("  complete -c $cmd -n '__fish_seen_subcommand_from session; and not __fish_seen_subcommand_from list sync' -a 'list sync' -d 'session action'");
+  for (const flag of SESSION_LIST_FLAGS) {
+    lines.push(`  complete -c $cmd -n '__fish_seen_subcommand_from session; and not __fish_seen_subcommand_from sync' -l ${flag.replace(/^--/, '')} -d 'session list flag'`);
+  }
+  for (const flag of SESSION_SYNC_FLAGS) {
+    lines.push(`  complete -c $cmd -n '__fish_seen_subcommand_from session; and __fish_seen_subcommand_from sync' -l ${flag.replace(/^--/, '')} -d 'session sync flag'`);
   }
   for (const flag of SERVE_FLAGS) {
     lines.push(`  complete -c $cmd -n '__fish_seen_subcommand_from serve' -l ${flag.replace(/^--/, '')} -d 'serve flag'`);
@@ -290,7 +301,7 @@ Register-ArgumentCompleter -Native -CommandName ${PROGRAMS.map((program) => `'${
   switch ($prev) {
     '--completions' { Offer @('${SHELL_CHOICES.join("','")}'); return }
     '--log-level' { Offer @('${LOG_LEVELS.join("','")}'); return }
-    { $_ -in @('--session','--prompt','--server','--web-password','--opencode-bin','--port','--hostname','--limit','--offset','--directory','--width','--url') } { return }
+    { $_ -in @('--session','--prompt','--server','--web-password','--opencode-bin','--port','--hostname','--limit','--offset','--directory','--width','--match','--exclude','--url') } { return }
   }
   if ($first -eq 'service') {
     if ($cur.StartsWith('-')) { Offer @('${SERVICE_FLAGS.join("','")}'); return }
@@ -301,8 +312,9 @@ Register-ArgumentCompleter -Native -CommandName ${PROGRAMS.map((program) => `'${
     Offer @('${SERVICE_FLAGS.join("','")}'); return
   }
   if ($first -eq 'session') {
-    if ($words.Count -eq 1) { Offer @('list'); return }
-    Offer @('${SESSION_FLAGS.join("','")}'); return
+    if ($words.Count -eq 1) { Offer @('list','sync'); return }
+    if ($second -eq 'sync') { Offer @('${SESSION_SYNC_FLAGS.join("','")}'); return }
+    Offer @('${SESSION_LIST_FLAGS.join("','")}'); return
   }
   if ($first -eq 'serve') { Offer @('${SERVE_FLAGS.join("','")}'); return }
   if ($first -eq 'pair') { Offer @('${PAIR_FLAGS.join("','")}'); return }

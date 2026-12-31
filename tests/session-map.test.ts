@@ -116,6 +116,96 @@ describe('recency for -c', () => {
     const entry = map.entries().find(([id]) => id === 'ses_imported')![1];
     expect(entry.updatedAt).toBeGreaterThan(0);
   });
+
+  it('records an imported session with the agent updatedAt, omits createdAt, and never clobbers an existing row', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const map = new SessionMap(() => {});
+    const agent = { command: 'sample-agent', args: ['acp'] };
+    const remoteAt = Date.parse('2026-06-01T12:00:00Z');
+
+    map.rememberImported('ses_acp_main_12345678', {
+      acpSessionId: 'main',
+      directory: '/w',
+      title: 'main chat',
+      agent,
+      updatedAt: remoteAt,
+    });
+    let entry = map.entries().find(([id]) => id === 'ses_acp_main_12345678')![1];
+    expect(entry.acpSessionId).toBe('main');
+    expect(entry.title).toBe('main chat');
+    expect(entry.updatedAt).toBe(remoteAt);
+    expect(entry.createdAt).toBeUndefined();
+
+    // Existing row with its own title/updatedAt/mode must keep all of them on re-import.
+    map.rememberMode('ses_acp_main_12345678', 'plan');
+    map.rememberImported('ses_acp_main_12345678', {
+      acpSessionId: 'main',
+      directory: '/w',
+      title: 'different title',
+      agent,
+      updatedAt: remoteAt + 60_000,
+    });
+    entry = map.entries().find(([id]) => id === 'ses_acp_main_12345678')![1];
+    expect(entry.title).toBe('main chat');
+    expect(entry.updatedAt).toBe(remoteAt);
+    expect(entry.mode).toBe('plan');
+
+    // Backfill title when an existing row had none, still leaving updatedAt untouched.
+    const workedAt = Date.parse('2026-07-01T08:00:00Z');
+    map.remember('ses_no_title', 'side-1', '/w', undefined, agent, true);
+    const before = map.entries().find(([id]) => id === 'ses_no_title')![1].updatedAt;
+    // Mismatched agent or id must never backfill into an existing row.
+    map.rememberImported('ses_no_title', {
+      acpSessionId: 'side-OTHER',
+      directory: '/w',
+      title: 'Wrong title',
+      agent,
+      updatedAt: workedAt,
+    });
+    expect(map.entries().find(([id]) => id === 'ses_no_title')![1].title).toBeUndefined();
+    map.rememberImported('ses_no_title', {
+      acpSessionId: 'side-1',
+      directory: '/w',
+      title: 'Wrong agent title',
+      agent: { command: 'other-agent', args: ['acp'] },
+      updatedAt: workedAt,
+    });
+    expect(map.entries().find(([id]) => id === 'ses_no_title')![1].title).toBeUndefined();
+    map.rememberImported('ses_no_title', {
+      acpSessionId: 'side-1',
+      directory: '/w',
+      title: 'Recovered side chat',
+      agent,
+      updatedAt: workedAt,
+    });
+    const after = map.entries().find(([id]) => id === 'ses_no_title')![1];
+    expect(after.title).toBe('Recovered side chat');
+    expect(after.updatedAt).toBe(before);
+  });
+
+  it('reports tombstoned ids accurately and honours the 30-day TTL', () => {
+    process.env['OPENCODE_ACP_CLIENT_SESSION_MAP'] = mapPath;
+    const map = new SessionMap(() => {});
+    map.remember('ses_gone', 'agent-gone', '/w', 'old', { command: 'dsh', args: [] });
+    map.forget('ses_gone');
+    map.flush();
+
+    const reloaded = new SessionMap(() => {});
+    expect(reloaded.isTombstoned('ses_gone')).toBe(true);
+    expect(reloaded.isTombstoned('ses_never')).toBe(false);
+    const thirtyOneDaysLater = Date.now() + 31 * 24 * 60 * 60 * 1000;
+    expect(reloaded.isTombstoned('ses_gone', thirtyOneDaysLater)).toBe(false);
+
+    // Calling rememberImported must leave an existing tombstone intact.
+    reloaded.rememberImported('ses_gone', {
+      acpSessionId: 'agent-gone',
+      directory: '/w',
+      title: 'resurrected',
+      agent: { command: 'dsh', args: [] },
+      updatedAt: Date.now() - 10_000,
+    });
+    expect(reloaded.isTombstoned('ses_gone')).toBe(true);
+  });
 });
 
 describe('sticky modes', () => {

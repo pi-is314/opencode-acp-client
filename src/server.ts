@@ -473,7 +473,6 @@ export class BridgeServer {
   /** Serialized empty-inbox turn-end config reconciliation promises per session id. */
   private readonly pendingTurnEndFlush = new Map<string, Promise<void>>();
   private readonly mcpStatusCache = new Map<string, { expires: number; value: McpServerLike[] }>();
-  /** One best-effort session/list import per workspace, so startup does not spawn repeatedly. */
   private server: http.Server | null = null;
   /** Set by `listen()`; `ServerInfo.urls` reports it back to the client. */
   private listenUrl = '';
@@ -1028,10 +1027,9 @@ export class BridgeServer {
     if (path === '/api/session' && method === 'GET') {
       this.ensureSession(asked);
       const askedParentId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('parentID');
-      // The client remembers only the bridge-visible `ses_…` id, while ACP session/list
-      // knows the agent's id and (when supplied) its title. Import titled entries once per
-      // workspace so old conversations get a stable visible alias, their agent id is saved in
-      // SessionMap, and clicking them can call session/load instead of inventing a blank tab.
+      // `GET /api/session` deliberately serves `state ∪ SessionMap` only and never
+      // auto-adopts unpaired `session/list` entries (some agents return internal/private
+      // conversations). Users opt in via `oc-acp-client session sync -- <agent>`.
       // ★ The query the client sends is part of the contract, not decoration. This route
       // used to answer with every session it held whatever was asked, which is invisible
       // while there is one session per workspace and wrong as soon as there are more: the

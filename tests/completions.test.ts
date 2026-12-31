@@ -16,6 +16,8 @@ describe('static shell completion', () => {
     expect(bash).toContain('disabled hostname port ports password cors env remote');
     expect(bash).toContain('bash zsh fish powershell sh pwsh');
     expect(bash).toContain('session');
+    expect(bash).toContain('sync');
+    expect(bash).toContain('--dry-run');
     expect(bash).toContain('--opencode-bin');
   });
 
