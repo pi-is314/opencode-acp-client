@@ -345,6 +345,36 @@ describe('syncing remote sessions into the map', () => {
     expect(mem.data.has(tombId)).toBe(false);
   });
 
+  it('skips an alias collision without overwriting the occupant or counting it as imported', () => {
+    // The deterministic alias ends in an 8-hex hash; pin what happens if it ever lands on a row
+    // that belongs to a different session: the occupant keeps its row, the incoming session is
+    // reported as skipped (not silently "imported"), and the summary names the reason.
+    const alias = importedVisibleId(sample, '/w', 'incoming');
+    const mem = inMemoryMap({
+      [alias]: {
+        acpSessionId: 'occupant',
+        directory: '/w',
+        title: 'Occupant row',
+        agent: sample,
+        updatedAt: 5000,
+      },
+    });
+    const res = syncSessions({
+      map: mem as unknown as SessionMap,
+      agent: sample,
+      directory: '/w',
+      now,
+      sessions: [{ sessionId: 'incoming', cwd: '/w', title: 'Incoming chat', updatedAt: '2026-12-29T00:00:00Z' }],
+    });
+    expect(res.imported).toBe(0);
+    expect(res.skipped).toBe(1);
+    const item = res.entries.find((entry) => entry.acpSessionId === 'incoming');
+    expect(item?.status).toBe('skipped');
+    expect(item?.reason).toBe('collision');
+    expect(mem.data.get(alias)?.acpSessionId).toBe('occupant');
+    expect(renderSyncResult(res)).toContain('skip:collision');
+  });
+
   it('deduplicates duplicate remote ids before limit, uses updatedAt 0 for undated rows, and normalises trailing slashes', () => {
     const mem = inMemoryMap({
       ses_trail: {

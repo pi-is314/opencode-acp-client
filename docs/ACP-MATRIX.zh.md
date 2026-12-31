@@ -85,7 +85,7 @@ omitted in the `initialize` request as UNSUPPORTED」*（规范原文；译文�
 | `session/cancel` | ✅ | `POST /api/session/:id/interrupt`（以及旧的 `/abort`）—— 而且**由我们自己**把回合标成 interrupted，不靠 agent 的 stop reason |
 | `session/load` | ✅ | `--session <id>`；回放内容成为 transcript。门控在 **agent 的** `loadSession` 上，不是某个客户端能力 |
 | `session/resume` | ✅ | 当 agent 宣告 `sessionCapabilities.resume` 时使用 |
-| `session/list` | ✅ | `GET /api/session` 把带标题的 agent 会话导入为稳定的桥 `ses_…` 别名，保留 ACP id、标题与 `session/load` 路径；agent 未宣告 `sessionCapabilities.list` 时拒绝调用 |
+| `session/list` | ✅ | 用于 `applyBackendTitle` 与显式的 `oc-acp-client session sync -- <agent>`（支持 `--dry-run`、`--match`、`--exclude`、`--limit`、`--directory`、`--json`），把带标题的远端会话以确定性 `ses_acp_…` 别名导入 `sessions.json`；`GET /api/session` 故意只读 session map，永不自动导入内部/私有 agent 会话；agent 未宣告 `sessionCapabilities.list` 时拒绝调用 |
 | `session/set_config_option` | ✅ | 模型选择器与推理档位 → `session.model.selected`；响应里的**完整**配置状态会存下来，而不是做合并 |
 | `session/set_mode` | ❌ | ACP 已废弃它、改用 config options（*「Dedicated session mode methods will be removed in a future version」*），而 config options 我们已经实现。`available_commands_update` / `current_mode_update` 只记日志、不渲染 |
 | `session/close` | ❌ | 没有对应物：opencode v2 没有「关掉但保留」这种动词 |

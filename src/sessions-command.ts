@@ -283,7 +283,7 @@ export type SessionSyncStatus = 'imported' | 'updated' | 'unchanged' | 'skipped'
 
 export interface SessionSyncItem {
   status: SessionSyncStatus;
-  reason?: 'invalid' | 'untitled' | 'directory' | 'unmatched' | 'excluded' | 'limit' | 'deleted';
+  reason?: 'invalid' | 'untitled' | 'directory' | 'unmatched' | 'excluded' | 'limit' | 'deleted' | 'collision';
   id?: string;
   acpSessionId: string;
   directory: string;
@@ -440,6 +440,7 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
   let updated = 0;
   let unchanged = 0;
   const matchedVisibleIds = new Set<string>();
+  const claimedVisibleIds = new Set<string>();
 
   for (const c of selected) {
     const existing = findExistingEntry(existingEntries, agentKey, c.acpSessionId, c.directory);
@@ -492,6 +493,24 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
     }
 
     const visibleId = importedVisibleId(agent, c.directory, c.acpSessionId);
+    // ★ `importedVisibleId` ends in an 8-hex (32-bit) hash, so a collision between two different
+    // sessions is astronomically unlikely — but if it happens, NEVER clobber the occupant. Skip
+    // this remote row and say why (a silent refusal inside `rememberImported` would still be
+    // counted as "imported"). `findExistingEntry` did not match, so any row already sitting on
+    // this alias belongs to another session/agent/directory; `claimedVisibleIds` catches a
+    // collision between two rows of the SAME batch (the map snapshot predates the writes).
+    if (claimedVisibleIds.has(visibleId) || existingEntries.some(([id]) => id === visibleId)) {
+      items.push({
+        status: 'skipped',
+        reason: 'collision',
+        id: visibleId,
+        acpSessionId: c.acpSessionId,
+        directory: c.directory,
+        title: c.title,
+        ...(c.updatedAt !== undefined ? { updatedAt: c.updatedAt } : {}),
+      });
+      continue;
+    }
     if (map.isTombstoned(visibleId, now)) {
       items.push({
         status: 'skipped',
@@ -507,6 +526,7 @@ export function syncSessions(options: SessionSyncOptions): SessionSyncResult {
     // Use 0 (unknown) rather than `now` when the agent omitted updatedAt, so undated old
     // conversations never jump ahead of actively used sessions in `-c` / `/resume`.
     const stamp = c.updatedAt ?? 0;
+    claimedVisibleIds.add(visibleId);
     if (!dryRun) {
       map.rememberImported(visibleId, {
         acpSessionId: c.acpSessionId,

@@ -1411,7 +1411,7 @@ export function printHelp(): void {
         // line each that says which, because "the processes this tool started" could be
         // read as "the sessions it started".
         ['session list', 'History: conversations this tool remembers, newest first'],
-        ['session sync -- <agent>', 'Import titled remote sessions via ACP session/list (--dry-run, --match, --exclude, --limit)'],
+        ['session sync -- <agent>', 'Import titled remote sessions via ACP session/list (--dry-run, --match, --exclude, --limit, --directory, --json)'],
         ['serve', 'Be the bridge in the foreground (no TUI). Takes opencode\'s --port / --hostname / --cors'],
         ['service <a>', 'start | restart | stop | status the background server'],
         ['service get|set|unset', 'Get/set/unset its configuration (hostname, port, password, cors, env)'],

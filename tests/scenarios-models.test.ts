@@ -775,6 +775,22 @@ describe('startup /api/model race and fallback catalog', () => {
     expect(assistant?.model).toEqual({ providerID: 'custom', id: 'default' });
   });
 
+  it('still treats the acp/default placeholder as unreal and ignores selecting it', async () => {
+    // Scoping isRealModel() to `<provider>/default` must not turn the synthetic acp/default
+    // placeholder into a real model: selecting it before ACP has answered is ignored without
+    // spawning the agent (the pre-ACP guard in POST /model). No FAKE_ACP_MODELS = placeholder.
+    const url = await start('rich-turn', {});
+    const session = await createSession(url);
+    const response = await fetch(`${url}/api/session/${session}/model`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: { providerID: 'acp', id: 'default' } }),
+    });
+    expect(response.status).toBe(204);
+    expect(logs.join('\n')).toContain('ignoring the pre-ACP placeholder selection');
+    expect(logs.join('\n')).not.toMatch(/\[bridge\] model -> acp\/default/);
+  });
+
   it('GET /api/command does not eagerly session/load adopted sessions when commands are already known', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oac-cmd-noload-'));
     const mapPath = join(dir, 'sessions.json');

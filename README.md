@@ -213,11 +213,19 @@ Our own subcommands, all of them about the background service:
 | `ps [-- <agent>]` | the bridges running right now |
 | `stop [<pid> \| --all]` | stop them (with the service running, `stop` takes every bridge it owns) |
 | `session list [-- <agent>]` | the conversations this tool remembers (`session list` and `ls` are aliases) |
+| `session sync [flags] -- <agent>` | import titled conversations from the agent's `session/list` into the session map (`--dry-run`, `--match`, `--exclude`, `--limit`, `--directory`, `--json`). Explicit on purpose: `GET /api/session` never auto-imports `session/list` rows |
 | `upgrade` | update this package |
 
 Filtering by agent is `-- <agent>`, matched **exactly**, on `ps`, `session list` and `pair`. It used to
 accept a fragment (`--agent kimi` finding `kimi acp`), which matched `acp` against every agent at
 once; `--agent` is now refused with that explanation, and `grep` does partial matching better.
+
+`session sync` is the only path that reads ACP `session/list` on demand: some agents (e.g. `dsh`)
+list internal/private sessions there, so `GET /api/session` stays map-only and importing is an
+explicit command. `--match` / `--exclude` are **case-insensitive** regular expressions tested
+against the title; rows whose `cwd` is missing are treated as the target `--directory` (default:
+current directory); `--dry-run` previews without writing; a remote `updatedAt` is kept (or `0` when
+absent) so undated old conversations never jump ahead of recent ones in `-c`.
 
 ## Platforms and versions measured
 

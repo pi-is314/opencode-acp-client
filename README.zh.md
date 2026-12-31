@@ -197,11 +197,17 @@ oc-acp-client service stop           # 停掉 service 和它里面的所有 agen
 | `ps [-- <agent>]` | 当前在跑的桥 |
 | `stop [<pid> \| --all]` | 停掉它们（有 service 时，`stop` 收掉它拥有的一切）|
 | `session list [-- <agent>]` | 本工具记得的会话（`session list`、`ls` 是别名）|
+| `session sync [flags] -- <agent>` | 从 agent 的 `session/list` 把带标题的会话导入 session map（`--dry-run`、`--match`、`--exclude`、`--limit`、`--directory`、`--json`）。故意做成显式命令：`GET /api/session` 永不自动导入 `session/list` 的行 |
 | `upgrade` | 升级本包 |
 
 按 agent 过滤的写法是 `-- <agent>`，**精确匹配**，用在 `ps`、`session list`、`pair` 上。
 它以前接受片段匹配（`--agent kimi` 能找到 `kimi acp`），代价是 `acp` 会一次命中所有 agent；
 `--agent` 现在被拒绝并说明原因，片段匹配交给 `grep`，它做得更好。
+
+`session sync` 是唯一按需读取 ACP `session/list` 的入口：有些 agent（如 `dsh`）会在里面列出内部/私有会话，
+所以 `GET /api/session` 保持只读 session map，导入必须显式执行。`--match` / `--exclude` 是对标题的
+**大小写不敏感**正则；远端行缺 `cwd` 时按目标 `--directory`（默认当前目录）对待；`--dry-run` 只预览
+不落盘；远端的 `updatedAt` 会保留（缺失记 `0`），避免没有时间戳的旧会话在 `-c` 里排到最近会话前面。
 
 ## 已实测的平台与版本
 
