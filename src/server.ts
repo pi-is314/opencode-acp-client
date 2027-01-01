@@ -122,6 +122,8 @@ import type {
 } from './acp/types.js';
 import {
   EVENT,
+  PLACEHOLDER_BACKEND,
+  isRealModelRef,
   FORM_KIND_ELICITATION,
   type FormAnswer,
   type FormField,
@@ -153,10 +155,8 @@ import { AcpTranslator } from './translate/events.js';
 import { buildPermissionRequestInfo } from './translate/permissions.js';
 
 /** Reported by /api/info. Clients compare it against their own build. */
-/** The provider/agent id opencode sees before a backend has named itself. */
 const SHELL_RESPONSE_TIMEOUT_MS = 120_000;
 
-const PLACEHOLDER_BACKEND = 'acp';
 // The client warns when the server's version does not match its own build
 // ("Server at … has version 2.0.26; this client is 2.0.30. Continuing anyway"). The
 // surface we serve is the published v2 OpenAPI. The launcher passes the ACTUAL
@@ -4089,10 +4089,7 @@ export class BridgeServer {
   }
 
   private isRealModel(model: { providerID?: unknown; modelID?: unknown; id?: unknown }): boolean {
-    const id = typeof model.modelID === 'string' ? model.modelID : typeof model.id === 'string' ? model.id : '';
-    if (id === '') return false;
-    const provider = typeof model.providerID === 'string' ? model.providerID : '';
-    return !((provider === '' || provider === PLACEHOLDER_BACKEND) && id === 'default');
+    return isRealModelRef(model);
   }
   /**
    * The model the agent's own config state names, if it advertises one.
@@ -4426,7 +4423,15 @@ export class BridgeServer {
     const switchOptions = sessionOptions.length > 0 ? sessionOptions : agent.anyConfigOptions();
     const hasModelSwitch =
       switchOptions.some(isModelOption) || Boolean(agent.standardModelsFor(acpSessionId));
-    if (!hasModelSwitch) return;
+    const revertToReported = (): void => {
+      if (reported && this.isRealModel(reported)) {
+        this.setSessionModel(record, reported, { persist: false });
+      }
+    };
+    if (!hasModelSwitch) {
+      revertToReported();
+      return;
+    }
     const wanted =
       resolveAdvertisedModelValue(switchOptions, desired.providerID, desired.modelID) ??
       `${desired.providerID}/${desired.modelID}`;
@@ -4436,6 +4441,7 @@ export class BridgeServer {
         this.clearContextWindowAndNotify(record);
         this.log(`[bridge] reconciled model -> ${desired.providerID}/${desired.modelID}`);
       } catch (err) {
+        revertToReported();
         this.log(
           `[bridge] could not reconcile model '${desired.providerID}/${desired.modelID}': ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -4913,7 +4919,6 @@ export class BridgeServer {
 
     const hadPriorConversation = this.hasPriorConversation(record);
     const assistant = translator.beginTurn(record);
-    const message = this.state.getMessage(record, assistant);
     answer(inboxUser(userMessage.time.created));
 
     // Run the turn in the background: the HTTP response is the placeholder, the
@@ -4926,6 +4931,9 @@ export class BridgeServer {
           cancelled = true;
           return;
         }
+        // Snapshot the model actually in effect after switch confirmation and pending config
+        // reconciliation complete, right before sending the prompt to the agent.
+        translator.snapshotTurnModel(record, assistant);
         const result = await this.runPrompt(agent, acpSessionId, kept);
         translator.recordPromptUsage(record, (result as { usage?: unknown } | undefined)?.usage);
         this.log(`[bridge] prompt settled stopReason=${JSON.stringify((result as { stopReason?: string } | undefined)?.stopReason)}`);
@@ -6127,7 +6135,9 @@ export class BridgeServer {
       childRecord.directory = directory;
       childRecord.agent = parentRecord.agent;
       childRecord.backendName = parentRecord.backendName;
-      if (parentRecord.model) childRecord.model = { ...parentRecord.model };
+      if (parentRecord.model && this.isRealModel(parentRecord.model)) {
+        this.setSessionModel(childRecord, parentRecord.model, { persist: false });
+      }
       if (typeof event.title === 'string' && event.title.trim().length > 0) {
         childRecord.titleFromAgent = true;
       }
